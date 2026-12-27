@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
@@ -13,9 +14,11 @@ import (
 
 // Router chooses an execution plan for a CapabilityRequest, explaining every exclusion.
 type Router struct {
-	adapters []runtime.ExecutorAdapter
-	gov      *governor.Governor
-	ranker   *learning.Ranker
+	mu         sync.RWMutex
+	configured runtime.ExecutorAdapter
+	adapters   []runtime.ExecutorAdapter
+	gov        *governor.Governor
+	ranker     *learning.Ranker
 }
 
 func NewRouter(gov *governor.Governor, ranker *learning.Ranker, adapters ...runtime.ExecutorAdapter) *Router {
@@ -30,11 +33,31 @@ func NewRouter(gov *governor.Governor, ranker *learning.Ranker, adapters ...runt
 }
 
 func (r *Router) Register(a runtime.ExecutorAdapter) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.adapters = append(r.adapters, a)
 }
 
+// SetConfiguredModel atomically changes the model selected in desktop settings.
+func (r *Router) SetConfiguredModel(adapter runtime.ExecutorAdapter) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.configured = adapter
+}
+
+func (r *Router) candidates() ([]runtime.ExecutorAdapter, runtime.ExecutorAdapter) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	adapters := append([]runtime.ExecutorAdapter(nil), r.adapters...)
+	if r.configured != nil {
+		adapters = append(adapters, r.configured)
+	}
+	return adapters, r.configured
+}
+
 func (r *Router) AdapterByID(id string) runtime.ExecutorAdapter {
-	for _, a := range r.adapters {
+	adapters, _ := r.candidates()
+	for _, a := range adapters {
 		if a.ID() == id {
 			return a
 		}
@@ -59,7 +82,33 @@ func (r *Router) Plan(ctx context.Context, req core.CapabilityRequest) (core.Exe
 		govStatus = r.gov.Status()
 	}
 
-	for _, a := range r.adapters {
+	adapters, configured := r.candidates()
+	explicitModel := runtime.IsConfiguredModel(req.PreferredEngineID)
+	if explicitModel && (configured == nil || configured.ID() != req.PreferredEngineID) {
+		excluded = append(excluded, core.CandidateExclusion{Candidate: req.PreferredEngineID, Reason: "所请求的模型当前未启用"})
+	}
+	for _, a := range adapters {
+		isConfigured := runtime.IsConfiguredModel(a.ID())
+		if explicitModel && (!isConfigured || a.ID() != req.PreferredEngineID) {
+			continue
+		}
+		if a.ID() == runtime.ConfiguredExternalID && !explicitModel {
+			excluded = append(excluded, core.CandidateExclusion{Candidate: a.ID(), Reason: "本次任务未明确选择外部模型"})
+			continue
+		}
+		if a.ID() == runtime.ConfiguredExternalID {
+			provider, ok := a.(interface {
+				MatchesExternalSettings(core.CapabilityRequest) bool
+			})
+			if !ok || !provider.MatchesExternalSettings(req) {
+				excluded = append(excluded, core.CandidateExclusion{Candidate: a.ID(), Reason: "外部模型设置已变更或未确认，请重新核对服务与费用"})
+				continue
+			}
+		}
+		if isConfigured && req.Deterministic {
+			excluded = append(excluded, core.CandidateExclusion{Candidate: a.ID(), Reason: "此任务需要确定性执行"})
+			continue
+		}
 		if !a.SupportsOperation(req.Operation) {
 			excluded = append(excluded, core.CandidateExclusion{Candidate: a.ID(), Reason: "不支持当前操作"})
 			continue
@@ -100,6 +149,9 @@ func (r *Router) Plan(ctx context.Context, req core.CapabilityRequest) (core.Exe
 		if req.PreferredEngineID != "" && a.ID() == req.PreferredEngineID {
 			score += 50.0
 		}
+		if isConfigured && isLocal && req.PreferredEngineID == "" {
+			score += 50.0
+		}
 		if r.ranker != nil {
 			boost, _ := r.ranker.CandidateOverrideBoost(ctx, req.Scope, req.Operation, a.ID())
 			score += boost
@@ -135,12 +187,14 @@ func (r *Router) Plan(ctx context.Context, req core.CapabilityRequest) (core.Exe
 	charge := "无（本机执行）"
 	if !win.LocalityVerified() {
 		mode = "authorized_cloud"
-		charge = "已获准的外部服务"
+		charge = "已获准的外部服务（费用估算）"
 	}
 
 	why := "优先使用本机确定性路径，数据不出本机，结果可验证。"
 	if req.PreferredEngineID != "" && win.ID() == req.PreferredEngineID {
 		why = "已按本次指定的执行器运行，数据与费用边界继续生效。"
+	} else if runtime.IsConfiguredModel(win.ID()) && win.LocalityVerified() {
+		why = "使用设置中启用的本机模型。"
 	} else if !win.LocalityVerified() {
 		why = "本机路径不可用且已获授权使用云端处理。"
 	}

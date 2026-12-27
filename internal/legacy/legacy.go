@@ -2,7 +2,6 @@ package legacy
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,7 +27,7 @@ import (
 
 const (
 	FormatName           = "linyan.legacy"
-	FormatVersion        = "1.0"
+	FormatVersion        = streamFormatVersion
 	SupportedMajor       = "1"
 	MaxUnpackedTotalSize = 128 * 1024 * 1024 // 128 MiB safety budget
 )
@@ -52,22 +52,23 @@ var sensitivePatterns = []struct {
 // ManifestFile records relative path, byte length, and SHA-256 digest.
 type ManifestFile struct {
 	Path   string `json:"path"`
-	Bytes  int    `json:"bytes"`
+	Bytes  int64  `json:"bytes"`
 	SHA256 string `json:"sha256"`
 }
 
 // Manifest describes a portable .linyan snapshot archive.
 type Manifest struct {
-	Format          string         `json:"format"`
-	FormatVersion   string         `json:"format_version"`
-	SnapshotID      string         `json:"snapshot_id"`
-	CreatedAt       string         `json:"created_at"`
-	Scope           []string       `json:"scope"`
-	Encrypted       bool           `json:"encrypted"`
-	SourcePlatform  string         `json:"source_platform"`
-	TargetPlatforms []string       `json:"target_platforms"`
-	DefaultState    string         `json:"default_state"`
-	Files           []ManifestFile `json:"files"`
+	Format          string                   `json:"format"`
+	FormatVersion   string                   `json:"format_version"`
+	SnapshotID      string                   `json:"snapshot_id"`
+	CreatedAt       string                   `json:"created_at"`
+	Scope           []string                 `json:"scope"`
+	Encrypted       bool                     `json:"encrypted"`
+	SourcePlatform  string                   `json:"source_platform"`
+	TargetPlatforms []string                 `json:"target_platforms"`
+	DefaultState    string                   `json:"default_state"`
+	Files           []ManifestFile           `json:"files"`
+	Attachments     []store.LegacyAttachment `json:"attachments,omitempty"`
 }
 
 // ExportOptions controls what gets packaged into a .linyan archive.
@@ -76,6 +77,7 @@ type ExportOptions struct {
 	Passphrase string
 	Scopes     []string // empty means all scopes
 	SnapshotID string
+	noReplace  bool
 }
 
 // ExportResult summarizes the generated snapshot.
@@ -83,7 +85,7 @@ type ExportResult struct {
 	OutputPath string   `json:"output_path"`
 	SnapshotID string   `json:"snapshot_id"`
 	Encrypted  bool     `json:"encrypted"`
-	Bytes      int      `json:"bytes"`
+	Bytes      int64    `json:"bytes"`
 	FileCount  int      `json:"file_count"`
 	Warnings   []string `json:"warnings,omitempty"`
 }
@@ -103,6 +105,7 @@ type InspectReport struct {
 	SkillCount         int      `json:"skill_count"`
 	TaskCount          int      `json:"task_count"`
 	ReceiptCount       int      `json:"receipt_count"`
+	AttachmentCount    int      `json:"attachment_count"`
 	ArtifactCount      int      `json:"artifact_count"`
 	EvalCaseCount      int      `json:"eval_case_count"`
 	PolicyHistoryCount int      `json:"policy_history_count"`
@@ -120,19 +123,20 @@ type RestoreOptions struct {
 
 // RestoreResult reports exact restore counts.
 type RestoreResult struct {
-	SnapshotID     string   `json:"snapshot_id"`
-	SkippedReplay  bool     `json:"skipped_duplicate_snapshot"`
-	RestoredNodes  int      `json:"restored_nodes"`
-	SkippedTomb    int      `json:"skipped_tombstoned"`
-	RestoredEdges  int      `json:"restored_edges"`
-	RestoredTasks  int      `json:"restored_tasks"`
-	RestoredSkills int      `json:"restored_skills"`
-	RestoredArts   int      `json:"restored_artifacts"`
-	RestoredEvals  int      `json:"restored_eval_cases"`
-	PausedItems    int      `json:"paused_items"`
-	PendingActions int      `json:"pending_actions"` // Always 0 after safe restore!
-	ConflictsKept  []string `json:"conflicts_kept,omitempty"`
-	Warnings       []string `json:"warnings,omitempty"`
+	SnapshotID          string   `json:"snapshot_id"`
+	SkippedReplay       bool     `json:"skipped_duplicate_snapshot"`
+	RestoredNodes       int      `json:"restored_nodes"`
+	SkippedTomb         int      `json:"skipped_tombstoned"`
+	RestoredEdges       int      `json:"restored_edges"`
+	RestoredTasks       int      `json:"restored_tasks"`
+	RestoredSkills      int      `json:"restored_skills"`
+	RestoredAttachments int      `json:"restored_attachments"`
+	RestoredArts        int      `json:"restored_artifacts"`
+	RestoredEvals       int      `json:"restored_eval_cases"`
+	PausedItems         int      `json:"paused_items"`
+	PendingActions      int      `json:"pending_actions"` // Always 0 after safe restore!
+	ConflictsKept       []string `json:"conflicts_kept,omitempty"`
+	Warnings            []string `json:"warnings,omitempty"`
 }
 
 type archiveFile struct {
@@ -146,6 +150,59 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 	if opts.OutputPath == "" {
 		return ExportResult{}, errors.New("legacy: output path required")
 	}
+	if err := rejectDatabaseDestination(st.Path(), opts.OutputPath); err != nil {
+		return ExportResult{}, err
+	}
+	var manifest Manifest
+	var files []archiveFile
+	var warnings []string
+	if err := st.Transaction(ctx, func(tx *store.Store) error {
+		var err error
+		manifest, files, warnings, err = snapshotContents(ctx, tx, opts)
+		return err
+	}); err != nil {
+		return ExportResult{}, err
+	}
+	written, err := writeStreamArchive(ctx, st, opts, manifest, files)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	return ExportResult{
+		OutputPath: opts.OutputPath,
+		SnapshotID: manifest.SnapshotID,
+		Encrypted:  manifest.Encrypted,
+		Bytes:      written,
+		FileCount:  len(manifest.Files) + 1,
+		Warnings:   warnings,
+	}, nil
+}
+
+func rejectDatabaseDestination(databasePath, outputPath string) error {
+	if databasePath == "" || databasePath == ":memory:" {
+		return nil
+	}
+	output, err := filepath.Abs(outputPath)
+	if err != nil {
+		return err
+	}
+	target, statErr := os.Stat(output)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		database, err := filepath.Abs(databasePath + suffix)
+		if err != nil {
+			return err
+		}
+		info, _ := os.Stat(database)
+		if output == database || (target != nil && info != nil && os.SameFile(target, info)) {
+			return errors.New("legacy: backup destination is a live database file")
+		}
+	}
+	return nil
+}
+
+func snapshotContents(ctx context.Context, st *store.Store, opts ExportOptions) (Manifest, []archiveFile, []string, error) {
 	snapID := opts.SnapshotID
 	if snapID == "" {
 		snapID = store.NewID("snap")
@@ -176,17 +233,23 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		return nil
 	}
 
-	readme := "# 灵衍 · 传承离线备份\n\n本档案不包含任何 API 密钥、密码、登录凭据或设备私钥。\n恢复后所有任务与定时规则默认暂停，已提交外部操作绝不会自动重放。\n"
+	readme := "# 灵衍 · 传承离线备份\n\n系统不会导出已保存的凭据。个人内容及手动添加的附件可能包含敏感信息。\n恢复后所有任务与定时规则默认暂停，已提交外部操作绝不会自动重放。\n"
 	files = append(files, archiveFile{path: "README.md", data: []byte(readme)})
 
-	persona, _ := st.GetDefaultPersona(ctx)
+	persona, err := st.GetDefaultPersona(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	if persona != nil {
 		if err := addJSON("profile/persona.json", persona); err != nil {
-			return ExportResult{}, err
+			return Manifest{}, nil, nil, err
 		}
 	}
 
-	projects, _ := st.ListProjects(ctx)
+	projects, err := st.ListProjects(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	var keptProjects []core.Project
 	for _, p := range projects {
 		if keepScope(p.Scope) {
@@ -195,10 +258,13 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		}
 	}
 	if err := addJSON("workspace/projects.json", keptProjects); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
-	pols, _ := st.ListPolicies(ctx)
+	pols, err := st.ListPolicies(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	var keptPols []core.Policy
 	for _, p := range pols {
 		if keepScope(p.Scope) {
@@ -208,12 +274,12 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		}
 	}
 	if err := addJSON("preferences/policies.json", keptPols); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
 	// Export append-only policy audit history if policy_history exists.
 	var polHistory []policy.PolicyHistoryEntry
-	if rows, err := st.DB().QueryContext(ctx, `SELECT DISTINCT scope FROM policy_history ORDER BY scope ASC`); err == nil {
+	if rows, err := st.Queries().QueryContext(ctx, `SELECT DISTINCT scope FROM policy_history ORDER BY scope ASC`); err == nil {
 		var scopes []string
 		for rows.Next() {
 			var sc string
@@ -223,18 +289,21 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		}
 		_ = rows.Close()
 		for _, sc := range scopes {
-			if entries, err := policy.ListPolicyHistory(ctx, st.DB(), sc); err == nil {
+			if entries, err := policy.QueryPolicyHistory(ctx, st.Queries(), sc); err == nil {
 				polHistory = append(polHistory, entries...)
 			}
 		}
 	}
 	if len(polHistory) > 0 {
 		if err := addJSON("preferences/policy_history.json", polHistory); err != nil {
-			return ExportResult{}, err
+			return Manifest{}, nil, nil, err
 		}
 	}
 
-	allNodes, _ := st.ListMemoryNodes(ctx, "")
+	allNodes, err := st.ListMemoryNodes(ctx, "")
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	var keptNodes []core.MemoryNode
 	nodeIDs := make(map[string]bool)
 	for _, n := range allNodes {
@@ -246,10 +315,13 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		}
 	}
 	if err := addJSON("memory/nodes.json", keptNodes); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
-	allEdges, _ := st.ListMemoryEdges(ctx)
+	allEdges, err := st.ListMemoryEdges(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	var keptEdges []core.MemoryEdge
 	for _, e := range allEdges {
 		if nodeIDs[e.FromID] && nodeIDs[e.ToID] {
@@ -257,16 +329,22 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		}
 	}
 	if err := addJSON("memory/edges.json", keptEdges); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
-	tombs, _ := st.ListTombstones(ctx)
+	tombs, err := st.ListTombstones(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	if err := addJSON("memory/tombstones.json", tombs); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
 	// Export tasks coerced to safe "paused" default state on restore.
-	allTasks, _ := st.ListTasks(ctx)
+	allTasks, err := st.ListTasks(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	var keptTasks []core.Task
 	taskIDs := make(map[string]bool)
 	for _, t := range allTasks {
@@ -279,11 +357,14 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		}
 	}
 	if err := addJSON("workflows/queue.json", keptTasks); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
 	// Export receipts with replay explicitly disabled.
-	allActions, _ := st.ListAllActions(ctx)
+	allActions, err := st.ListAllActions(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	var keptActions []core.Action
 	for _, a := range allActions {
 		if taskIDs[a.TaskID] {
@@ -293,11 +374,14 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		}
 	}
 	if err := addJSON("workflows/receipts.json", keptActions); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
 	// Export artifacts safely with content scan.
-	allArts, _ := st.ListAllArtifacts(ctx)
+	allArts, err := st.ListAllArtifacts(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	var keptArts []core.Artifact
 	for _, a := range allArts {
 		if keepScope(a.Scope) {
@@ -306,12 +390,15 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		}
 	}
 	if err := addJSON("artifacts/index.json", keptArts); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
 	// Export portable SKILL.md metadata/bodies with scripts strictly disabled.
 	reg := skills.NewRegistry(st, nil)
-	allSkills, _ := reg.ListAll(ctx)
+	allSkills, err := reg.ListAll(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	var keptSkills []skills.Skill
 	for _, sk := range allSkills {
 		sk.ScriptsDisabled = true
@@ -321,13 +408,16 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		files = append(files, archiveFile{path: fmt.Sprintf("skills/%s/SKILL.md", sk.ID), data: []byte(md)})
 	}
 	if err := addJSON("skills/index.json", keptSkills); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
 	// Export portable regression eval cases (evaluation/cases.json).
-	evalCases, _ := st.ListEvalCases(ctx)
+	evalCases, err := st.ListEvalCases(ctx)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
 	if err := addJSON("evaluation/cases.json", evalCases); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
 	// Connection requirements record NO credentials, only reauthorization reminders.
@@ -340,7 +430,7 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		},
 	}
 	if err := addJSON("connections/requirements.json", reqs); err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
 
 	// Sort files deterministically and compute manifest checksums.
@@ -350,7 +440,7 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		sum := sha256.Sum256(f.data)
 		mFiles = append(mFiles, ManifestFile{
 			Path:   f.path,
-			Bytes:  len(f.data),
+			Bytes:  int64(len(f.data)),
 			SHA256: hex.EncodeToString(sum[:]),
 		})
 	}
@@ -372,81 +462,44 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		DefaultState:    "paused",
 		Files:           mFiles,
 	}
-	mBytes, err := json.MarshalIndent(manifest, "", "  ")
+	attachments, err := st.ListLegacyAttachments(ctx)
 	if err != nil {
-		return ExportResult{}, err
+		return Manifest{}, nil, nil, err
 	}
-
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	mw, err := zw.Create("manifest.json")
-	if err != nil {
-		return ExportResult{}, err
-	}
-	if _, err := mw.Write(mBytes); err != nil {
-		return ExportResult{}, err
-	}
-	for _, f := range files {
-		fw, err := zw.Create(f.path)
-		if err != nil {
-			return ExportResult{}, err
+	// Attachments are global personal files. Explicit project filters must not
+	// accidentally disclose them in a project-specific export.
+	if keepScope(string(core.ScopePersonal)) && len(attachments) > 0 {
+		if !usedScopes[string(core.ScopePersonal)] {
+			manifest.Scope = append(manifest.Scope, string(core.ScopePersonal))
+			sort.Strings(manifest.Scope)
 		}
-		if _, err := fw.Write(f.data); err != nil {
-			return ExportResult{}, err
+		manifest.Attachments = attachments
+		for _, a := range attachments {
+			manifest.Files = append(manifest.Files, ManifestFile{Path: attachmentPrefix + a.ID, Bytes: a.Bytes, SHA256: a.SHA256})
 		}
 	}
-	if err := zw.Close(); err != nil {
-		return ExportResult{}, err
+	if _, _, err := streamManifestEntries(manifest); err != nil {
+		return Manifest{}, nil, nil, err
 	}
-
-	finalBytes, err := encryptPayload(buf.Bytes(), opts.Passphrase)
-	if err != nil {
-		return ExportResult{}, err
-	}
-
-	if err := os.MkdirAll(filepath.Dir(opts.OutputPath), 0o700); err != nil {
-		return ExportResult{}, err
-	}
-	tmpPath := opts.OutputPath + ".tmp"
-	if err := os.WriteFile(tmpPath, finalBytes, 0o600); err != nil {
-		return ExportResult{}, err
-	}
-
-	// Re-read and verify integrity before atomic rename.
-	if _, _, err := readAndVerifyArchive(tmpPath, opts.Passphrase); err != nil {
-		_ = os.Remove(tmpPath)
-		return ExportResult{}, fmt.Errorf("legacy: post-write verify failed: %w", err)
-	}
-	if err := os.Rename(tmpPath, opts.OutputPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return ExportResult{}, err
-	}
-
-	return ExportResult{
-		OutputPath: opts.OutputPath,
-		SnapshotID: snapID,
-		Encrypted:  manifest.Encrypted,
-		Bytes:      len(finalBytes),
-		FileCount:  len(mFiles) + 1,
-		Warnings:   warnings,
-	}, nil
+	return manifest, files, warnings, nil
 }
 
 // Inspect reads and verifies a .linyan archive offline without mutating targetStore.
 func Inspect(ctx context.Context, archivePath, passphrase string, targetStore *store.Store) (InspectReport, error) {
-	m, fileMap, err := readAndVerifyArchive(archivePath, passphrase)
+	m, fileMap, err := readAndVerifyArchive(ctx, archivePath, passphrase, nil)
 	if err != nil {
 		return InspectReport{}, err
 	}
 
 	rep := InspectReport{
-		Format:         m.Format,
-		FormatVersion:  m.FormatVersion,
-		SnapshotID:     m.SnapshotID,
-		CreatedAt:      m.CreatedAt,
-		SourcePlatform: m.SourcePlatform,
-		Encrypted:      m.Encrypted,
-		ReauthItems:    []string{"所有外部服务授权需在新设备重新确认", "所有脚本/插件默认禁用，待人工复核", "所有定时与未完任务恢复后默认暂停"},
+		Format:          m.Format,
+		FormatVersion:   m.FormatVersion,
+		SnapshotID:      m.SnapshotID,
+		CreatedAt:       m.CreatedAt,
+		SourcePlatform:  m.SourcePlatform,
+		Encrypted:       m.Encrypted,
+		AttachmentCount: len(m.Attachments),
+		ReauthItems:     []string{"所有外部服务授权需在新设备重新确认", "所有脚本/插件默认禁用，待人工复核", "所有定时与未完任务恢复后默认暂停"},
 	}
 
 	var nodes []core.MemoryNode
@@ -514,31 +567,74 @@ func Inspect(ctx context.Context, archivePath, passphrase string, targetStore *s
 // Restore validates and imports a .linyan archive idempotently into targetStore.
 // Preserves tombstones, forces paused states, disables scripts, and NEVER replays actions.
 func Restore(ctx context.Context, targetStore *store.Store, archivePath string, opts RestoreOptions) (RestoreResult, error) {
-	m, fileMap, err := readAndVerifyArchive(archivePath, opts.Passphrase)
+	file, info, err := openRegularFile(archivePath)
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	defer file.Close()
+	manifest, files, err := verifyArchiveFile(ctx, file, info.Size(), opts.Passphrase, nil)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	var result RestoreResult
+	err = targetStore.Transaction(ctx, func(tx *store.Store) error {
+		var err error
+		result, err = restoreSnapshot(ctx, tx, file, info.Size(), manifest, files, opts)
+		return err
+	})
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	return result, nil
+}
 
-	res := RestoreResult{SnapshotID: m.SnapshotID, PendingActions: 0}
-
-	// Idempotent snapshot deduplication.
-	if has, err := targetStore.HasLegacySnapshot(ctx, m.SnapshotID); err == nil && has {
+func restoreSnapshot(ctx context.Context, targetStore *store.Store, file *os.File, size int64, m Manifest, fileMap map[string][]byte, opts RestoreOptions) (RestoreResult, error) {
+	res := RestoreResult{SnapshotID: m.SnapshotID}
+	has, err := targetStore.HasLegacySnapshot(ctx, m.SnapshotID)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if has {
 		res.SkippedReplay = true
 		res.Warnings = append(res.Warnings, "已导入过相同快照，未新增重复记录。")
 		return res, nil
+	}
+	if len(m.Attachments) > 0 {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return RestoreResult{}, err
+		}
+		// Verify the same stream again, including its final tag, while staging
+		// attachments. A file modified since preflight rolls back the transaction.
+		second, _, err := verifyArchiveFile(ctx, file, size, opts.Passphrase, func(_ Manifest, a store.LegacyAttachment, input io.Reader) error {
+			_, inserted, err := targetStore.PutLegacyAttachment(ctx, a, input)
+			if inserted {
+				res.RestoredAttachments++
+			}
+			return err
+		})
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		if second.SnapshotID != m.SnapshotID || !slices.Equal(second.Files, m.Files) || !slices.Equal(second.Attachments, m.Attachments) {
+			return RestoreResult{}, ErrIntegrityMismatch
+		}
 	}
 
 	if b, ok := fileMap["profile/persona.json"]; ok {
 		var p core.Persona
 		if err := json.Unmarshal(b, &p); err == nil && p.ID != "" {
-			_ = targetStore.UpsertPersona(ctx, p)
+			if err := targetStore.UpsertPersona(ctx, p); err != nil {
+				return res, err
+			}
 		}
 	}
 	if b, ok := fileMap["workspace/projects.json"]; ok {
 		var projects []core.Project
 		if err := json.Unmarshal(b, &projects); err == nil {
 			for _, pr := range projects {
-				_ = targetStore.UpsertProject(ctx, pr)
+				if err := targetStore.UpsertProject(ctx, pr); err != nil {
+					return res, err
+				}
 			}
 		}
 	}
@@ -550,7 +646,9 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 				pol.AllowUpload = false
 				pol.AllowPaidCall = false
 				pol.AllowDownload = false
-				_ = targetStore.UpsertPolicy(ctx, pol)
+				if err := targetStore.UpsertPolicy(ctx, pol); err != nil {
+					return res, err
+				}
 			}
 		}
 	}
@@ -560,7 +658,9 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 		var tombs []core.MemoryTombstone
 		if err := json.Unmarshal(b, &tombs); err == nil {
 			for _, tb := range tombs {
-				_ = targetStore.InsertTombstone(ctx, tb)
+				if err := targetStore.InsertTombstone(ctx, tb); err != nil {
+					return res, err
+				}
 			}
 		}
 	}
@@ -597,7 +697,20 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 		var edges []core.MemoryEdge
 		if err := json.Unmarshal(b, &edges); err == nil {
 			for _, e := range edges {
-				_ = targetStore.UpsertMemoryEdge(ctx, e)
+				from, err := targetStore.GetMemoryNode(ctx, e.FromID)
+				if err != nil {
+					return res, err
+				}
+				to, err := targetStore.GetMemoryNode(ctx, e.ToID)
+				if err != nil {
+					return res, err
+				}
+				if from == nil || to == nil {
+					continue
+				}
+				if err := targetStore.UpsertMemoryEdge(ctx, e); err != nil {
+					return res, err
+				}
 				res.RestoredEdges++
 			}
 		}
@@ -608,7 +721,9 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 		if err := json.Unmarshal(b, &tasks); err == nil {
 			for _, t := range tasks {
 				t.Status = core.TaskStatusPaused
-				_ = targetStore.UpsertTask(ctx, t)
+				if err := targetStore.UpsertTask(ctx, t); err != nil {
+					return res, err
+				}
 				res.RestoredTasks++
 				res.PausedItems++
 			}
@@ -620,9 +735,11 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 		if err := json.Unmarshal(b, &acts); err == nil {
 			for _, a := range acts {
 				a.Replayable = false
-				_ = targetStore.UpsertAction(ctx, a)
+				if err := targetStore.UpsertAction(ctx, a); err != nil {
+					return res, err
+				}
 				if a.State == core.ActionUnknown {
-					_ = targetStore.UpsertWaitingItem(ctx, core.WaitingItem{
+					if err := targetStore.UpsertWaitingItem(ctx, core.WaitingItem{
 						ID:        store.NewID("wait"),
 						TaskID:    a.TaskID,
 						Scope:     string(core.ScopePersonal),
@@ -630,7 +747,9 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 						Title:     "恢复后需先核实未知状态的历史回执",
 						Detail:    fmt.Sprintf("操作 %s（%s）状态未知，不会自动重放。", a.Operation, a.ID),
 						CreatedAt: time.Now().UTC(),
-					})
+					}); err != nil {
+						return res, err
+					}
 				}
 			}
 		}
@@ -640,7 +759,9 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 		var arts []core.Artifact
 		if err := json.Unmarshal(b, &arts); err == nil {
 			for _, a := range arts {
-				_ = targetStore.UpsertArtifact(ctx, a)
+				if err := targetStore.UpsertArtifact(ctx, a); err != nil {
+					return res, err
+				}
 				res.RestoredArts++
 			}
 		}
@@ -652,7 +773,9 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 		if err := json.Unmarshal(b, &sks); err == nil {
 			for _, sk := range sks {
 				sk.ScriptsDisabled = true
-				_ = reg.Upsert(ctx, sk)
+				if err := reg.Upsert(ctx, sk); err != nil {
+					return res, err
+				}
 				res.RestoredSkills++
 			}
 		}
@@ -662,33 +785,22 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 		var evals []store.EvalCaseRecord
 		if err := json.Unmarshal(b, &evals); err == nil {
 			for _, c := range evals {
-				_ = targetStore.UpsertEvalCase(ctx, c)
+				if err := targetStore.UpsertEvalCase(ctx, c); err != nil {
+					return res, err
+				}
 				res.RestoredEvals++
 			}
 		}
 	}
 
-	totalItems := res.RestoredNodes + res.RestoredEdges + res.RestoredTasks + res.RestoredSkills + res.RestoredArts + res.RestoredEvals
+	totalItems := res.RestoredNodes + res.RestoredEdges + res.RestoredTasks + res.RestoredSkills + res.RestoredArts + res.RestoredEvals + res.RestoredAttachments
 	if err := targetStore.RecordLegacySnapshot(ctx, m.SnapshotID, m.SourcePlatform, totalItems); err != nil {
 		return res, err
 	}
 	return res, nil
 }
 
-func readAndVerifyArchive(archivePath, passphrase string) (Manifest, map[string][]byte, error) {
-	raw, err := os.ReadFile(archivePath)
-	if err != nil {
-		return Manifest{}, nil, err
-	}
-	zipBytes, err := decryptPayload(raw, passphrase)
-	if err != nil {
-		return Manifest{}, nil, err
-	}
-	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
-	if err != nil {
-		return Manifest{}, nil, fmt.Errorf("%w: invalid zip: %v", ErrBadArchive, err)
-	}
-
+func verifyLegacyEntries(ctx context.Context, zr *zip.Reader) (Manifest, map[string][]byte, error) {
 	seen := make(map[string]bool)
 	fileMap := make(map[string][]byte)
 	var totalUnpacked int64
@@ -698,7 +810,7 @@ func readAndVerifyArchive(archivePath, passphrase string) (Manifest, map[string]
 		if !isSafeArchivePath(name) {
 			return Manifest{}, nil, fmt.Errorf("%w: %s", ErrUnsafePath, name)
 		}
-		if f.Mode()&os.ModeSymlink != 0 {
+		if !f.Mode().IsRegular() {
 			return Manifest{}, nil, fmt.Errorf("%w: symlink not allowed: %s", ErrUnsafePath, name)
 		}
 		if seen[name] {
@@ -710,7 +822,7 @@ func readAndVerifyArchive(archivePath, passphrase string) (Manifest, map[string]
 		if err != nil {
 			return Manifest{}, nil, err
 		}
-		limited := io.LimitReader(rc, MaxUnpackedTotalSize-totalUnpacked+1)
+		limited := io.LimitReader(contextReader{ctx, rc}, MaxUnpackedTotalSize-totalUnpacked+1)
 		data, err := io.ReadAll(limited)
 		_ = rc.Close()
 		if err != nil {
@@ -731,35 +843,40 @@ func readAndVerifyArchive(archivePath, passphrase string) (Manifest, map[string]
 	if err := json.Unmarshal(mRaw, &m); err != nil {
 		return Manifest{}, nil, fmt.Errorf("%w: bad manifest json: %v", ErrBadArchive, err)
 	}
+	if m.SnapshotID == "" || len(m.Attachments) > 0 {
+		return Manifest{}, nil, ErrBadArchive
+	}
 	if m.FormatVersion != "" {
 		major, _, _ := strings.Cut(m.FormatVersion, ".")
-		if major != SupportedMajor && major != "0" {
+		if (major != SupportedMajor && major != "0") || m.FormatVersion == streamFormatVersion {
 			return Manifest{}, nil, fmt.Errorf("%w: version %s", ErrUnsupportedVersion, m.FormatVersion)
 		}
 	}
 
-	// Verify exact byte length and SHA-256 for every listed file.
+	// Pass only manifest-verified entries to the import code.
+	verified := make(map[string][]byte, len(m.Files))
 	for _, mf := range m.Files {
-		if !isSafeArchivePath(mf.Path) {
+		if _, duplicate := verified[mf.Path]; duplicate || !isSafeArchivePath(mf.Path) || mf.Path == "manifest.json" {
 			return Manifest{}, nil, fmt.Errorf("%w: manifest path %s", ErrUnsafePath, mf.Path)
 		}
 		data, exists := fileMap[mf.Path]
 		if !exists {
 			return Manifest{}, nil, fmt.Errorf("%w: missing file %s", ErrIntegrityMismatch, mf.Path)
 		}
-		if len(data) != mf.Bytes {
+		if int64(len(data)) != mf.Bytes {
 			return Manifest{}, nil, fmt.Errorf("%w: size mismatch for %s", ErrIntegrityMismatch, mf.Path)
 		}
 		sum := sha256.Sum256(data)
 		if hex.EncodeToString(sum[:]) != mf.SHA256 {
 			return Manifest{}, nil, fmt.Errorf("%w: sha256 mismatch for %s", ErrIntegrityMismatch, mf.Path)
 		}
+		verified[mf.Path] = data
 	}
-	return m, fileMap, nil
+	return m, verified, nil
 }
 
 func isSafeArchivePath(p string) bool {
-	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "\\") || strings.Contains(p, "\x00") {
+	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "\\") || strings.ContainsAny(p, "\x00:") {
 		return false
 	}
 	cleaned := path.Clean(p)

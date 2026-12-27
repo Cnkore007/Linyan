@@ -69,6 +69,11 @@ func TestBuildTrayMenuManualPause30m(t *testing.T) {
 		t.Fatalf("expected explicit reason preserved, got %q", status.PauseReason)
 	}
 	assertMenuItemChecked(t, status.MenuItems, "mode_pause_30m", true)
+	for _, item := range status.MenuItems {
+		if item.ID == "mode_pause_30m" && (item.Action != "mode_none" || !strings.Contains(item.Label, "恢复")) {
+			t.Fatalf("paused tray should offer one-click resume: %+v", item)
+		}
+	}
 	assertMenuItemChecked(t, status.MenuItems, "mode_none", false)
 	assertControlsEnabled(t, status.MenuItems)
 }

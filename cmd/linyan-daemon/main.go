@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,9 +16,11 @@ import (
 	"github.com/Cnkore007/Linyan/internal/demo"
 	"github.com/Cnkore007/Linyan/internal/eval"
 	"github.com/Cnkore007/Linyan/internal/governor"
+	"github.com/Cnkore007/Linyan/internal/keychain"
 	"github.com/Cnkore007/Linyan/internal/learning"
 	"github.com/Cnkore007/Linyan/internal/mcp"
 	"github.com/Cnkore007/Linyan/internal/memory"
+	"github.com/Cnkore007/Linyan/internal/modelsettings"
 	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/routing"
 	"github.com/Cnkore007/Linyan/internal/runtime"
@@ -66,6 +69,8 @@ func (builtinToolLister) ListTools(_ context.Context) ([]mcp.ToolDefinition, err
 }
 
 func main() {
+	desktopToken := strings.TrimSpace(os.Getenv("LINYAN_DESKTOP_TOKEN"))
+	_ = os.Unsetenv("LINYAN_DESKTOP_TOKEN")
 	defaultData := filepath.Join(os.Getenv("HOME"), ".linyan")
 	addr := flag.String("addr", "127.0.0.1:41930", "HTTP listen address (default loopback only)")
 	dataDir := flag.String("data-dir", defaultData, "Local persistent directory for SQLite and backups")
@@ -136,6 +141,10 @@ func main() {
 		router.Register(acpAdapter)
 		log.Printf("linyan-daemon: registered ACP adapter %s (locality_verified=%t)", acpAdapter.ID(), acpAdapter.LocalityVerified())
 	}
+	models, err := modelsettings.Open(*dataDir, keychain.New("com.cnkore.linyan.external-model"), router)
+	if err != nil {
+		log.Fatalf("linyan-daemon: open model settings: %v", err)
+	}
 	sched := scheduler.New(st, mem, sk, ranker, sec, gov, router)
 	evalH := eval.NewHarness(st, sched)
 	_ = evalH.SeedDefaultCases(ctx)
@@ -163,9 +172,11 @@ func main() {
 
 	srv := api.NewServer(st, mem, sk, ranker, sec, gov, sched, *dataDir, *staticDir)
 	srv.SetMCPCatalog(mcpCat)
+	srv.SetModelSettings(models)
 	srv.SetAuthConfig(api.AuthConfig{
-		AllowRemote: *allowRemote,
-		PairingCode: *pairingCode,
+		AllowRemote:  *allowRemote,
+		PairingCode:  *pairingCode,
+		DesktopToken: desktopToken,
 	})
 	if *clusterToken != "" {
 		srv.SetClusterHandler(scheduler.NewClusterLeaseHandler(sched.MultiNode(), *clusterToken))
@@ -174,6 +185,7 @@ func main() {
 
 	pollCtx, cancelPoll := context.WithCancel(context.Background())
 	defer cancelPoll()
+	srv.StartBackupScheduler(pollCtx)
 	if *nativePollInterval > 0 {
 		go func(interval time.Duration) {
 			ticker := time.NewTicker(interval)

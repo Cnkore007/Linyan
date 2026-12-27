@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api/client";
+import { readLocalSourcePreferences, saveLocalSourcePreferences } from "./api/localSourcePreferences";
+import { boundedError } from "./components/PathField";
 import { GovernorView } from "./components/GovernorView";
 import { HomeView } from "./components/HomeView";
 import { LegacyView } from "./components/LegacyView";
@@ -14,7 +16,9 @@ import type {
   Entitlement,
   EvalCaseRecord,
   GovernorStatus,
+  LocalSourceSelection,
   MCPToolSummary,
+  ModelSettings,
   MemoryEdge,
   MemoryNode,
   MemoryTombstone,
@@ -24,6 +28,16 @@ import type {
 } from "./types/linyan";
 
 type Tab = "home" | "memory" | "skills" | "sect" | "governor" | "legacy" | "system";
+
+function serviceHost(endpoint?: string): string | undefined {
+  if (!endpoint) return undefined;
+  try {
+    const url = new URL(endpoint);
+    return url.protocol === "https:" ? url.host : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function App() {
   const [tab, setTab] = useState<Tab>("home");
@@ -43,6 +57,8 @@ export function App() {
     evalCases: EvalCaseRecord[];
   }>({ profile: null, benchmarks: [], mcpTools: [], evalCases: [] });
   const [error, setError] = useState("");
+  const [localSources, setLocalSources] = useState(readLocalSourcePreferences);
+  const [modelSettings, setModelSettings] = useState<ModelSettings | null>(null);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -88,6 +104,54 @@ export function App() {
   useEffect(() => {
     void loadTabData(tab);
   }, [tab, loadTabData]);
+
+  useEffect(() => {
+    if (tab !== "home") return;
+    let active = true;
+    void api.getModelSettings().then(
+      (settings) => { if (active) setModelSettings(settings); },
+      () => { if (active) setModelSettings(null); },
+    );
+    return () => { active = false; };
+  }, [tab]);
+
+  const external = modelSettings?.mode === "external" && modelSettings.external?.key_configured && modelSettings.external.keychain_available
+    ? modelSettings.external : undefined;
+  const externalHost = serviceHost(external?.endpoint);
+  const externalService = externalHost && external ? `${externalHost} · ${external.model}` : undefined;
+  const externalSettingsRevision = external?.settings_revision;
+
+  async function createTask(goal: string, scope: string, localOnly: boolean, sources: LocalSourceSelection[] = [], externalBudgetCents?: number) {
+    if (externalBudgetCents !== undefined) {
+      if (localOnly || sources.length || !external || !externalService || !externalSettingsRevision ||
+        !Number.isSafeInteger(externalBudgetCents) || externalBudgetCents < external.cost_per_call_cents) {
+        throw new Error("请核对外部服务、付费上限和本机来源设置。");
+      }
+      const current = await api.getModelSettings();
+      if (current.mode !== "external" || !current.external.key_configured || !current.external.keychain_available ||
+        current.external.settings_revision !== externalSettingsRevision) {
+        setModelSettings(current);
+        throw new Error("外部服务配置已变更，请核对后重新授权。");
+      }
+      const task = await api.createTask({
+        goal, scope, kind: "general", local_only: false, budget_cap_cents: externalBudgetCents, auto_run: false,
+      });
+      if (!("id" in task) || !task.id) throw new Error("后台未返回任务编号。");
+      try {
+        await api.runExternalTask(task.id, externalBudgetCents, externalSettingsRevision);
+      } catch (cause) {
+        throw new Error(`任务已创建，调用未完成。${boundedError(cause, "请查看任务详情。")}`);
+      } finally {
+        await loadOverview();
+      }
+      return;
+    }
+    await api.createTask({
+      goal, scope, local_only: localOnly || sources.length > 0, budget_cap_cents: 0,
+      auto_run: true, has_template: true, local_sources: sources.length ? sources : undefined,
+    });
+    await loadOverview();
+  }
 
   const openTask = async (id: string) => {
     const det = await api.getTask(id);
@@ -171,6 +235,10 @@ export function App() {
           <TaskWorkbench
             detail={activeDetail}
             onBack={() => setActiveDetail(null)}
+            onRunLocalSources={async (id) => {
+              await api.runLocalSourcesTask(id);
+              await refreshDetailIfOpen(id);
+            }}
             onPause={async (id) => {
               await api.pauseTask(id);
               await refreshDetailIfOpen(id);
@@ -191,10 +259,11 @@ export function App() {
         ) : tab === "home" ? (
           <HomeView
             overview={overview}
-            onCreateTask={async (goal, scope, localOnly) => {
-              await api.createTask({ goal, scope, local_only: localOnly, budget_cap_cents: 0, auto_run: true, has_template: true });
-              await loadOverview();
-            }}
+            localSources={localSources}
+            externalCostCents={externalService && externalSettingsRevision ? external?.cost_per_call_cents : undefined}
+            externalService={externalService}
+            externalSettingsRevision={externalSettingsRevision}
+            onCreateTask={createTask}
             onOpenTask={(id) => void openTask(id)}
             onPauseTask={async (id) => {
               await api.pauseTask(id);
@@ -244,6 +313,12 @@ export function App() {
             benchmarks={sysData.benchmarks}
             mcpTools={sysData.mcpTools}
             evalCases={sysData.evalCases}
+            localSources={localSources}
+            onSaveSources={(sources) => {
+              saveLocalSourcePreferences(sources);
+              setLocalSources(sources);
+            }}
+            onSaveModels={setModelSettings}
             onRefresh={async () => {
               await loadTabData("system");
               await loadOverview();

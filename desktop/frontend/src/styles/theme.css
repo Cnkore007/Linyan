@@ -504,3 +504,36 @@ h3 {
     grid-template-columns: 1fr;
   }
 }
+
+.settings-field {
+  gap: 8px;
+  align-content: start;
+  min-width: 0;
+}
+
+.path-field {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.path-field input {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.settings-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.settings-list > li {
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+
+.settings-path, .alert {
+  overflow-wrap: anywhere;
+}

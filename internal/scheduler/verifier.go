@@ -20,6 +20,7 @@ type BlindReviewInput struct {
 	Grant            core.ContextGrant // Must have Role=="reviewer" and HideAuthorClaims==true
 	Artifact         core.Artifact
 	RawCommits       []string
+	LocalSourceInput []string
 	ReleaseReceipts  []string
 	ForbiddenTerms   []string
 	ExpectedTotalCts int64
@@ -36,7 +37,11 @@ func RunBlindVerification(in BlindReviewInput) (core.Evidence, string, error) {
 		return core.Evidence{}, "", fmt.Errorf("verifier: requires independent blind reviewer grant")
 	}
 
-	digestHash := sha256.Sum256([]byte(in.Artifact.ContentSHA256 + "|" + strings.Join(in.RawCommits, "|") + "|" + strings.Join(in.ReleaseReceipts, "|")))
+	digestInput := in.Artifact.ContentSHA256 + "|" + strings.Join(in.RawCommits, "|") + "|" + strings.Join(in.ReleaseReceipts, "|")
+	if len(in.LocalSourceInput) > 0 {
+		digestInput += "|" + strings.Join(in.LocalSourceInput, "|")
+	}
+	digestHash := sha256.Sum256([]byte(digestInput))
 	ev := core.Evidence{
 		ID:                store.NewID("ev"),
 		TaskID:            in.Task.ID,
@@ -50,6 +55,9 @@ func RunBlindVerification(in BlindReviewInput) (core.Evidence, string, error) {
 	}
 
 	ev.Observations = append(ev.Observations, "已使用只读盲审授权隔离核查（未读取作者自述与草稿过程）")
+	if len(in.LocalSourceInput) > 0 {
+		ev.Observations = append(ev.Observations, fmt.Sprintf("本地来源证据 %d 条纳入核对", len(in.LocalSourceInput)))
+	}
 	repaired := in.Artifact.Content
 
 	// 1. Forbidden internal codenames check.

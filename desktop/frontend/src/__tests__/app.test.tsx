@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { App } from "../App";
 import { formatCents, taskStatusLabel } from "../api/client";
 import { HomeView } from "../components/HomeView";
 import { GovernorView } from "../components/GovernorView";
@@ -65,6 +66,7 @@ const sampleOverview: Overview = {
 describe("Linyan workbench core UI", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("formats cents and task status labels accurately", () => {
@@ -90,6 +92,59 @@ describe("Linyan workbench core UI", () => {
     expect(screen.getByText("历史同步请求状态未知")).toBeInTheDocument();
     expect(screen.getByText("青禾客户周报")).toBeInTheDocument();
     expect(screen.getByText("展开工作台")).toBeInTheDocument();
+  });
+
+  it("opens the workbench when an older daemon returns null for empty lists", async () => {
+    vi.stubGlobal("EventSource", class {
+      addEventListener() {}
+      close() {}
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (path) => {
+      const payload = path === "/api/overview" ? { ...sampleOverview, projects: null, tasks: null, waiting: null } : { mode: "offline" };
+      return new Response(JSON.stringify(payload), { status: 200 });
+    });
+    render(<App />);
+    expect(await screen.findByText(/暂无任务/)).toBeInTheDocument();
+    expect(screen.getByLabelText("主对话输入框")).toBeInTheDocument();
+  });
+
+  it("binds an explicitly approved external run to the displayed model settings revision", async () => {
+    vi.stubGlobal("EventSource", class {
+      addEventListener() {}
+      close() {}
+    });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (path) => {
+      const replies: Record<string, unknown> = {
+        "/api/overview": sampleOverview,
+        "/api/settings/models": {
+          mode: "external",
+          external: { endpoint: "https://model.example", model: "test-model", cost_per_call_cents: 5, key_configured: true, keychain_available: true, settings_revision: "rev-fixture" },
+        },
+        "/api/tasks": { id: "approval-task" },
+        "/api/tasks/approval-task/run": {},
+      };
+      return new Response(JSON.stringify(replies[String(path)]), { status: 200 });
+    });
+    render(<App />);
+    const goal = await screen.findByLabelText("主对话输入框");
+    fireEvent.change(goal, { target: { value: "帮我起草一段简介" } });
+    fireEvent.click(screen.getByLabelText("仅本机处理"));
+    const consent = await screen.findByLabelText(/model\.example.*test-model/);
+    expect(consent).not.toBeChecked();
+    expect(fetch.mock.calls.some(([url]) => url === "/api/tasks")).toBe(false);
+    fireEvent.click(consent);
+    fireEvent.click(screen.getByRole("button", { name: "开始处理" }));
+    await waitFor(() => expect(goal).toHaveValue(""));
+    const create = fetch.mock.calls.find(([url]) => url === "/api/tasks");
+    const run = fetch.mock.calls.find(([url]) => url === "/api/tasks/approval-task/run");
+    expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ auto_run: false, budget_cap_cents: 5, local_only: false });
+    expect(JSON.parse(String(run?.[1]?.body))).toEqual({
+      PreferredEngineID: "configured-external",
+      AllowUpload: true,
+      AllowPaidCall: true,
+      BudgetCapCents: 5,
+      ExpectedModelSettingsRevision: "rev-fixture",
+    });
   });
 
   it("displays foreground protection reason and reserve breakdown in GovernorView", () => {

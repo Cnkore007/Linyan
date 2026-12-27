@@ -33,6 +33,7 @@ export interface Task {
   budget_cap_cents: number;
   local_only: boolean;
   active_run_id?: string;
+  metadata?: { local_sources?: LocalSourceSelection[] };
   created_at: string;
   updated_at: string;
 }
@@ -258,6 +259,30 @@ export interface Overview {
   learning: LearningStats;
 }
 
+export interface LocalSourceSelection {
+  kind: "git" | "folder";
+  path: string;
+}
+
+export interface LegacyAttachment {
+  id: string;
+  name: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface BackupSettings {
+  enabled: boolean;
+  directory: string;
+  interval_minutes: number;
+  passphrase_configured: boolean;
+  keychain_available: boolean;
+  last_success_at?: string;
+  next_run_at?: string;
+  last_error?: string;
+  last_archive_path?: string;
+}
+
 export interface LegacyInspectReport {
   format: string;
   format_version: string;
@@ -273,6 +298,7 @@ export interface LegacyInspectReport {
   task_count: number;
   receipt_count: number;
   artifact_count: number;
+  attachment_count?: number;
   eval_case_count?: number;
   reauth_items: string[];
   conflicts?: string[];
@@ -442,6 +468,29 @@ export interface BaselineMatrix {
 }
 
 export type LocalLLMRuntime = "ollama" | "llama.cpp" | "mlx";
+
+export interface ModelSettingsInput {
+  mode: "offline" | "local" | "external";
+  local: {
+    runtime: "ollama" | "mlx";
+    endpoint: string;
+    model: string;
+  };
+  external: {
+    endpoint: string;
+    model: string;
+    cost_per_call_cents: number;
+    api_key?: string;
+  };
+}
+
+export interface ModelSettings extends ModelSettingsInput {
+  external: Omit<ModelSettingsInput["external"], "api_key"> & {
+    key_configured: boolean;
+    keychain_available: boolean;
+    settings_revision?: string;
+  };
+}
 
 export interface LocalLLMProbeResult {
   runtime: string;

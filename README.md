@@ -27,7 +27,7 @@
 | 前台退让调度 | `internal/governor` | 观影/音频/滑动/会议保护、动态内存预留、控制指令始终放行 |
 | 运行时与路由 | `internal/runtime`, `internal/routing` | 可替换适配器接口，拦截冒充本机的云端代理路径 |
 | 单一调度与盲审 | `internal/scheduler` | 客户周报、分币精确报销核算、短片分镜准备、独立盲审与跨节点租约 |
-| 传承（离线备份） | `internal/legacy` | Argon2id + XChaCha20-Poly1305 加密 `.linyan` 快照、校验与幂等恢复 |
+| 传承（离线备份） | `internal/legacy` | 可加密的 `.linyan` 快照，包含本机附件，支持校验与幂等恢复 |
 | 后台、CLI 与工作台 | `cmd/linyan-daemon`, `cmd/linyan`, `desktop/frontend` | 本机 HTTP/SSE 后台、离线 CLI 工具与 React + TypeScript 工作台 |
 
 ## 第三阶段（M3）增量模块（代码与契约已落地）
@@ -63,6 +63,12 @@ go run ./cmd/linyan-daemon --seed-demo --static-dir desktop/frontend/dist
 ```
 
 打开浏览器访问 `http://127.0.0.1:41930`。
+
+### 在工作台配置本机能力
+
+- **本机任务来源**。在「系统与评测」添加 Git 仓库或文件夹。在「主工作台」按任务选择来源，用于周报和其他本机任务。
+- **推理模型**。在「系统与评测」选择离线、本机 Ollama／MLX 或外部 API。本机模式连接已运行的回环服务。外部 API 的密钥保存在 macOS 钥匙串，每次调用仍需在任务中确认服务、上传和费用上限。
+- **传承**。从「传承附件」添加待备份的本机文件。在「传承」预览和恢复 `.linyan` 档案，恢复后可从附件清单将文件另存到指定目录。启用定期加密备份时，需要指定目录、间隔和口令，并由 macOS 钥匙串保存该口令。
 
 ### 使用命令行（CLI）
 

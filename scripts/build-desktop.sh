@@ -33,10 +33,12 @@ cp -R "$repo_root/desktop/frontend/dist/." "$repo_root/desktop/app/assets/"
 
 echo "[build-desktop] 3/4 Building linyan-daemon companion binary..."
 daemon_ext=""
+daemon_cgo=0
 case "$(uname -s)" in
+  Darwin) daemon_cgo=1 ;; # Enable native macOS Keychain access.
   MINGW*|MSYS*|CYGWIN*) daemon_ext=".exe" ;;
 esac
-(cd "$repo_root" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$out_dir/linyan-daemon${daemon_ext}" ./cmd/linyan-daemon)
+(cd "$repo_root" && CGO_ENABLED="$daemon_cgo" go build -trimpath -ldflags="-s -w" -o "$out_dir/linyan-daemon${daemon_ext}" ./cmd/linyan-daemon)
 
 echo "[build-desktop] 4/4 Packaging native app with Wails..."
 (cd "$repo_root/desktop/app" && go mod tidy && "$wails_bin" build -tags wails -skipbindings -s -o linyan)
@@ -46,6 +48,9 @@ if [ -d "$repo_root/desktop/app/build/bin/linyan.app" ]; then
   cp -R "$repo_root/desktop/app/build/bin/linyan.app" "$out_dir/linyan.app"
   mkdir -p "$out_dir/linyan.app/Contents/Resources"
   cp "$out_dir/linyan-daemon" "$out_dir/linyan.app/Contents/Resources/linyan-daemon"
+  codesign --force --sign - "$out_dir/linyan.app/Contents/Resources/linyan-daemon"
+  codesign --force --sign - "$out_dir/linyan.app"
+  codesign --verify --deep --strict "$out_dir/linyan.app"
   echo "[build-desktop] Built macOS bundle: $out_dir/linyan.app"
 elif [ -f "$repo_root/desktop/app/build/bin/linyan.exe" ]; then
   cp "$repo_root/desktop/app/build/bin/linyan.exe" "$out_dir/linyan.exe"

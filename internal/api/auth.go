@@ -14,10 +14,11 @@ import (
 	"github.com/Cnkore007/Linyan/internal/store"
 )
 
-// AuthConfig controls loopback vs paired-remote access enforcement.
+// AuthConfig controls desktop loopback and paired-remote access enforcement.
 type AuthConfig struct {
-	AllowRemote bool
-	PairingCode string
+	AllowRemote  bool
+	PairingCode  string
+	DesktopToken string
 }
 
 // IsLoopbackAddr returns true only when host:port resolves to a loopback host.
@@ -60,18 +61,27 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		cfg := s.authCfg
 		s.mu.Unlock()
 
-		// Loopback single-machine mode works without bearer friction.
-		if !cfg.AllowRemote {
-			next.ServeHTTP(w, r)
-			return
-		}
 		// Public endpoints permitted prior to pairing.
 		if !strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api/health" || r.URL.Path == "/api/devices/pair" {
 			next.ServeHTTP(w, r)
 			return
 		}
+		if !cfg.AllowRemote && cfg.DesktopToken == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
 
 		hdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if cfg.DesktopToken != "" && IsLoopbackAddr(r.RemoteAddr) &&
+			subtle.ConstantTimeCompare([]byte(hdr), []byte("Bearer "+cfg.DesktopToken)) == 1 {
+			w.Header().Set("X-Linyan-Desktop-Authenticated", "1")
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !cfg.AllowRemote {
+			writeErr(w, http.StatusUnauthorized, "本机桌面模式要求有效的桌面令牌")
+			return
+		}
 		if !strings.HasPrefix(hdr, "Bearer ") {
 			writeErr(w, http.StatusUnauthorized, "远程模式要求有效的设备配对令牌")
 			return

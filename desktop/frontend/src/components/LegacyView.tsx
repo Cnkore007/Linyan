@@ -1,130 +1,131 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api } from "../api/client";
 import type { LegacyInspectReport } from "../types/linyan";
+import { BackupSettingsView } from "./BackupSettingsView";
+import { LegacyAttachments } from "./LegacyAttachments";
+import { boundedError, PathField } from "./PathField";
 
 interface LegacyViewProps {
   onRestored: () => Promise<void>;
 }
 
+type ArchiveAction = "export" | "inspect" | "restore";
+
 export function LegacyView({ onRestored }: LegacyViewProps) {
+  const archiveSection = useRef<HTMLElement>(null);
   const [passphrase, setPassphrase] = useState("");
   const [archivePath, setArchivePath] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [report, setReport] = useState<LegacyInspectReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [attachmentRevision, setAttachmentRevision] = useState(0);
 
-  const handleExport = async () => {
+  function selectArchive(path: string) {
+    setArchivePath(path);
+    setReport(null);
+    setMessage("");
+    setError("");
+  }
+
+  async function runArchiveAction(action: ArchiveAction) {
     setError("");
     setMessage("");
+    setReport(null);
+    setBusy(true);
     try {
-      const res = await api.exportLegacy(passphrase);
-      setArchivePath(res.output_path);
-      setMessage(
-        `已导出一致快照 ${res.snapshot_id}（${res.encrypted ? "AEAD 加密" : "未加密演示模式"}，${res.file_count} 个文件，${res.bytes} B）：${res.output_path}`
-      );
-    } catch (e) {
-      setError((e as Error).message);
+      if (action === "export") {
+        const result = await api.exportLegacy(passphrase);
+        setArchivePath(result.output_path);
+        setMessage(`已导出${result.encrypted ? "加密" : "未加密"}快照 ${result.snapshot_id}，共 ${result.file_count} 个文件。`);
+      } else if (action === "inspect") {
+        setReport(await api.inspectLegacy(archivePath.trim(), passphrase));
+      } else {
+        const result = await api.restoreLegacy(archivePath.trim(), passphrase);
+        setMessage(result.skipped_duplicate_snapshot
+          ? `快照 ${result.snapshot_id} 已恢复过。`
+          : `已恢复快照 ${result.snapshot_id}，包含 ${result.restored_nodes} 条记忆、${result.restored_attachments ?? 0} 个附件和 ${result.paused_items} 项已暂停任务。待自动执行动作 ${result.pending_actions} 个。`);
+        setAttachmentRevision((value) => value + 1);
+        await onRestored();
+      }
+    } catch (cause) {
+      setError(boundedError(cause, "无法处理传承档案。"));
+    } finally {
+      setBusy(false);
     }
-  };
-
-  const handleInspect = async () => {
-    setError("");
-    setMessage("");
-    try {
-      const rep = await api.inspectLegacy(archivePath.trim(), passphrase);
-      setReport(rep);
-    } catch (e) {
-      setReport(null);
-      setError((e as Error).message);
-    }
-  };
-
-  const handleRestore = async () => {
-    setError("");
-    setMessage("");
-    try {
-      const res = await api.restoreLegacy(archivePath.trim(), passphrase);
-      setMessage(
-        res.skipped_duplicate_snapshot
-          ? `快照 ${res.snapshot_id} 已导入过，已幂等跳过（未产生重复记录）。`
-          : `已恢复快照 ${res.snapshot_id}：记忆 ${res.restored_nodes} 条，已暂停任务 ${res.paused_items} 项，待自动执行动作 ${res.pending_actions} 个。`
-      );
-      await onRestored();
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
+  }
 
   return (
     <div className="stack">
-      <section className="card stack">
+      <section ref={archiveSection} className="card stack">
         <div>
-          <h2>传承（离线加密备份与换机）</h2>
-          <p className="muted">无需账号与网络。使用 Argon2id + XChaCha20-Poly1305 认证加密，不包含 API 密钥、密码或会话令牌。</p>
+          <h2>传承（离线备份与换机）</h2>
+          <p className="muted">快照可离线导出和恢复，包含已添加的附件。导出时填写口令即可加密档案。</p>
         </div>
 
         <div className="grid-2">
-          <div className="stack" style={{ gap: 8 }}>
-            <label className="muted">备份加密 / 解密口令（留空则导出未加密档案）</label>
+          <label className="stack settings-field muted">
+            加密或恢复口令（留空导出未加密档案）
             <input
               type="password"
               className="field-input"
+              autoComplete="off"
+              disabled={busy}
               value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              placeholder="输入用户自保管的口令"
+              onChange={(event) => { setPassphrase(event.target.value); setReport(null); }}
             />
-          </div>
-          <div className="stack" style={{ gap: 8 }}>
-            <label className="muted">档案路径（.linyan）</label>
-            <input
-              className="field-input"
-              value={archivePath}
-              onChange={(e) => setArchivePath(e.target.value)}
-              placeholder="导出后自动填充，或填入已有 .linyan 路径"
-            />
-          </div>
+          </label>
+          <PathField label="档案路径（.linyan）" kind="file" value={archivePath} onChange={selectArchive} disabled={busy} />
         </div>
 
         <div className="row-left">
-          <button type="button" className="btn btn-primary" onClick={handleExport}>
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void runArchiveAction("export")}>
             创建传承快照
           </button>
-          <button type="button" className="btn" onClick={handleInspect} disabled={!archivePath.trim()}>
+          <button type="button" className="btn" onClick={() => void runArchiveAction("inspect")} disabled={busy || !archivePath.trim()}>
             离线预览与校验
           </button>
-          <button type="button" className="btn" onClick={handleRestore} disabled={!archivePath.trim()}>
-            幂等恢复（保留冲突）
+          <button type="button" className="btn" onClick={() => void runArchiveAction("restore")} disabled={busy || !archivePath.trim()}>
+            恢复档案（保留冲突）
           </button>
         </div>
 
-        {message && <div className="alert">{message}</div>}
-        {error && <div className="alert danger">{error}</div>}
+        {busy && <div className="muted" role="status">正在处理传承档案…</div>}
+        {message && <div className="alert" role="status">{message}</div>}
+        {error && <div className="alert danger" role="alert">{error}</div>}
       </section>
 
       {report && (
         <section className="card stack">
           <div className="row">
-            <h3>预览报告：{report.snapshot_id}</h3>
-            <span className="chip">{report.encrypted ? "已加密 AEAD" : "未加密"}</span>
+            <h3 className="settings-path">快照 {report.snapshot_id}</h3>
+            <span className="chip">{report.encrypted ? "已加密" : "未加密"}</span>
           </div>
           <div className="grid-3">
-            <div>记忆节点：{report.node_count}</div>
-            <div>关系边：{report.edge_count}</div>
-            <div>已遗忘墓碑：{report.tombstone_count}</div>
-            <div>功法：{report.skill_count}</div>
-            <div>任务（恢复默认暂停）：{report.task_count}</div>
-            <div>历史回执：{report.receipt_count}</div>
+            <div>记忆节点 · {report.node_count}</div>
+            <div>关系边 · {report.edge_count}</div>
+            <div>已遗忘墓碑 · {report.tombstone_count}</div>
+            <div>功法 · {report.skill_count}</div>
+            <div>任务（恢复后暂停） · {report.task_count}</div>
+            <div>历史回执 · {report.receipt_count}</div>
+            <div>附件 · {report.attachment_count ?? 0}</div>
           </div>
-          <div className="alert warn">
-            <strong>恢复后需本人重新确认：</strong>
-            <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
-              {report.reauth_items.map((item, i) => (
-                <li key={i}>{item}</li>
-              ))}
-            </ul>
-          </div>
+          {!!report.reauth_items?.length && (
+            <div className="alert warn">
+              <strong>恢复后需本人重新确认</strong>
+              <ul>
+                {report.reauth_items.map((item, index) => <li key={index}>{item}</li>)}
+              </ul>
+            </div>
+          )}
         </section>
       )}
+      <LegacyAttachments revision={attachmentRevision} archiveBusy={busy} />
+      <BackupSettingsView onArchive={(path) => {
+        if (busy) return;
+        selectArchive(path);
+        archiveSection.current?.scrollIntoView?.({ block: "start" });
+      }} />
     </div>
   );
 }

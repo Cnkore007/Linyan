@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +20,7 @@ var (
 	ErrUnverifiedLocality = errors.New("runtime: endpoint cannot prove local-only execution (e.g. cloud proxy model)")
 	ErrUploadNotPermitted = errors.New("runtime: remote inference requires explicit upload permission")
 	ErrPaidNotPermitted   = errors.New("runtime: paid endpoint requires explicit paid permission and budget")
+	ErrInferenceApproval  = errors.New("runtime: external inference requires explicit task approval")
 )
 
 // OpenAICompatConfig configures an optional user-provided Ollama/llama.cpp/cloud endpoint.
@@ -26,6 +29,9 @@ type OpenAICompatConfig struct {
 	Endpoint         string
 	Model            string
 	APIKey           string
+	LookupAPIKey     func() (string, error)
+	SettingsRevision string
+	HTTPClient       *http.Client
 	ClaimedLocal     bool
 	CloudProxyModel  bool // e.g. Ollama local URL routing to a cloud model
 	CostPerCallCents int64
@@ -44,10 +50,13 @@ func NewOpenAICompatibleAdapter(cfg OpenAICompatConfig) *OpenAICompatibleAdapter
 	if to <= 0 {
 		to = 30 * time.Second
 	}
-	return &OpenAICompatibleAdapter{
-		cfg:    cfg,
-		client: &http.Client{Timeout: to},
+	client := http.Client{}
+	if cfg.HTTPClient != nil {
+		client = *cfg.HTTPClient
 	}
+	client.Timeout = to
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &OpenAICompatibleAdapter{cfg: cfg, client: &client}
 }
 
 func (a *OpenAICompatibleAdapter) ID() string      { return a.cfg.ID }
@@ -72,7 +81,7 @@ func (a *OpenAICompatibleAdapter) Locality() string {
 // LocalityVerified returns true ONLY when the endpoint is loopback AND does not
 // proxy to a cloud model (e.g. Ollama cloud tags).
 func (a *OpenAICompatibleAdapter) LocalityVerified() bool {
-	if !a.cfg.ClaimedLocal || a.cfg.CloudProxyModel {
+	if a.cfg.ID == ConfiguredExternalID || !a.cfg.ClaimedLocal || a.cfg.CloudProxyModel {
 		return false
 	}
 	if strings.Contains(strings.ToLower(a.cfg.Model), ":cloud") || strings.Contains(strings.ToLower(a.cfg.Model), "-cloud") {
@@ -101,10 +110,13 @@ func (a *OpenAICompatibleAdapter) IsolationCaps() IsolationCaps {
 	}
 }
 func (a *OpenAICompatibleAdapter) SupportsOperation(op string) bool {
+	if a.cfg.ID == ConfiguredExternalID {
+		return op == string(core.TaskKindGeneral)
+	}
 	return op == "draft_explanation" || op == "weekly_report" || op == "general"
 }
 
-func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.CapabilityRequest, _ core.ContextGrant) (core.ExecutionReceipt, error) {
+func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.CapabilityRequest, grant core.ContextGrant) (core.ExecutionReceipt, error) {
 	isLocal := a.LocalityVerified()
 	if req.LocalOnly && !isLocal {
 		return core.ExecutionReceipt{}, ErrUnverifiedLocality
@@ -116,28 +128,54 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.Capabili
 		return core.ExecutionReceipt{}, ErrPaidNotPermitted
 	}
 
-	payload := map[string]any{
-		"model": a.cfg.Model,
-		"messages": []map[string]string{
-			{"role": "user", "content": fmt.Sprintf("Task: %s", req.Operation)},
-		},
-		"temperature": 0,
+	prompt := fmt.Sprintf("Task: %s", req.Operation)
+	endpoint := strings.TrimRight(a.cfg.Endpoint, "/")
+	key := a.cfg.APIKey
+	if a.cfg.ID == ConfiguredExternalID {
+		if err := a.authorizeExternal(req, grant); err != nil {
+			return core.ExecutionReceipt{}, err
+		}
+		var err error
+		endpoint, err = ValidateExternalEndpoint(endpoint)
+		if err != nil {
+			return core.ExecutionReceipt{}, err
+		}
+		prompt, err = ConfiguredPrompt(req)
+		if err != nil {
+			return core.ExecutionReceipt{}, err
+		}
+		if a.cfg.LookupAPIKey == nil {
+			return core.ExecutionReceipt{}, errors.New("runtime: external API credential unavailable")
+		}
+		key, err = a.cfg.LookupAPIKey()
+		if err != nil || !ValidAPIKey(key) {
+			return core.ExecutionReceipt{}, errors.New("runtime: external API credential unavailable")
+		}
 	}
-	body, _ := json.Marshal(payload)
-	urlStr := strings.TrimRight(a.cfg.Endpoint, "/") + "/v1/chat/completions"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(body))
+	payload := map[string]any{
+		"model":       a.cfg.Model,
+		"messages":    []map[string]string{{"role": "user", "content": prompt}},
+		"temperature": 0,
+		"max_tokens":  1024,
+		"stream":      false,
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return core.ExecutionReceipt{}, err
 	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return core.ExecutionReceipt{}, errors.New("runtime: invalid inference request URL")
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if a.cfg.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	if key != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+key)
 	}
 
 	start := time.Now()
 	resp, err := a.client.Do(httpReq)
 	if err != nil {
-		return core.ExecutionReceipt{}, err
+		return core.ExecutionReceipt{}, errors.New("runtime: inference request failed")
 	}
 	defer resp.Body.Close()
 
@@ -152,18 +190,74 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.Capabili
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return core.ExecutionReceipt{}, err
+	const maxResponseBytes = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil || len(data) > maxResponseBytes || json.Unmarshal(data, &parsed) != nil {
+		return core.ExecutionReceipt{}, errors.New("runtime: invalid inference response")
 	}
-	text := ""
-	if len(parsed.Choices) > 0 {
-		text = parsed.Choices[0].Message.Content
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		return core.ExecutionReceipt{}, errors.New("runtime: empty inference response")
+	}
+	text := parsed.Choices[0].Message.Content
+	if key != "" {
+		text = strings.ReplaceAll(text, key, "[redacted]")
 	}
 	return core.ExecutionReceipt{
 		Status:          "completed",
 		EngineID:        a.cfg.ID,
 		ArtifactContent: text,
 		CostCents:       a.cfg.CostPerCallCents,
+		Observations:    a.costObservations(),
 		DurationMs:      time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// ValidateExternalEndpoint accepts HTTPS OpenAI-compatible base URLs with an optional /v1 suffix.
+func ValidateExternalEndpoint(endpoint string) (string, error) {
+	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(endpoint, "#") {
+		return "", errors.New("runtime: external endpoint must be an HTTPS base URL without credentials, query, or fragment")
+	}
+	return strings.TrimSuffix(endpoint, "/v1"), nil
+}
+
+// ValidAPIKey limits credentials to visible characters permitted in a bearer header.
+func ValidAPIKey(key string) bool {
+	if key == "" || len(key) > 4096 {
+		return false
+	}
+	for _, char := range key {
+		if char < 0x21 || char > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *OpenAICompatibleAdapter) authorizeExternal(req core.CapabilityRequest, grant core.ContextGrant) error {
+	if a.cfg.CostPerCallCents <= 0 {
+		return ErrPaidNotPermitted
+	}
+	if !a.MatchesExternalSettings(req) || !a.SupportsOperation(req.Operation) || req.Deterministic || req.PreferredEngineID != a.cfg.ID ||
+		grant.Role != "author" || grant.TaskID == "" || grant.TaskID != req.TaskID ||
+		grant.TaskRevision != req.TaskRevision || !slices.Contains(grant.AllowedScopes, req.Scope) ||
+		grant.RevokedAt != nil || grant.ExpiresAt == nil || !time.Now().Before(*grant.ExpiresAt) ||
+		!slices.Contains(grant.AllowedActions, ExternalInferenceAction) || slices.Contains(grant.DeniedActions, ExternalInferenceAction) {
+		return ErrInferenceApproval
+	}
+	return nil
+}
+
+// MatchesExternalSettings binds task approval to the provider configuration shown to the user.
+func (a *OpenAICompatibleAdapter) MatchesExternalSettings(req core.CapabilityRequest) bool {
+	approved, _ := req.Inputs["external_settings_revision"].(string)
+	return a.cfg.SettingsRevision != "" && approved == a.cfg.SettingsRevision
+}
+
+func (a *OpenAICompatibleAdapter) costObservations() []string {
+	if a.cfg.ID == ConfiguredExternalID {
+		return []string{"费用按设置估算，实际账单由外部服务提供。"}
+	}
+	return nil
 }

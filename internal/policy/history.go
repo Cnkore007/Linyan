@@ -174,6 +174,13 @@ func ListPolicyHistory(ctx context.Context, db *sql.DB, scope string) ([]PolicyH
 	if db == nil {
 		return nil, ErrNilDB
 	}
+	return QueryPolicyHistory(ctx, db, scope)
+}
+
+// QueryPolicyHistory reads audit records through a database or an existing transaction.
+func QueryPolicyHistory(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, scope string) ([]PolicyHistoryEntry, error) {
 
 	var rows *sql.Rows
 	var err error

@@ -112,3 +112,37 @@ func TestRemotePairingAuthAndRevocation(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestDesktopAuthRequiresLoopbackBearer(t *testing.T) {
+	srv := &Server{}
+	srv.SetAuthConfig(AuthConfig{DesktopToken: "test-desktop-token"})
+	handler := srv.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	cases := []struct {
+		name, path, addr, bearer string
+		status                   int
+		authenticated            bool
+	}{
+		{"missing", "/api/governor", "127.0.0.1:8000", "", http.StatusUnauthorized, false},
+		{"invalid", "/api/governor", "127.0.0.1:8000", "Bearer wrong", http.StatusUnauthorized, false},
+		{"remote", "/api/governor", "192.0.2.1:8000", "Bearer test-desktop-token", http.StatusUnauthorized, false},
+		{"valid IPv6", "/api/governor", "[::1]:8000", "Bearer test-desktop-token", http.StatusOK, true},
+		{"health", "/api/health", "127.0.0.1:8000", "", http.StatusOK, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.RemoteAddr = tc.addr
+			req.Header.Set("Authorization", tc.bearer)
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+			if got := resp.Code; got != tc.status {
+				t.Fatalf("status = %d, want %d", got, tc.status)
+			}
+			if got := resp.Header().Get("X-Linyan-Desktop-Authenticated") == "1"; got != tc.authenticated {
+				t.Fatalf("desktop auth marker presence = %t, want %t", got, tc.authenticated)
+			}
+		})
+	}
+}

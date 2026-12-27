@@ -10,6 +10,9 @@ import (
 // DefaultLoopbackAddr is the default loopback-only HTTP address for linyan-daemon.
 const DefaultLoopbackAddr = "127.0.0.1:41930"
 
+// DesktopTokenEnv is the companion daemon's desktop bearer credential variable.
+const DesktopTokenEnv = "LINYAN_DESKTOP_TOKEN"
+
 // TrayState classifies the coarse desktop tray indicator state.
 type TrayState string
 
@@ -158,11 +161,17 @@ func BuildTrayMenu(govStatus GovernorSnapshot) TrayStatus {
 		})
 	}
 
+	pause := TrayMenuItem{ID: "mode_pause_30m", Label: "暂停后台 30 分钟", Action: "mode_pause_30m", Enabled: true, Shortcut: "CommandOrControl+Shift+P"}
+	if manualMode == "pause_30m" {
+		pause.Label = "恢复后台（自动退让）"
+		pause.Action = "mode_none"
+		pause.Checked = true
+	}
 	items = append(items,
 		TrayMenuItem{ID: "sep_modes", Separator: true},
+		pause,
 		TrayMenuItem{ID: "mode_none", Label: "自动退让（默认）", Action: "mode_none", Enabled: true, Checked: manualMode == "none"},
 		TrayMenuItem{ID: "mode_foreground_first", Label: "前台优先保护", Action: "mode_foreground_first", Enabled: true, Checked: manualMode == "foreground_first"},
-		TrayMenuItem{ID: "mode_pause_30m", Label: "暂停后台 30 分钟", Action: "mode_pause_30m", Enabled: true, Checked: manualMode == "pause_30m", Shortcut: "CommandOrControl+Shift+P"},
 		TrayMenuItem{ID: "mode_away", Label: "离开模式（允许整理）", Action: "mode_away", Enabled: true, Checked: manualMode == "away"},
 		TrayMenuItem{ID: "sep_quit", Separator: true},
 		TrayMenuItem{ID: "quit", Label: "退出灵衍", Action: "quit", Enabled: true},
@@ -198,6 +207,7 @@ func BuildOfflineTrayMenu(reason string) TrayStatus {
 			{ID: "status_headline", Label: "状态：后台未连接", Enabled: false},
 			{ID: "status_reason", Label: fmt.Sprintf("原因：%s", msg), Enabled: false},
 			{ID: "sep_quit", Separator: true},
+			{ID: "mode_pause_30m", Label: "暂停后台 30 分钟（暂不可用）", Enabled: false},
 			{ID: "retry_connect", Label: "重新连接本机后台", Action: "retry_connect", Enabled: true},
 			{ID: "quit", Label: "退出灵衍", Action: "quit", Enabled: true},
 		},

@@ -2,10 +2,12 @@ import { useState } from "react";
 import { formatCents, taskStatusLabel } from "../api/client";
 import type { TaskDetail } from "../types/linyan";
 import { LargeTextPreview } from "./LargeTextPreview";
+import { boundedError } from "./PathField";
 
 interface TaskWorkbenchProps {
   detail: TaskDetail;
   onBack: () => void;
+  onRunLocalSources?: (taskId: string) => Promise<void>;
   onPause: (id: string) => Promise<void>;
   onCancel: (id: string) => Promise<void>;
   onRevise: (id: string, goal: string) => Promise<void>;
@@ -15,8 +17,9 @@ interface TaskWorkbenchProps {
   ) => Promise<void>;
 }
 
-export function TaskWorkbench({ detail, onBack, onPause, onCancel, onRevise, onCorrection }: TaskWorkbenchProps) {
+export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCancel, onRevise, onCorrection }: TaskWorkbenchProps) {
   const { task, runs, artifacts, evidences, actions, grants, waiting } = detail;
+  const localSources = task.metadata?.local_sources ?? [];
   const latestRun = runs[0];
   const latestArt = artifacts[0];
   const latestEv = evidences[0];
@@ -27,6 +30,21 @@ export function TaskWorkbench({ detail, onBack, onPause, onCancel, onRevise, onC
   const [corrText, setCorrText] = useState("");
   const [promote, setPromote] = useState(false);
   const [notice, setNotice] = useState("");
+  const [runningSources, setRunningSources] = useState(false);
+  const [sourceError, setSourceError] = useState("");
+
+  async function rerunSources() {
+    if (!onRunLocalSources) return;
+    setSourceError("");
+    setRunningSources(true);
+    try {
+      await onRunLocalSources(task.id);
+    } catch (cause) {
+      setSourceError(boundedError(cause, "无法重新读取此任务的本地来源。"));
+    } finally {
+      setRunningSources(false);
+    }
+  }
 
   const handleRevise = async () => {
     if (!reviseText.trim()) return;
@@ -67,6 +85,11 @@ export function TaskWorkbench({ detail, onBack, onPause, onCancel, onRevise, onC
           </span>
         </div>
         <div className="row-left">
+          {onRunLocalSources && localSources.length > 0 && task.status !== "cancelled" && (
+            <button type="button" className="btn" disabled={runningSources} onClick={() => void rerunSources()}>
+              {runningSources ? "读取中…" : "重新读取本地来源"}
+            </button>
+          )}
           {task.status !== "cancelled" && task.status !== "paused" && (
             <button type="button" className="btn" onClick={() => onPause(task.id)}>
               暂停
@@ -81,6 +104,7 @@ export function TaskWorkbench({ detail, onBack, onPause, onCancel, onRevise, onC
       </div>
 
       {notice && <div className="alert">{notice}</div>}
+      {sourceError && <div className="alert danger" role="alert">{sourceError}</div>}
 
       <section className="card">
         <div className="row" style={{ marginBottom: 12 }}>
@@ -90,12 +114,17 @@ export function TaskWorkbench({ detail, onBack, onPause, onCancel, onRevise, onC
             {task.local_only ? "仅本机" : "允许按授权外发"}
           </span>
         </div>
+        {localSources.length > 0 && (
+          <ul aria-label="本地来源" style={{ overflowWrap: "anywhere" }}>
+            {localSources.map(({ kind, path }) => <li key={`${kind}:${path}`}>{kind === "git" ? "Git" : "文件夹"} · {path}</li>)}
+          </ul>
+        )}
         <div className="grid-3">
           <div className="alert">
             <strong>执行器与花费</strong>
             <div style={{ marginTop: 4 }}>
               {latestRun ? `${latestRun.executor_id}（第 ${latestRun.epoch} 次尝试）` : "尚未运行"}
-              <div>实付成本：{formatCents(latestRun?.cost_cents ?? 0)}</div>
+              <div>{latestRun?.engine_id === "configured-external" ? "预计调用费用" : "实付成本"}：{formatCents(latestRun?.cost_cents ?? 0)}</div>
             </div>
           </div>
           <div className={`alert ${latestEv?.verdict === "fail" ? "danger" : latestEv?.verdict === "warn" ? "warn" : ""}`}>
