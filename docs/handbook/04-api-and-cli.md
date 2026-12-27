@@ -43,9 +43,13 @@
 | `POST` | `/api/devices/pair` | 凭一次性配对码换取设备令牌（`ly_dev_*`） |
 | `GET` | `/api/devices` | 列出已配对设备（隐藏令牌明文） |
 | `DELETE` | `/api/devices/{id}` | 立即吊销已配对设备 |
+| `POST` | `/api/policy` | 新增/更新策略并写入不可变 `policy_history` 审计版本 |
 | `GET` | `/api/policy/history?scope=` | 查询不可变策略变更历史（默认 `project:qinghe`，空返回 `[]`） |
 | `POST` | `/api/policy/rollback` | 回滚目标策略版本为新递增版本并广播 `policy_rolled_back` |
 | `GET` | `/api/sect/expiring?within_hours=` | 快过期额度池提醒（默认 `168` 小时，`never_auto_consume: true`） |
+| `POST` | `/api/sect/sync` | 显式授权后经 `HTTPReadOnlyConnector` 只读拉取并持久化权益来源 |
+| `POST` | `/api/mcp/sync` | 仅限受信任 Streamable HTTP/HTTPS 端点同步精简 MCP 工具摘要（禁远程 `stdio`） |
+| `POST` | `/cluster/leases/{acquire,heartbeat,complete,reconcile}` | 仅当配置 `--cluster-token` 时挂载，强制常时间 Bearer 校验与 Epoch 围栏 |
 | `GET` | `/api/governor/native` | 当前粗粒度原生信号快照（热状态、内存压力、电源、音频、EcoQoS） |
 | `GET` | `/api/device/baseline` | `8GB` / `16GB` / `24GB+` 档位基准对照矩阵（真机未测项为 `real_device_pending`） |
 | `POST` | `/api/device/local-llm/probe` | 探测显式指定的回环本地推理服务（拦截非回环与 `:cloud`/代理模型） |
@@ -66,15 +70,14 @@ linyan seed
 linyan task list | create | show <id> | pause <id> | cancel <id> | revise <id> <goal>
 linyan memory list | search --scope <scope> --q <query> | add | forget <id> | consolidate --scope <scope>
 linyan skill list | select <query>
-linyan mcp list
-linyan sect list | evaluate
+linyan mcp list | sync --id <id> --url <URL> --trusted
+linyan sect list | evaluate | expiring [--within-hours <N>] | sync --url <URL> [--name <name>] --authorized
 linyan governor status | set <none|foreground_first|pause_30m|away>
 linyan device
 linyan device baseline
 linyan device probe-local --runtime <ollama|llama.cpp|mlx> --endpoint http://127.0.0.1:11434 [--model <name>]
 linyan policy history [--scope <scope>]
 linyan policy rollback --scope <scope> --to-version <N> [--reason <text>]
-linyan sect expiring [--within-hours <N>]
 linyan eval run
 linyan --data-dir ~/.linyan legacy export --out backup.linyan --passphrase "..."
 linyan legacy inspect --file backup.linyan --passphrase "..."
@@ -83,3 +86,11 @@ linyan --data-dir ~/.linyan legacy restore --file backup.linyan --passphrase "..
 
 > [!TIP]
 > `legacy` 子命令完全离线运行，不要求 `linyan-daemon` 正在运行。
+
+## 后台启动参数（`cmd/linyan-daemon`）
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--native-poll-interval` | `15s` | 后台周期采集粗粒度原生 OS 信号并喂入 `Governor`（设为 `0` 关闭） |
+| `--cluster-token` | 空（不挂载） | 配置后挂载受 Bearer 令牌保护的 `/cluster/leases/*` 租约心跳路由 |
+| `--acp-endpoint` / `--acp-model` / `--acp-id` | 空 | 可选注册 ACP 适配器（仍强制 `LocalityVerified()` 校验） |

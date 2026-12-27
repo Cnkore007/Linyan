@@ -73,12 +73,59 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate schema: %w", err)
 	}
+	if err := ensureEntitlementColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: migrate entitlements: %w", err)
+	}
 	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', '1')`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: set schema version: %w", err)
 	}
 
 	return &Store{db: db, path: path, memory: isMem}, nil
+}
+
+// ensureEntitlementColumns upgrades pre-M3 SQLite databases idempotently by adding
+// provenance columns (source, fetched_at, effective_at, evidence_meta_json) if missing.
+func ensureEntitlementColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(entitlements)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	additions := []struct {
+		name string
+		ddl  string
+	}{
+		{"source", `ALTER TABLE entitlements ADD COLUMN source TEXT NOT NULL DEFAULT ''`},
+		{"fetched_at", `ALTER TABLE entitlements ADD COLUMN fetched_at TEXT`},
+		{"effective_at", `ALTER TABLE entitlements ADD COLUMN effective_at TEXT`},
+		{"evidence_meta_json", `ALTER TABLE entitlements ADD COLUMN evidence_meta_json TEXT NOT NULL DEFAULT '{}'`},
+	}
+	for _, col := range additions {
+		if !existing[col.name] {
+			if _, err := db.Exec(col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // DB exposes the underlying *sql.DB for specialized package queries (e.g., atomic reservations).

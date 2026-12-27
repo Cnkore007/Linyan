@@ -39,10 +39,11 @@
 - 不修改 `internal/store/schema.go` 基线，由 `policy.EnsureHistorySchema(ctx, db)` 幂等建表，并创建 `trg_policy_history_no_update` 与 `trg_policy_history_no_delete` 触发器保护审计历史不可篡改。
 - 关键列与快照结构：`id`、`policy_id`、`scope`、`version`、`snapshot_json`、`snapshot_sha256`、`actor`、`reason`、`rollback_from_version`（仅回滚新增版本非空）、`created_at`。
 - 回滚策略时通过 `RollbackPolicy` **追加一条递增版本号记录**，绝不删除或改写旧版本。
+- `demo.Seed`、`POST /api/policy` 与 `scheduler.ReviseTask` 均会写入不可变历史，并在 `.linyan` 备份中导出 `preferences/policy_history.json`。
 
 ### `Entitlement` 可选来源元数据（`internal/sect/sect.go`）
 
-在原有权益记录上新增 4 个 `omitempty` 可选字段，向后兼容既有 JSON 与 SQLite 记录：
+`entitlements` 表已持久化以下 4 列（`store.Open` 会通过 `ensureEntitlementColumns` 对旧库执行幂等 `ALTER TABLE` 升级），向后兼容既有 JSON 与 SQLite 记录：
 
 | 字段 | JSON 键 | 用途 |
 |---|---|---|

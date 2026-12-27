@@ -3,6 +3,7 @@ package sect
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -95,6 +96,20 @@ func (l *Ledger) UpsertEntitlement(ctx context.Context, e Entitlement) error {
 	if e.ExpiresAt != nil {
 		exp = sql.NullString{String: e.ExpiresAt.UTC().Format(time.RFC3339Nano), Valid: true}
 	}
+	var fetched sql.NullString
+	if e.FetchedAt != nil {
+		fetched = sql.NullString{String: e.FetchedAt.UTC().Format(time.RFC3339Nano), Valid: true}
+	}
+	var effective sql.NullString
+	if e.EffectiveAt != nil {
+		effective = sql.NullString{String: e.EffectiveAt.UTC().Format(time.RFC3339Nano), Valid: true}
+	}
+	metaJSON := "{}"
+	if len(e.EvidenceMeta) > 0 {
+		if b, err := json.Marshal(e.EvidenceMeta); err == nil {
+			metaJSON = string(b)
+		}
+	}
 	prepaid := 0
 	if e.PrepaidActive {
 		prepaid = 1
@@ -102,19 +117,23 @@ func (l *Ledger) UpsertEntitlement(ctx context.Context, e Entitlement) error {
 	_, err := l.store.DB().ExecContext(ctx, `
 		INSERT INTO entitlements(id, provider, product, plan_name, entry_type, verification_state,
 			billing_entity, payment_model, prepaid_active, quota_pool_id, remaining_units, unit_name,
-			expires_at, evidence_at, notes, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			expires_at, evidence_at, source, fetched_at, effective_at, evidence_meta_json, notes, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			provider=excluded.provider, product=excluded.product, plan_name=excluded.plan_name,
 			entry_type=excluded.entry_type, verification_state=excluded.verification_state,
 			billing_entity=excluded.billing_entity, payment_model=excluded.payment_model,
 			prepaid_active=excluded.prepaid_active, quota_pool_id=excluded.quota_pool_id,
 			remaining_units=excluded.remaining_units, unit_name=excluded.unit_name,
-			expires_at=excluded.expires_at, evidence_at=excluded.evidence_at, notes=excluded.notes,
-			updated_at=excluded.updated_at`,
+			expires_at=excluded.expires_at, evidence_at=excluded.evidence_at,
+			source=excluded.source, fetched_at=excluded.fetched_at,
+			effective_at=excluded.effective_at, evidence_meta_json=excluded.evidence_meta_json,
+			notes=excluded.notes, updated_at=excluded.updated_at`,
 		e.ID, e.Provider, e.Product, e.PlanName, string(e.EntryType), string(e.VerificationState),
 		e.BillingEntity, e.PaymentModel, prepaid, e.QuotaPoolID, rem, e.UnitName,
-		exp, e.EvidenceAt.Format(time.RFC3339Nano), e.Notes, e.UpdatedAt.Format(time.RFC3339Nano),
+		exp, e.EvidenceAt.Format(time.RFC3339Nano),
+		e.Source, fetched, effective, metaJSON,
+		e.Notes, e.UpdatedAt.Format(time.RFC3339Nano),
 	)
 	return err
 }
@@ -123,7 +142,7 @@ func (l *Ledger) ListEntitlements(ctx context.Context) ([]Entitlement, error) {
 	rows, err := l.store.DB().QueryContext(ctx, `
 		SELECT id, provider, product, plan_name, entry_type, verification_state,
 			billing_entity, payment_model, prepaid_active, quota_pool_id, remaining_units, unit_name,
-			expires_at, evidence_at, notes, updated_at
+			expires_at, evidence_at, source, fetched_at, effective_at, evidence_meta_json, notes, updated_at
 		FROM entitlements ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
@@ -132,13 +151,13 @@ func (l *Ledger) ListEntitlements(ctx context.Context) ([]Entitlement, error) {
 	var out []Entitlement
 	for rows.Next() {
 		var e Entitlement
-		var et, vs, evAt, upd string
+		var et, vs, evAt, metaJSON, upd string
 		var prepaid int
 		var rem sql.NullInt64
-		var exp sql.NullString
+		var exp, fetched, effective sql.NullString
 		if err := rows.Scan(&e.ID, &e.Provider, &e.Product, &e.PlanName, &et, &vs,
 			&e.BillingEntity, &e.PaymentModel, &prepaid, &e.QuotaPoolID, &rem, &e.UnitName,
-			&exp, &evAt, &e.Notes, &upd); err != nil {
+			&exp, &evAt, &e.Source, &fetched, &effective, &metaJSON, &e.Notes, &upd); err != nil {
 			return nil, err
 		}
 		e.EntryType = EntryType(et)
@@ -151,6 +170,20 @@ func (l *Ledger) ListEntitlements(ctx context.Context) ([]Entitlement, error) {
 		if exp.Valid && exp.String != "" {
 			t, _ := time.Parse(time.RFC3339Nano, exp.String)
 			e.ExpiresAt = &t
+		}
+		if fetched.Valid && fetched.String != "" {
+			t, _ := time.Parse(time.RFC3339Nano, fetched.String)
+			e.FetchedAt = &t
+		}
+		if effective.Valid && effective.String != "" {
+			t, _ := time.Parse(time.RFC3339Nano, effective.String)
+			e.EffectiveAt = &t
+		}
+		if metaJSON != "" && metaJSON != "{}" {
+			var m map[string]string
+			if err := json.Unmarshal([]byte(metaJSON), &m); err == nil && len(m) > 0 {
+				e.EvidenceMeta = m
+			}
 		}
 		e.EvidenceAt, _ = time.Parse(time.RFC3339Nano, evAt)
 		e.UpdatedAt, _ = time.Parse(time.RFC3339Nano, upd)

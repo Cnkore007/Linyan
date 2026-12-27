@@ -33,7 +33,7 @@ docker run -d --name linyan \
 
 ## 集群租约心跳与无头部署说明
 
-- **受控 HTTP/TLS 租约心跳（`internal/scheduler/cluster_http.go`）**：多节点协同启用 `ClusterLeaseHandler` 时必须配置强共享 Bearer 令牌（常时间校验，空令牌 fail-closed 返回 `401`），跨机部署建议通过 `TLSConfig` 强制 TLS 1.2+（或启用 mTLS CA/客户端证书校验）；失联后执行断连对账时，未知状态操作不会被自动重放。
+- **受控 HTTP/TLS 租约心跳（`internal/scheduler/cluster_http.go`）**：在 `linyan-daemon` 启动时传入 `--cluster-token <强随机令牌>` 即可按需挂载 `/cluster/leases/*`（未传则不暴露路由，常时间 Bearer 校验，空令牌 fail-closed 返回 `401`）；跨机部署建议通过 `TLSConfig` 或反向代理强制 TLS 1.2+（或 mTLS）。失联后执行断连对账时，未知状态操作不会被自动重放。
 - **Wails 桌面壳为可选组件**：无头独立主机、Docker 与 CLI 运维场景不依赖 `wails` CLI 或系统 WebView，保持 `CGO_ENABLED=0` 零额外依赖构建。
 
 ## 跨主机迁移与回滚手册

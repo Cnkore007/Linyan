@@ -74,9 +74,9 @@ Commands:
   task list|create|show|pause|cancel|revise
   memory list|search|add|forget|consolidate
   skill list|select
-  mcp list
+  mcp list|sync --id <id> --url <URL> --trusted
   policy history|rollback
-  sect list|evaluate|expiring
+  sect list|evaluate|expiring|sync --url <URL> [--name <name>] --authorized
   governor status|set <none|foreground_first|pause_30m|away>
   device [baseline|probe-local]
   eval run
@@ -183,7 +183,25 @@ func handleMCP(base string, args []string) {
 		mustPrintJSON(httpGet(base + "/api/mcp/tools"))
 		return
 	}
-	fatal("usage: linyan mcp list")
+	if args[0] == "sync" {
+		fs := flag.NewFlagSet("mcp sync", flag.ExitOnError)
+		id := fs.String("id", "", "Server ID")
+		name := fs.String("name", "", "Display name")
+		endpoint := fs.String("url", "", "Streamable HTTP/HTTPS endpoint URL")
+		trusted := fs.Bool("trusted", false, "Explicitly mark MCP source as trusted")
+		_ = fs.Parse(args[1:])
+		if *id == "" || *endpoint == "" {
+			fatal("mcp sync requires --id <id> and --url <URL>")
+		}
+		mustPrintJSON(httpPost(base+"/api/mcp/sync", map[string]any{
+			"server_id": *id,
+			"name":      *name,
+			"endpoint":  *endpoint,
+			"trusted":   *trusted,
+		}))
+		return
+	}
+	fatal("usage: linyan mcp list|sync --id <id> --url <URL> --trusted")
 }
 
 func handleEval(base string, args []string) {
@@ -239,6 +257,20 @@ func handleSect(base string, args []string) {
 		within := fs.Int("within-hours", 168, "Window in hours to check expiring quotas")
 		_ = fs.Parse(args[1:])
 		mustPrintJSON(httpGet(fmt.Sprintf("%s/api/sect/expiring?within_hours=%d", base, *within)))
+	case "sync":
+		fs := flag.NewFlagSet("sect sync", flag.ExitOnError)
+		srcURL := fs.String("url", "", "Official read-only HTTPS endpoint URL")
+		name := fs.String("name", "", "Optional display name for source")
+		authorized := fs.Bool("authorized", false, "Explicit user authorization for read-only fetch")
+		_ = fs.Parse(args[1:])
+		if *srcURL == "" {
+			fatal("sect sync requires --url <URL>")
+		}
+		mustPrintJSON(httpPost(base+"/api/sect/sync", map[string]any{
+			"explicitly_authorized": *authorized,
+			"source_url":            *srcURL,
+			"source_name":           *name,
+		}))
 	default:
 		fatal("unknown sect subcommand: " + args[0])
 	}

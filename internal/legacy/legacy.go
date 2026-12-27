@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
@@ -89,24 +90,25 @@ type ExportResult struct {
 
 // InspectReport gives an offline preview before restoring.
 type InspectReport struct {
-	Format          string   `json:"format"`
-	FormatVersion   string   `json:"format_version"`
-	SnapshotID      string   `json:"snapshot_id"`
-	CreatedAt       string   `json:"created_at"`
-	SourcePlatform  string   `json:"source_platform"`
-	Encrypted       bool     `json:"encrypted"`
-	AlreadyImported bool     `json:"already_imported"`
-	NodeCount       int      `json:"node_count"`
-	EdgeCount       int      `json:"edge_count"`
-	TombstoneCount  int      `json:"tombstone_count"`
-	SkillCount      int      `json:"skill_count"`
-	TaskCount       int      `json:"task_count"`
-	ReceiptCount    int      `json:"receipt_count"`
-	ArtifactCount   int      `json:"artifact_count"`
-	EvalCaseCount   int      `json:"eval_case_count"`
-	ReauthItems     []string `json:"reauth_items"`
-	Conflicts       []string `json:"conflicts,omitempty"`
-	Warnings        []string `json:"warnings,omitempty"`
+	Format             string   `json:"format"`
+	FormatVersion      string   `json:"format_version"`
+	SnapshotID         string   `json:"snapshot_id"`
+	CreatedAt          string   `json:"created_at"`
+	SourcePlatform     string   `json:"source_platform"`
+	Encrypted          bool     `json:"encrypted"`
+	AlreadyImported    bool     `json:"already_imported"`
+	NodeCount          int      `json:"node_count"`
+	EdgeCount          int      `json:"edge_count"`
+	TombstoneCount     int      `json:"tombstone_count"`
+	SkillCount         int      `json:"skill_count"`
+	TaskCount          int      `json:"task_count"`
+	ReceiptCount       int      `json:"receipt_count"`
+	ArtifactCount      int      `json:"artifact_count"`
+	EvalCaseCount      int      `json:"eval_case_count"`
+	PolicyHistoryCount int      `json:"policy_history_count"`
+	ReauthItems        []string `json:"reauth_items"`
+	Conflicts          []string `json:"conflicts,omitempty"`
+	Warnings           []string `json:"warnings,omitempty"`
 }
 
 // RestoreOptions controls offline conflict handling and tombstone preservation.
@@ -207,6 +209,29 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 	}
 	if err := addJSON("preferences/policies.json", keptPols); err != nil {
 		return ExportResult{}, err
+	}
+
+	// Export append-only policy audit history if policy_history exists.
+	var polHistory []policy.PolicyHistoryEntry
+	if rows, err := st.DB().QueryContext(ctx, `SELECT DISTINCT scope FROM policy_history ORDER BY scope ASC`); err == nil {
+		var scopes []string
+		for rows.Next() {
+			var sc string
+			if scanErr := rows.Scan(&sc); scanErr == nil && keepScope(sc) {
+				scopes = append(scopes, sc)
+			}
+		}
+		_ = rows.Close()
+		for _, sc := range scopes {
+			if entries, err := policy.ListPolicyHistory(ctx, st.DB(), sc); err == nil {
+				polHistory = append(polHistory, entries...)
+			}
+		}
+	}
+	if len(polHistory) > 0 {
+		if err := addJSON("preferences/policy_history.json", polHistory); err != nil {
+			return ExportResult{}, err
+		}
 	}
 
 	allNodes, _ := st.ListMemoryNodes(ctx, "")
@@ -466,6 +491,11 @@ func Inspect(ctx context.Context, archivePath, passphrase string, targetStore *s
 	if b, ok := fileMap["evaluation/cases.json"]; ok {
 		_ = json.Unmarshal(b, &evals)
 		rep.EvalCaseCount = len(evals)
+	}
+	var polHist []policy.PolicyHistoryEntry
+	if b, ok := fileMap["preferences/policy_history.json"]; ok {
+		_ = json.Unmarshal(b, &polHist)
+		rep.PolicyHistoryCount = len(polHist)
 	}
 
 	if targetStore != nil {

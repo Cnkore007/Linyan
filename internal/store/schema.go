@@ -241,6 +241,10 @@ CREATE TABLE IF NOT EXISTS entitlements (
 	unit_name TEXT NOT NULL DEFAULT '',
 	expires_at TEXT,
 	evidence_at TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT '',
+	fetched_at TEXT,
+	effective_at TEXT,
+	evidence_meta_json TEXT NOT NULL DEFAULT '{}',
 	notes TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL
 );

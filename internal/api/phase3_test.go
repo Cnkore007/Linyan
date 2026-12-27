@@ -398,3 +398,170 @@ func TestPhase3LocalLLMProbe(t *testing.T) {
 		t.Fatalf("expected available local probe, got code=%d %+v", resp.StatusCode, okProbe)
 	}
 }
+
+func TestPhase3PolicyUpsertSectSyncMCPSyncAndClusterMount(t *testing.T) {
+	srv, ts, st, sec := newTestServer(t)
+	ctx := context.Background()
+
+	// 1. POST /api/policy -> GET /api/policy/history -> POST /api/policy/rollback
+	p1, _ := json.Marshal(map[string]any{
+		"policy": map[string]any{
+			"id":               "pol-wire",
+			"scope":            "project:wire",
+			"allow_upload":     false,
+			"allow_paid_call":  false,
+			"local_only":       true,
+			"budget_cap_cents": 0,
+		},
+		"reason": "initial baseline",
+	})
+	resp, err := http.Post(ts.URL+"/api/policy", "application/json", bytes.NewReader(p1))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/policy v1 failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	p2, _ := json.Marshal(map[string]any{
+		"policy": map[string]any{
+			"id":               "pol-wire",
+			"scope":            "project:wire",
+			"allow_upload":     true,
+			"allow_paid_call":  false,
+			"local_only":       false,
+			"budget_cap_cents": 500,
+		},
+		"reason": "temp change",
+	})
+	resp, err = http.Post(ts.URL+"/api/policy", "application/json", bytes.NewReader(p2))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/policy v2 failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	rb, _ := json.Marshal(map[string]any{
+		"scope":          "project:wire",
+		"target_version": 1,
+		"reason":         "restore strict baseline",
+	})
+	resp, err = http.Post(ts.URL+"/api/policy/rollback", "application/json", bytes.NewReader(rb))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/policy/rollback failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	hist, err := policy.ListPolicyHistory(ctx, st.DB(), "project:wire")
+	if err != nil || len(hist) != 3 || !hist[2].Policy.LocalOnly {
+		t.Fatalf("expected 3 immutable history entries with v3 rolled back to LocalOnly=true, got %+v err=%v", hist, err)
+	}
+
+	// 2. POST /api/sect/sync rejects unauthorized, succeeds on authorized loopback & persists provenance.
+	resp, err = http.Post(ts.URL+"/api/sect/sync", "application/json",
+		bytes.NewBufferString(`{"explicitly_authorized":false,"source_url":"http://127.0.0.1:9999/ent"}`))
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when explicitly_authorized=false, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	fakeSect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"source":"official-mock",
+			"effective_at":"2026-12-27T00:00:00Z",
+			"entitlements":[{
+				"id":"synced-ent-1",
+				"provider":"MockCloud",
+				"product":"Credits",
+				"plan_name":"Pro",
+				"entry_type":"api",
+				"verification_state":"verified_live",
+				"billing_entity":"personal",
+				"payment_model":"prepaid",
+				"prepaid_active":true,
+				"quota_pool_id":"pool-synced",
+				"remaining_units":null,
+				"unit_name":"cents",
+				"evidence_meta":{"tier":"pro"}
+			}]
+		}`))
+	}))
+	defer fakeSect.Close()
+
+	syncBody, _ := json.Marshal(map[string]any{
+		"explicitly_authorized": true,
+		"source_url":            fakeSect.URL,
+		"source_name":           "official-mock",
+	})
+	resp, err = http.Post(ts.URL+"/api/sect/sync", "application/json", bytes.NewReader(syncBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authorized sect sync, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	ents, err := sec.ListEntitlements(ctx)
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("expected 1 persisted entitlement, got %+v err=%v", ents, err)
+	}
+	if ents[0].Source != "official-mock" || ents[0].RemainingUnits != nil || ents[0].EvidenceMeta["tier"] != "pro" {
+		t.Fatalf("expected provenance persisted and nil balance preserved, got %+v", ents[0])
+	}
+
+	// 3. POST /api/mcp/sync rejects untrusted, succeeds on trusted Streamable HTTP tools/list.
+	resp, err = http.Post(ts.URL+"/api/mcp/sync", "application/json",
+		bytes.NewBufferString(`{"server_id":"bad","endpoint":"http://127.0.0.1:9999","trusted":false}`))
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for untrusted MCP sync, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	fakeMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo_ro","description":"read only echo","read_only":true,"inputSchema":{"type":"object"}}]}}`))
+	}))
+	defer fakeMCP.Close()
+
+	mcpBody, _ := json.Marshal(map[string]any{
+		"server_id": "mock-mcp",
+		"endpoint":  fakeMCP.URL,
+		"trusted":   true,
+	})
+	resp, err = http.Post(ts.URL+"/api/mcp/sync", "application/json", bytes.NewReader(mcpBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on trusted MCP sync, got %v err=%v", resp, err)
+	}
+	var mcpRes struct {
+		Count int `json:"count"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&mcpRes)
+	_ = resp.Body.Close()
+	if mcpRes.Count != 1 {
+		t.Fatalf("expected 1 synced MCP tool, got %d", mcpRes.Count)
+	}
+
+	// 4. Mounted ClusterLeaseHandler enforces Bearer token and epoch fencing.
+	srv.SetClusterHandler(scheduler.NewClusterLeaseHandler(srv.sched.MultiNode(), "ly_cluster_test_token"))
+	reqNoAuth, _ := http.NewRequest(http.MethodPost, ts.URL+"/cluster/leases/acquire",
+		bytes.NewBufferString(`{"task_id":"t1","node_id":"n1","epoch":2}`))
+	resp, err = http.DefaultClient.Do(reqNoAuth)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without cluster token, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	reqOK, _ := http.NewRequest(http.MethodPost, ts.URL+"/cluster/leases/acquire",
+		bytes.NewBufferString(`{"task_id":"t1","node_id":"n1","epoch":2}`))
+	reqOK.Header.Set("Authorization", "Bearer ly_cluster_test_token")
+	resp, err = http.DefaultClient.Do(reqOK)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid cluster token, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	reqStale, _ := http.NewRequest(http.MethodPost, ts.URL+"/cluster/leases/acquire",
+		bytes.NewBufferString(`{"task_id":"t1","node_id":"n1","epoch":1}`))
+	reqStale.Header.Set("Authorization", "Bearer ly_cluster_test_token")
+	resp, err = http.DefaultClient.Do(reqStale)
+	if err != nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on stale epoch, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+}

@@ -188,7 +188,7 @@ func (s *Scheduler) ReviseTask(ctx context.Context, taskID, updatedGoal string, 
 		return core.Task{}, 0, err
 	}
 	if len(forbidActions) > 0 || localOnly {
-		_ = s.store.UpsertPolicy(ctx, core.Policy{
+		taskPol := core.Policy{
 			ID:               fmt.Sprintf("policy-%s-rev%d", t.ID, t.Revision),
 			Scope:            "task:" + t.ID,
 			Version:          t.Revision,
@@ -199,7 +199,11 @@ func (s *Scheduler) ReviseTask(ctx context.Context, taskID, updatedGoal string, 
 			BudgetCapCents:   t.BudgetCapCents,
 			ForbiddenActions: forbidActions,
 			UpdatedAt:        time.Now().UTC(),
-		})
+		}
+		_ = s.store.UpsertPolicy(ctx, taskPol)
+		if err := policy.EnsureHistorySchema(ctx, s.store.DB()); err == nil {
+			_, _ = policy.RecordPolicyVersion(ctx, s.store.DB(), taskPol, "user", "任务中途修订边界")
+		}
 	}
 	invalidated, err := s.store.InvalidatePendingActions(ctx, t.ID, t.Revision)
 	return *t, invalidated, err

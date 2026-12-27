@@ -18,6 +18,7 @@ import (
 	"github.com/Cnkore007/Linyan/internal/learning"
 	"github.com/Cnkore007/Linyan/internal/mcp"
 	"github.com/Cnkore007/Linyan/internal/memory"
+	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/routing"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
@@ -73,6 +74,12 @@ func main() {
 	seedDemo := flag.Bool("seed-demo", false, "Idempotently seed synthetic demo scenarios on startup")
 	allowRemote := flag.Bool("allow-remote", false, "Allow non-loopback bind (requires --pairing-code)")
 	pairingCode := flag.String("pairing-code", "", "One-time pairing code required when --allow-remote is enabled")
+	nativePollInterval := flag.Duration("native-poll-interval", 15*time.Second, "Background native OS signal polling interval (0 to disable)")
+	clusterToken := flag.String("cluster-token", "", "Optional shared bearer token to mount authenticated /cluster/leases/* endpoints")
+	acpEndpoint := flag.String("acp-endpoint", "", "Optional ACP JSON-RPC HTTP endpoint to register in router")
+	acpModel := flag.String("acp-model", "", "Optional model name for the ACP adapter")
+	acpID := flag.String("acp-id", "acp-local", "Adapter ID for the optional ACP endpoint")
+	acpClaimedLocal := flag.Bool("acp-claimed-local", true, "Whether the optional ACP endpoint claims local-only execution")
 	flag.Parse()
 
 	// Refuse anonymous non-loopback exposure strictly.
@@ -94,6 +101,9 @@ func main() {
 	defer st.Close()
 
 	ctx := context.Background()
+	if err := policy.EnsureHistorySchema(ctx, st.DB()); err != nil {
+		log.Fatalf("linyan-daemon: ensure policy history schema: %v", err)
+	}
 	mem := memory.New(st)
 	ranker := learning.New(st)
 	sk := skills.NewRegistry(st, ranker)
@@ -116,6 +126,16 @@ func main() {
 		runtime.NewLocalDeterministicAdapter("local-deterministic"),
 		runtime.NewAltLocalAdapter(),
 	)
+	if *acpEndpoint != "" {
+		acpAdapter := runtime.NewACPAdapter(runtime.ACPConfig{
+			ID:           *acpID,
+			Endpoint:     *acpEndpoint,
+			Model:        *acpModel,
+			ClaimedLocal: *acpClaimedLocal,
+		})
+		router.Register(acpAdapter)
+		log.Printf("linyan-daemon: registered ACP adapter %s (locality_verified=%t)", acpAdapter.ID(), acpAdapter.LocalityVerified())
+	}
 	sched := scheduler.New(st, mem, sk, ranker, sec, gov, router)
 	evalH := eval.NewHarness(st, sched)
 	_ = evalH.SeedDefaultCases(ctx)
@@ -147,6 +167,30 @@ func main() {
 		AllowRemote: *allowRemote,
 		PairingCode: *pairingCode,
 	})
+	if *clusterToken != "" {
+		srv.SetClusterHandler(scheduler.NewClusterLeaseHandler(sched.MultiNode(), *clusterToken))
+		log.Printf("linyan-daemon: mounted authenticated /cluster/leases/* endpoints")
+	}
+
+	pollCtx, cancelPoll := context.WithCancel(context.Background())
+	defer cancelPoll()
+	if *nativePollInterval > 0 {
+		go func(interval time.Duration) {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-pollCtx.Done():
+					return
+				case <-ticker.C:
+					sigCtx, sigCancel := context.WithTimeout(pollCtx, 2*time.Second)
+					gov.ApplyNativeSignals(sigCtx)
+					sigCancel()
+				}
+			}
+		}(*nativePollInterval)
+		log.Printf("linyan-daemon: native OS signal polling enabled (interval=%s)", *nativePollInterval)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
@@ -159,6 +203,7 @@ func main() {
 	go func() {
 		<-sigCh
 		log.Printf("linyan-daemon: shutting down cleanly...")
+		cancelPoll()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		srv.Shutdown(shutCtx)

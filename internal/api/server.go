@@ -81,6 +81,17 @@ func (s *Server) SetMCPCatalog(cat *mcp.Catalog) {
 	}
 }
 
+// SetClusterHandler mounts authenticated multi-node lease endpoints when explicitly enabled.
+func (s *Server) SetClusterHandler(h *scheduler.ClusterLeaseHandler) {
+	if h == nil {
+		return
+	}
+	s.mux.Handle("POST /cluster/leases/acquire", h)
+	s.mux.Handle("POST /cluster/leases/heartbeat", h)
+	s.mux.Handle("POST /cluster/leases/complete", h)
+	s.mux.Handle("POST /cluster/leases/reconcile", h)
+}
+
 func (s *Server) Handler() http.Handler {
 	return s.corsAndLog(s.authMiddleware(s.mux))
 }
@@ -165,9 +176,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/devices", s.handleListDevices)
 	s.mux.HandleFunc("DELETE /api/devices/{id}", s.handleRevokeDevice)
 
+	s.mux.HandleFunc("POST /api/policy", s.handleUpsertPolicy)
 	s.mux.HandleFunc("GET /api/policy/history", s.handlePolicyHistory)
 	s.mux.HandleFunc("POST /api/policy/rollback", s.handlePolicyRollback)
 	s.mux.HandleFunc("GET /api/sect/expiring", s.handleSectExpiring)
+	s.mux.HandleFunc("POST /api/sect/sync", s.handleSectSync)
+	s.mux.HandleFunc("POST /api/mcp/sync", s.handleMCPSync)
 	s.mux.HandleFunc("GET /api/governor/native", s.handleGovernorNative)
 	s.mux.HandleFunc("GET /api/device/baseline", s.handleDeviceBaseline)
 	s.mux.HandleFunc("POST /api/device/local-llm/probe", s.handleProbeLocalLLM)

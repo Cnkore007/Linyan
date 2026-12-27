@@ -6,6 +6,7 @@ import (
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/memory"
+	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
 	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/store"
@@ -58,33 +59,42 @@ func Seed(
 		CreatedAt:        now,
 	})
 
-	// Policies
-	_ = st.UpsertPolicy(ctx, core.Policy{
-		ID:               "policy-personal",
-		Scope:            string(core.ScopePersonal),
-		Version:          1,
-		AllowUpload:      false,
-		AllowPaidCall:    false,
-		AllowDownload:    false,
-		LocalOnly:        true,
-		BudgetCapCents:   0,
-		ForbiddenActions: []string{"send_email", "publish", "pay"},
-		ForbiddenTerms:   []string{},
-		UpdatedAt:        now,
-	})
-	_ = st.UpsertPolicy(ctx, core.Policy{
-		ID:               "policy-qinghe",
-		Scope:            "project:qinghe",
-		Version:          1,
-		AllowUpload:      false,
-		AllowPaidCall:    false,
-		AllowDownload:    false,
-		LocalOnly:        true,
-		BudgetCapCents:   0,
-		ForbiddenActions: []string{"send_email", "publish"},
-		ForbiddenTerms:   []string{"INTERNAL_CODENAME_01"},
-		UpdatedAt:        now,
-	})
+	// Policies (also seed immutable policy_history baseline idempotently)
+	_ = policy.EnsureHistorySchema(ctx, st.DB())
+	seedPols := []core.Policy{
+		{
+			ID:               "policy-personal",
+			Scope:            string(core.ScopePersonal),
+			Version:          1,
+			AllowUpload:      false,
+			AllowPaidCall:    false,
+			AllowDownload:    false,
+			LocalOnly:        true,
+			BudgetCapCents:   0,
+			ForbiddenActions: []string{"send_email", "publish", "pay"},
+			ForbiddenTerms:   []string{},
+			UpdatedAt:        now,
+		},
+		{
+			ID:               "policy-qinghe",
+			Scope:            "project:qinghe",
+			Version:          1,
+			AllowUpload:      false,
+			AllowPaidCall:    false,
+			AllowDownload:    false,
+			LocalOnly:        true,
+			BudgetCapCents:   0,
+			ForbiddenActions: []string{"send_email", "publish"},
+			ForbiddenTerms:   []string{"INTERNAL_CODENAME_01"},
+			UpdatedAt:        now,
+		},
+	}
+	for _, pol := range seedPols {
+		_ = st.UpsertPolicy(ctx, pol)
+		if existing, err := policy.ListPolicyHistory(ctx, st.DB(), pol.Scope); err == nil && len(existing) == 0 {
+			_, _ = policy.RecordPolicyVersion(ctx, st.DB(), pol, "demo-seed", "初始化演示策略基线")
+		}
+	}
 
 	// FluxMem nodes & edges for 青禾 (semantic -> GroundEdge -> episodic -> DistillEdge -> procedural)
 	_, _ = mem.AddNode(ctx, core.MemoryNode{

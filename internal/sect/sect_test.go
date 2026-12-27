@@ -2,7 +2,9 @@ package sect
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -148,5 +150,119 @@ func TestAtomicConcurrentQuotaReservation(t *testing.T) {
 	}
 	if successes != 1 || insufficients != 1 {
 		t.Fatalf("expected exactly 1 success and 1 insufficient, got %d / %d", successes, insufficients)
+	}
+}
+
+func TestEntitlementProvenancePersistenceAndMigration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "sect-prov.sqlite")
+
+	// 1. Simulate a pre-M3 16-column entitlements table without provenance columns.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawDB.SetMaxOpenConns(1)
+	if _, err := rawDB.Exec(`
+		CREATE TABLE entitlements (
+			id TEXT PRIMARY KEY,
+			provider TEXT NOT NULL,
+			product TEXT NOT NULL,
+			plan_name TEXT NOT NULL,
+			entry_type TEXT NOT NULL,
+			verification_state TEXT NOT NULL,
+			billing_entity TEXT NOT NULL,
+			payment_model TEXT NOT NULL,
+			prepaid_active INTEGER NOT NULL DEFAULT 0,
+			quota_pool_id TEXT NOT NULL,
+			remaining_units INTEGER,
+			unit_name TEXT NOT NULL DEFAULT '',
+			expires_at TEXT,
+			evidence_at TEXT NOT NULL,
+			notes TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL
+		);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		INSERT INTO entitlements(id, provider, product, plan_name, entry_type, verification_state,
+			billing_entity, payment_model, prepaid_active, quota_pool_id, remaining_units, unit_name,
+			evidence_at, notes, updated_at)
+		VALUES ('legacy-1', 'Google', 'Flow', 'Pro', 'web_only', 'user_confirmed',
+			'personal', 'included', 0, 'pool-legacy', NULL, 'points',
+			'2026-12-01T00:00:00Z', 'pre-m3', '2026-12-01T00:00:00Z')`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// 2. Open via store.Open and confirm automatic migration succeeds cleanly.
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open migration failed: %v", err)
+	}
+	ledger := NewLedger(st)
+	fetched := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	effective := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	if err := ledger.UpsertEntitlement(ctx, Entitlement{
+		ID:                "prov-1",
+		Provider:          "Official",
+		Product:           "Cloud Credit",
+		PlanName:          "Dev",
+		EntryType:         EntryAPI,
+		VerificationState: VerifyUnknown,
+		BillingEntity:     "personal",
+		PaymentModel:      "prepaid",
+		QuotaPoolID:       "pool-prov",
+		RemainingUnits:    nil,
+		UnitName:          "cents",
+		EvidenceAt:        fetched,
+		Source:            "https://example.invalid/entitlements",
+		FetchedAt:         &fetched,
+		EffectiveAt:       &effective,
+		EvidenceMeta:      map[string]string{"plan": "dev", "sha256": "abc"},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("upsert provenance entitlement: %v", err)
+	}
+	_ = st.Close()
+
+	// 3. Reopen and verify all provenance fields round-trip identically and nil balance remains nil.
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer st2.Close()
+	ents, err := NewLedger(st2).ListEntitlements(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 2 {
+		t.Fatalf("expected 2 entitlements after migration, got %d", len(ents))
+	}
+	var got *Entitlement
+	for i := range ents {
+		if ents[i].ID == "prov-1" {
+			got = &ents[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("prov-1 not found after reopen")
+	}
+	if got.RemainingUnits != nil {
+		t.Fatalf("expected nil RemainingUnits, got %v", *got.RemainingUnits)
+	}
+	if got.Source != "https://example.invalid/entitlements" {
+		t.Fatalf("unexpected source: %q", got.Source)
+	}
+	if got.FetchedAt == nil || !got.FetchedAt.Equal(fetched) {
+		t.Fatalf("unexpected fetched_at: %v", got.FetchedAt)
+	}
+	if got.EffectiveAt == nil || !got.EffectiveAt.Equal(effective) {
+		t.Fatalf("unexpected effective_at: %v", got.EffectiveAt)
+	}
+	if got.EvidenceMeta["plan"] != "dev" || got.EvidenceMeta["sha256"] != "abc" {
+		t.Fatalf("unexpected evidence_meta: %+v", got.EvidenceMeta)
 	}
 }
