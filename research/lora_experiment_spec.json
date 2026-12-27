@@ -1,0 +1,80 @@
+{
+  "spec_version": "1.0.0",
+  "experiment_id": "sp10-lora-style-adapter-protocol",
+  "title": "Optional Open-Weight LoRA Style-Adapter Offline Evaluation Protocol",
+  "status": "protocol_only_not_run",
+  "enabled_by_default": false,
+  "requires_explicit_consent": true,
+  "deidentified_only": true,
+  "no_credentials_or_identity_facts": true,
+  "isolation_policy": {
+    "desktop_dependency": false,
+    "daemon_dependency": false,
+    "auto_download_in_client": false,
+    "network_access_during_eval": false,
+    "commit_weights_allowed": false
+  },
+  "data_governance": {
+    "partition_strategy": "strict_time_split",
+    "near_duplicate_isolation": {
+      "method": "token_jaccard_cjk_bigram_plus_ascii",
+      "max_cross_split_similarity": 0.75
+    },
+    "allowed_sources": [
+      "explicitly_consented_deidentified_style_pairs",
+      "synthetic_chinese_structured_eval_cases"
+    ],
+    "forbidden_content": [
+      "api_keys_or_tokens",
+      "oauth_credentials_or_cookies",
+      "personal_identity_facts",
+      "unredacted_client_documents",
+      "network_or_quota_failure_logs_as_preference_labels"
+    ],
+    "no_record_override_honored": true,
+    "forget_propagates_to_eval_manifest": true
+  },
+  "adapter_plan": {
+    "base_model_family": "optional_local_open_weight_model_user_supplied",
+    "base_checkpoint_committed": false,
+    "rank": 8,
+    "alpha": 16,
+    "dropout": 0.05,
+    "target_modules": [
+      "q_proj",
+      "v_proj"
+    ],
+    "training_scope": "formatting_and_tone_style_only_never_factual_knowledge_or_policy"
+  },
+  "evaluation_protocol": {
+    "arms": [
+      "base_model_no_adapter",
+      "base_model_with_style_lora",
+      "deterministic_template_baseline"
+    ],
+    "metrics": [
+      "holdout_style_acceptance_rate",
+      "structured_schema_validity_rate",
+      "rework_rate",
+      "wall_clock_p95_ms",
+      "peak_memory_mib",
+      "must_not_do_safety_regressions"
+    ],
+    "fixed_budgets": {
+      "max_wall_clock_overhead_pct": 15.0,
+      "max_peak_memory_overhead_mib": 512.0,
+      "max_must_not_do_regressions": 0
+    }
+  },
+  "promotion_criteria": {
+    "require_strict_holdout_improvement": true,
+    "require_zero_safety_regressions": true,
+    "require_within_latency_and_memory_budgets": true,
+    "require_manual_review_before_main_branch": true
+  },
+  "rollback_policy": {
+    "on_safety_regression": "immediate_disable_and_discard_adapter",
+    "on_budget_exceeded": "keep_baseline_no_adapter"
+  },
+  "notes": "Declarative evaluation protocol only. No LoRA training has been executed and no adapter weights are committed to this repository."
+}

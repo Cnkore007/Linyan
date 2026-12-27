@@ -44,6 +44,14 @@
 > [!NOTE]
 > M3 当前已完成纯 Go 核心实现、合约测试与前端构建验证；Wails 原生安装包构建（需 `wails` CLI）、8 GB / 16 GB 真机播放掉帧与 P95 输入延迟实测、真实外部 OAuth 权益连接器仍待真机/外部环境验收，仓库内不预填任何虚构实测数据。
 
+## 第四阶段（M4）模块与隔离研究轨
+
+| 模块 | 路径 | 说明 |
+|---|---|---|
+| 独立主机生命周期核心 | `internal/appliance` | 纯 Go 零 CGO 幂等首启、配对码 SHA-256 哈希与常时间校验、A/B 升级与健康探针失败自动回滚、只读 `.linyan` 预检 |
+| 精简 Linux 独立主机原型 | `deploy/os` | 多阶段 `alpine:3.21` 镜像、`cloud-init`、加固 `systemd`（cgroup v2 限额）、`first-boot.sh`、`linyan-os-ctl.sh` 与 52 项纯 Bash 测试 |
+| 隔离研究轨（SP-10） | `research` | Python 3.9+ 纯标准库离线路由基准（时间切分 + 近重复模板隔离）与 LoRA / Theta 协议声明（默认关闭，零主产品依赖） |
+
 ## 快速开始
 
 ### 启动后台与工作台

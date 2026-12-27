@@ -36,6 +36,15 @@ docker run -d --name linyan \
 - **受控 HTTP/TLS 租约心跳（`internal/scheduler/cluster_http.go`）**：在 `linyan-daemon` 启动时传入 `--cluster-token <强随机令牌>` 即可按需挂载 `/cluster/leases/*`（未传则不暴露路由，常时间 Bearer 校验，空令牌 fail-closed 返回 `401`）；跨机部署建议通过 `TLSConfig` 或反向代理强制 TLS 1.2+（或 mTLS）。失联后执行断连对账时，未知状态操作不会被自动重放。
 - **Wails 桌面壳为可选组件**：无头独立主机、Docker 与 CLI 运维场景不依赖 `wails` CLI 或系统 WebView，保持 `CGO_ENABLED=0` 零额外依赖构建。
 
+## 精简 Linux 独立主机镜像原型（`deploy/os/`，M4）
+
+面向家庭常开迷你主机或专用 Linux 设备的独立主机原型见 [deploy/os/README.md](../../deploy/os/README.md)，配套纯 Go 零 CGO 生命周期核心位于 `internal/appliance/`：
+
+- **容器与系统配置**：`deploy/os/Dockerfile.appliance`（多阶段 `alpine:3.21` 非 root 镜像、`/api/health` 健康检查与 `/var/lib/linyan` 持久卷）、`deploy/os/cloud-init/user-data.yaml`（无硬编码口令的声明式首启与局域网受控防火墙）及 `deploy/os/systemd/linyan-appliance.service`（cgroup v2 `MemoryHigh=768M` / `MemoryMax=1G` / `CPUQuota=100%`）。
+- **首启与局域网配对**：`deploy/os/first-boot.sh` 幂等创建数据与槽位目录，使用 CSPRNG 生成一次性配对码写入 `0600` 的 `state/pairing.code`，状态 JSON 仅保存 SHA-256 哈希；默认回环监听，局域网访问须显式授权配对并建议配合 Tailscale / WireGuard / TLS 反代。
+- **A/B 原子切换与自动回滚**：通过 `deploy/os/linyan-os-ctl.sh` 执行 `init`、`status`、`upgrade --version <v> --binary <path> [--expect-sha256 <hex>] [--health-url <url>]` 与 `rollback`；健康探针失败时自动回滚至上一槽位并恢复被暂存槽位。
+- **离线传承预检**：`deploy/os/linyan-os-ctl.sh restore-check --archive <path.linyan>` 在不改动在线 SQLite 的前提下执行只读校验与 `linyan legacy inspect`。
+
 ## 跨主机迁移与回滚手册
 
 1. 在旧主机暂停任务并检查是否存在 `unknown` 回执。

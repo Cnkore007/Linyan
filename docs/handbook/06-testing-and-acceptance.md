@@ -21,6 +21,14 @@ cd desktop/frontend && npm run lint && npm run typecheck && npm run test && npm 
 
 # 仓库上传卫生检查
 python3 scripts/repo-guard.py --all
+
+# M4 独立主机原型脚本（无 Docker / 无 root）
+bash -n deploy/os/*.sh
+bash deploy/os/test-appliance.sh
+
+# M4 隔离研究轨（Python 3.9+ 纯标准库）
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s research -v
+PYTHONDONTWRITEBYTECODE=1 python3 research/router_eval.py --seed 42
 ```
 
 ## 第一轮端到端验收测试（`internal/acceptance/round1_test.go`）
@@ -45,8 +53,10 @@ python3 scripts/repo-guard.py --all
 
 ## 当前测试清单概览
 
-- **Go 后端与桌面契约**：共 17 个含测试的包（覆盖 `internal/acceptance`、`internal/api`、`internal/device`、`internal/eval`、`internal/governor`、`internal/learning`、`internal/legacy`、`internal/mcp`、`internal/memory`、`internal/policy`、`internal/routing`、`internal/runtime`、`internal/scheduler`、`internal/sect`、`internal/skills`、`internal/store` 及 `desktop/wails`），全部通过 `-race` 检测。
+- **Go 后端与桌面契约**：共 18 个含测试的包（覆盖 `internal/acceptance`、`internal/api`、`internal/appliance`、`internal/device`、`internal/eval`、`internal/governor`、`internal/learning`、`internal/legacy`、`internal/mcp`、`internal/memory`、`internal/policy`、`internal/routing`、`internal/runtime`、`internal/scheduler`、`internal/sect`、`internal/skills`、`internal/store` 及 `desktop/wails`），全部通过 `-race` 检测。
+  - M4 新增单测重点：`internal/appliance/appliance_test.go`（幂等首启、配对码仅哈希持久化、`subtle.ConstantTimeCompare`、非回环保护、备份 fail-closed、健康 A/B 切换、探针失败/超时自动回滚、手动回滚与只读 `.linyan` 预检）。
   - M3 新增单测重点：`internal/policy/history_test.go`（只追加触发器、回滚递增版本、Ed25519 过期/篡改拦截）、`internal/sect/connector_test.go`（只读授权、HTTPS/回环、防泄密、`nil` vs `0` 余额）、`internal/mcp/client_test.go`（stdio/Streamable HTTP、SSE 解析、重试边界、审阅钩子）、`internal/runtime/acp_test.go`（云代理拦截、超时不可重放）、`internal/scheduler/cluster_http_test.go`（Bearer 401、过期 Epoch/吊销租约 409、TLS 1.2+、断连对账）、`internal/governor/native_test.go`（macOS 纯解析器与 Windows EcoQoS 契约）、`internal/device/local_llm_test.go` & `bench_matrix_test.go`（回环/非 `:cloud` 拦截与 `real_device_pending`）、`internal/api/phase3_test.go`（6 个 M3 路由鉴权与语义）、`desktop/wails/shell_contract_test.go`（8 项托盘/快捷键/回环校验测试）。
+- **M4 独立主机脚本与隔离研究轨**：`deploy/os/test-appliance.sh`（52 项纯 Bash 断言）与 `research/test_research.py`（14 项纯标准库 `unittest` 用例），由 `.github/workflows/m4-check.yml` 独立验证。
 - **前端（`desktop/frontend`）**：3 个测试文件共 14 个 Vitest 用例（`app.test.tsx`、`virtualList.test.tsx`、`systemM3.test.tsx`），覆盖主页克制视图、虚拟滚动、M3 五项 `SystemView` 分区与 `SectView` 过期横幅，无 `act(...)` 警告。
 
 ## 前台流畅度真机验证协议与实测结果
