@@ -1,3 +1,64 @@
+<div align="center">
+
 # 灵衍 · Linyan
 
-面向个人的桌面工作台。项目仍在搭建中。
+面向个人的本地优先工作台与独立后台主脑。
+
+</div>
+
+> [!IMPORTANT]
+> **永久免费与费用边界**：灵衍软件本身永久免费，无会员、付费版本或功能锁。任何第三方 API、云端算力或付费调用必须由用户显式授权服务商、结算主体与费用上限，默认仅在本机执行。
+
+## 第一阶段已实现模块
+
+| 模块 | 路径 | 职责 |
+|---|---|---|
+| 核心模型与策略 | `internal/core`, `internal/policy` | 作用域隔离、更严边界优先合并、修订号失效、盲审只读授权 |
+| 持久化与中文检索 | `internal/store` | 纯 Go SQLite + FTS5（含中文二元切词索引）、一致快照与遗忘墓碑 |
+| 记忆（FluxMem） | `internal/memory` | 语义 / 情景 / 程序三层图谱、`GroundEdge` / `DistillEdge`、彻底遗忘 |
+| 功法（Skills） | `internal/skills` | 兼容 `SKILL.md`，三阶段按需加载，默认禁用外部脚本 |
+| 轻量学习排序 | `internal/learning` | 纯 Go CPU 线性排序器，区分质量修正与网络/权限/额度异常 |
+| 宗门（Sect） | `internal/sect` | 权益证据状态、原子额度预留、未知余额诚实表达与安全降级 |
+| 前台退让调度 | `internal/governor` | 观影/音频/滑动/会议保护、动态内存预留、控制指令始终放行 |
+| 运行时与路由 | `internal/runtime`, `internal/routing` | 可替换适配器接口，拦截冒充本机的云端代理路径 |
+| 单一调度与盲审 | `internal/scheduler` | 客户周报、分币精确报销核算、短片分镜准备、独立盲审与跨节点租约 |
+| 传承（离线备份） | `internal/legacy` | Argon2id + XChaCha20-Poly1305 加密 `.linyan` 快照、校验与幂等恢复 |
+| 后台、CLI 与工作台 | `cmd/linyan-daemon`, `cmd/linyan`, `desktop/frontend` | 本机 HTTP/SSE 后台、离线 CLI 工具与 React + TypeScript 工作台 |
+
+## 快速开始
+
+### 启动后台与工作台
+
+```bash
+# 构建并启动本机后台（默认仅监听 127.0.0.1:41930）
+cd desktop/frontend && npm ci && npm run build && cd ../..
+go run ./cmd/linyan-daemon --seed-demo --static-dir desktop/frontend/dist
+```
+
+打开浏览器访问 `http://127.0.0.1:41930`。
+
+### 使用命令行（CLI）
+
+```bash
+go run ./cmd/linyan status
+go run ./cmd/linyan task list
+go run ./cmd/linyan memory search --scope project:qinghe --q 风险
+
+# 离线传承导出 / 预览 / 恢复（无需启动后台）
+go run ./cmd/linyan --data-dir ~/.linyan legacy export --out ~/backup.linyan --passphrase "your-passphrase"
+go run ./cmd/linyan legacy inspect --file ~/backup.linyan --passphrase "your-passphrase"
+```
+
+## 验证与测试
+
+```bash
+gofmt -l .
+go vet ./...
+go test -race ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+
+cd desktop/frontend
+npm run lint && npm run typecheck && npm run test && npm run build
+```

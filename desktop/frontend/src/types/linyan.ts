@@ -1,0 +1,279 @@
+export interface Persona {
+  id: string;
+  name: string;
+  style: string;
+  tone: string;
+  interrupt_rule: string;
+}
+
+export interface Project {
+  id: string;
+  title: string;
+  scope: string;
+}
+
+export type TaskStatus =
+  | "pending"
+  | "running"
+  | "waiting_user"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface Task {
+  id: string;
+  project_id?: string;
+  scope: string;
+  title: string;
+  goal: string;
+  kind: "weekly_report" | "expense_audit" | "short_video" | "general";
+  revision: number;
+  status: TaskStatus;
+  budget_cap_cents: number;
+  local_only: boolean;
+  active_run_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ContextStats {
+  routing_bytes: number;
+  skill_meta_bytes: number;
+  skill_body_bytes: number;
+  tool_schema_bytes: number;
+  retry_bytes: number;
+}
+
+export interface Run {
+  id: string;
+  task_id: string;
+  task_revision: number;
+  engine_id: string;
+  executor_id: string;
+  epoch: number;
+  status: TaskStatus;
+  cost_cents: number;
+  context_stats: ContextStats;
+  started_at: string;
+  finished_at?: string;
+}
+
+export interface ContextGrant {
+  id: string;
+  role: string;
+  allowed_scopes?: string[];
+  allowed_actions?: string[];
+  denied_actions?: string[];
+  hide_author_claims: boolean;
+  task_revision: number;
+}
+
+export interface Artifact {
+  id: string;
+  version: number;
+  scope: string;
+  kind: string;
+  title: string;
+  content: string;
+  content_sha256: string;
+  sources?: string[];
+  accepted: boolean;
+  created_at: string;
+}
+
+export interface EvidenceFinding {
+  severity: "info" | "warn" | "error";
+  code: string;
+  message: string;
+  snippet?: string;
+  recommendation?: string;
+}
+
+export interface Evidence {
+  id: string;
+  check_method: string;
+  input_digest: string;
+  observations?: string[];
+  unverified_items?: string[];
+  findings?: EvidenceFinding[];
+  verdict: "pass" | "warn" | "fail";
+  independent_review: boolean;
+  created_at: string;
+}
+
+export interface Action {
+  id: string;
+  operation: string;
+  state: string;
+  task_revision: number;
+  replayable: boolean;
+  external_receipt?: string;
+  cost_cents: number;
+  updated_at: string;
+}
+
+export interface WaitingItem {
+  id: string;
+  task_id?: string;
+  scope: string;
+  kind: string;
+  title: string;
+  detail: string;
+  resolved: boolean;
+  resolution?: string;
+  created_at: string;
+}
+
+export interface TaskDetail {
+  task: Task;
+  runs: Run[];
+  artifacts: Artifact[];
+  evidences: Evidence[];
+  actions: Action[];
+  grants: ContextGrant[];
+  waiting: WaitingItem[];
+}
+
+export interface MemoryNode {
+  id: string;
+  version: number;
+  kind: "semantic" | "episodic" | "procedural";
+  scope: string;
+  title?: string;
+  text: string;
+  source?: string;
+  confirmed: boolean;
+  result?: string;
+  updated_at: string;
+}
+
+export interface MemoryEdge {
+  id: string;
+  from: string;
+  to: string;
+  type: string;
+}
+
+export interface MemoryTombstone {
+  node_id: string;
+  scope: string;
+  reason?: string;
+  deleted_at: string;
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  version: string;
+  scope: string;
+  description: string;
+  triggers?: string[];
+  anti_triggers?: string[];
+  offline_capable: boolean;
+  enabled: boolean;
+  scripts_disabled: boolean;
+  body?: string;
+}
+
+export interface SkillSelection {
+  selected_id: string;
+  selected_name?: string;
+  body?: string;
+  candidates: Array<{
+    id: string;
+    name: string;
+    score: number;
+    selected: boolean;
+    excluded?: string;
+  }>;
+  full_injection_bytes: number;
+  meta_bytes: number;
+  body_bytes: number;
+  saved_bytes: number;
+}
+
+export interface Entitlement {
+  id: string;
+  provider: string;
+  product: string;
+  plan_name: string;
+  entry_type: "web_only" | "api" | "local";
+  verification_state: string;
+  billing_entity: string;
+  payment_model: string;
+  prepaid_active: boolean;
+  quota_pool_id: string;
+  remaining_units: number | null;
+  unit_name: string;
+  notes?: string;
+  evidence_at: string;
+}
+
+export interface RouteDecision {
+  selected: string;
+  mode: string;
+  why_chosen: string;
+  potential_charge_source: string;
+  missing_items?: string[];
+  excluded_candidates?: Array<{ candidate: string; reason: string }>;
+  estimated_cost_cents: number;
+}
+
+export interface GovernorStatus {
+  effective_activity: string;
+  activities: string[];
+  manual_mode: string;
+  total_mem_mib: number;
+  free_mem_mib: number;
+  foreground_reserve_mib: number;
+  in_flight_reserved_mib: number;
+  available_new_mib: number;
+  on_ac_power: boolean;
+  thermal: string;
+  memory_pressure: boolean;
+  heavy_allowed: boolean;
+  light_allowed: boolean;
+  burst_download_allowed: boolean;
+  concurrency_tier: number;
+  reason: string;
+}
+
+export interface LearningStats {
+  active_version: string;
+  total_samples: number;
+  quality_samples: number;
+  ignored_infra: number;
+}
+
+export interface Overview {
+  persona: Persona | null;
+  projects: Project[];
+  tasks: Task[];
+  waiting: WaitingItem[];
+  memory_count: number;
+  skill_count: number;
+  sect_count: number;
+  governor: GovernorStatus;
+  learning: LearningStats;
+}
+
+export interface LegacyInspectReport {
+  format: string;
+  format_version: string;
+  snapshot_id: string;
+  created_at: string;
+  source_platform: string;
+  encrypted: boolean;
+  already_imported: boolean;
+  node_count: number;
+  edge_count: number;
+  tombstone_count: number;
+  skill_count: number;
+  task_count: number;
+  receipt_count: number;
+  artifact_count: number;
+  reauth_items: string[];
+  conflicts?: string[];
+  warnings?: string[];
+}
