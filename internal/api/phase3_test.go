@@ -564,4 +564,44 @@ func TestPhase3PolicyUpsertSectSyncMCPSyncAndClusterMount(t *testing.T) {
 		t.Fatalf("expected 409 on stale epoch, got %v err=%v", resp, err)
 	}
 	_ = resp.Body.Close()
+
+	// 5. POST /api/device/fluency updates only measured tier in GET /api/device/baseline.
+	flPayload, _ := json.Marshal(map[string]any{
+		"id":                     "fl-api-16",
+		"tier":                   "16GB",
+		"os":                     "darwin",
+		"arch":                   "arm64",
+		"cpu_model":              "Apple M4",
+		"total_mem_mib":          16384,
+		"mode":                   "governor_yielding",
+		"frame_drop_rate_pct":    0.3,
+		"frame_drop_delta_pct":   0.1,
+		"input_latency_p95_ms":   15.2,
+		"input_latency_delta_ms": 2.4,
+		"audio_underruns":        0,
+		"starvation_detected":    false,
+		"passed_targets":         true,
+	})
+	resp, err = http.Post(ts.URL+"/api/device/fluency", "application/json", bytes.NewReader(flPayload))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/device/fluency failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	resp, err = http.Get(ts.URL + "/api/device/baseline")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/device/baseline failed: resp=%v err=%v", resp, err)
+	}
+	var matrix device.BaselineMatrix
+	_ = json.NewDecoder(resp.Body).Decode(&matrix)
+	_ = resp.Body.Close()
+	for _, row := range matrix.Rows {
+		if row.Tier == "16GB" {
+			if row.FrameDropRate.Status != device.MetricMeasured || row.FrameDropRate.Value == nil || *row.FrameDropRate.Value != 0.3 {
+				t.Fatalf("expected 16GB measured=0.3, got %+v", row.FrameDropRate)
+			}
+		} else if row.FrameDropRate.Status != device.MetricRealDevicePending || row.FrameDropRate.Value != nil {
+			t.Fatalf("expected %s still real_device_pending, got %+v", row.Tier, row.FrameDropRate)
+		}
+	}
 }

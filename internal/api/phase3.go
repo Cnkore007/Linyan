@@ -13,6 +13,7 @@ import (
 	"github.com/Cnkore007/Linyan/internal/mcp"
 	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/sect"
+	"github.com/Cnkore007/Linyan/internal/store"
 )
 
 func (s *Server) handleUpsertPolicy(w http.ResponseWriter, r *http.Request) {
@@ -159,8 +160,59 @@ func (s *Server) handleDeviceBaseline(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	matrix := device.BuildBaselineMatrix(prof, benches)
+	fluencyRuns, err := s.store.ListDeviceFluencyRuns(r.Context(), "")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	matrix := device.BuildBaselineMatrixWithFluency(prof, benches, fluencyRuns)
 	writeJSON(w, http.StatusOK, matrix)
+}
+
+func (s *Server) handleListDeviceFluency(w http.ResponseWriter, r *http.Request) {
+	tier := strings.TrimSpace(r.URL.Query().Get("tier"))
+	runs, err := s.store.ListDeviceFluencyRuns(r.Context(), tier)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if runs == nil {
+		runs = []store.DeviceFluencyRun{}
+	}
+	writeJSON(w, http.StatusOK, runs)
+}
+
+func (s *Server) handleRecordDeviceFluency(w http.ResponseWriter, r *http.Request) {
+	var run store.DeviceFluencyRun
+	if err := readJSON(r, &run); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	switch run.Tier {
+	case "8GB", "16GB", "24GB+":
+	default:
+		writeErr(w, http.StatusBadRequest, "tier 必须为 8GB、16GB 或 24GB+")
+		return
+	}
+	switch run.Mode {
+	case "no_background", "unthrottled_load", "governor_yielding":
+	default:
+		writeErr(w, http.StatusBadRequest, "mode 必须为 no_background、unthrottled_load 或 governor_yielding")
+		return
+	}
+	if err := s.store.UpsertDeviceFluencyRun(r.Context(), run); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	prof := device.ProfileLocalDevice(s.dataDir)
+	benches, _ := s.store.ListDeviceBenchmarks(r.Context())
+	runs, _ := s.store.ListDeviceFluencyRuns(r.Context(), "")
+	matrix := device.BuildBaselineMatrixWithFluency(prof, benches, runs)
+	s.broadcast("update", `{"kind":"fluency_recorded"}`)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"run":    run,
+		"matrix": matrix,
+	})
 }
 
 func (s *Server) handleProbeLocalLLM(w http.ResponseWriter, r *http.Request) {

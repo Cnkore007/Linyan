@@ -97,3 +97,62 @@ func TestBuildBaselineMatrixWithoutBenchmarksAndUnknownTier(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildBaselineMatrixWithFluencyAndTargetEvaluation(t *testing.T) {
+	now := time.Now().UTC()
+	base := store.DeviceFluencyRun{
+		Tier:              "16GB",
+		Mode:              "no_background",
+		FrameDropRatePct:  0.4,
+		InputLatencyP95Ms: 12.0,
+		AudioUnderruns:    0,
+	}
+	yieldOK := store.DeviceFluencyRun{
+		ID:                 "fl-16-ok",
+		Tier:               "16GB",
+		OS:                 "darwin",
+		Arch:               "arm64",
+		CPUModel:           "Apple M4",
+		TotalMemMiB:        16384,
+		Mode:               "governor_yielding",
+		FrameDropRatePct:   0.6,
+		InputLatencyP95Ms:  16.5,
+		AudioUnderruns:     0,
+		StarvationDetected: false,
+		RecordedAt:         now,
+	}
+	fdDelta, latDelta, passed := EvaluateFluencyTargets(base, yieldOK)
+	if !passed || fdDelta > MaxFrameDropDeltaPct || latDelta > MaxLatencyDeltaMs {
+		t.Fatalf("expected targets passed, got fd=%v lat=%v passed=%v", fdDelta, latDelta, passed)
+	}
+	yieldOK.FrameDropDeltaPct = fdDelta
+	yieldOK.InputLatencyDeltaMs = latDelta
+
+	matrix := BuildBaselineMatrixWithFluency(DeviceProfile{OS: "darwin", Arch: "arm64", MemoryTier: "16GB", TotalMemMiB: 16384}, nil, []store.DeviceFluencyRun{yieldOK})
+	for _, row := range matrix.Rows {
+		if row.Tier == "16GB" {
+			if row.FrameDropRate.Status != MetricMeasured || row.FrameDropRate.Value == nil || *row.FrameDropRate.Value != 0.6 {
+				t.Fatalf("expected 16GB frame drop measured=0.6, got %+v", row.FrameDropRate)
+			}
+			if row.InputLatencyP95Ms.Status != MetricMeasured || row.InputLatencyP95Ms.Value == nil || *row.InputLatencyP95Ms.Value != 16.5 {
+				t.Fatalf("expected 16GB input latency measured=16.5, got %+v", row.InputLatencyP95Ms)
+			}
+		} else {
+			if row.FrameDropRate.Status != MetricRealDevicePending || row.FrameDropRate.Value != nil {
+				t.Fatalf("tier %s must stay real_device_pending, got %+v", row.Tier, row.FrameDropRate)
+			}
+		}
+	}
+
+	// Regression check: >0.5pp or underrun or starvation must fail targets.
+	yieldBad := yieldOK
+	yieldBad.FrameDropRatePct = 1.2
+	if _, _, ok := EvaluateFluencyTargets(base, yieldBad); ok {
+		t.Fatalf("expected >0.5pp frame drop delta to fail targets")
+	}
+	yieldStarved := yieldOK
+	yieldStarved.StarvationDetected = true
+	if _, _, ok := EvaluateFluencyTargets(base, yieldStarved); ok {
+		t.Fatalf("expected starvation to fail targets")
+	}
+}
