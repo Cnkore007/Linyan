@@ -6,8 +6,8 @@
 
 ## 负责路径
 
-- `internal/governor/`（`governor.go`, `probe_darwin.go`, `probe_linux.go`, `probe_windows.go`, `probe_other.go`, `governor_test.go`）
-- `internal/device/`（`profiler.go`, `disk_unix.go`, `disk_windows.go`, `disk_other.go`, `profiler_test.go`）
+- `internal/governor/`（`governor.go`, `probe_darwin.go`, `probe_linux.go`, `probe_windows.go`, `probe_other.go`, `native_bridge.go`, `native_darwin.go`, `native_windows.go`, `native_other.go`, `governor_test.go`, `native_test.go`）
+- `internal/device/`（`profiler.go`, `disk_unix.go`, `disk_windows.go`, `disk_other.go`, `local_llm.go`, `bench_matrix.go`, `profiler_test.go`, `local_llm_test.go`, `bench_matrix_test.go`）
 
 ## 已完成基线（M1）
 
@@ -17,15 +17,27 @@
 - 60s 无输入滞回 + 30s 资源稳定窗口；快速收缩（并发档位立即归零）、缓慢升档。
 - 温度严重/内存压力告警始终覆盖手动「我已离开」模式。
 
-## 当前阶段任务（M2）
+## 已完成基线（M2 已落地）
 
 - 实现粗粒度本机画像 `internal/device/profiler.go`（OS、Arch、CPU 核数、内存档位 `8GB`/`16GB`/`24GB+`、可用磁盘 GiB，显式标明无硬件序列号）。
 - 实现零副作用合成中文短测 `RunSyntheticShortBench`，缓存结果至 `device_benchmarks` 表。
 
-## 下一阶段任务（M3）
+## 已完成基线（M3 已落地）
 
-- 接入 macOS 原生桥接（Core Audio `isRunningOutput`、`dispatch_source` 内存压力、热状态、低电量）与 Windows EcoQoS / Job Object CPU 上限。
-- 完成 8 GB / 16 GB 真机播放掉帧与 P95 输入延迟对照基准测试。
+- `internal/governor/native_bridge.go`、`native_darwin.go`、`native_windows.go`、`native_other.go`、`native_test.go`：
+  - 定义跨平台 `NativeSignals`、`EcoQoSStatus`、`JobObjectCPULimit` 与 `CollectNativeSignals` / `ApplyEcoQoS` / `(*Governor).ApplyNativeSignals`，全程纯 Go `CGO_ENABLED=0` 可交叉编译。
+  - macOS 分支通过带超时 `pmset`、`memory_pressure`、`ioreg` 采集粗粒度热状态、电源/低电量、内存压力与音频输出信号，并附跨平台可测解析函数（零录屏、零窗口标题、零硬件序列号、零私有文件）。
+  - Windows 分支提供纯 Go `syscall` `SetProcessInformation` EcoQoS 契约；不支持或被拒绝时诚实返回 `Applied: false` 与原因。
+- `internal/device/local_llm.go` / `local_llm_test.go`：
+  - 实现 `ProbeLocalRuntime` 与 `RunLocalLLMShortBench`，支持 `ollama`、`llama.cpp`、`mlx` 回环 API 探测与短测；严格拦截非回环地址、重定向与 `:cloud`/代理模型名。
+- `internal/device/bench_matrix.go` / `bench_matrix_test.go`：
+  - 实现 `BuildBaselineMatrix` 构造 `8GB` / `16GB` / `24GB+` 档位对照矩阵；真机未测项（如 `frame_drop_rate`、`input_latency_p95_ms`）显式保持 `real_device_pending` 且数值为空（绝不虚构真机指标）。
+
+## 待真机实测与验收项
+
+- 在 8 GB 与 16 GB 真机上完成播放掉帧率与 P95 输入延迟对照实测，并替换 `real_device_pending` 占位项。
+- 在 Windows 真机验证 EcoQoS 与 Job Object CPU 上限生效行为，以及 macOS 真机各音频/外设场景下的误报率。
+- 面向真实本机安装的 Ollama / llama.cpp / MLX 服务执行端到端中文合成短测。
 
 ## 验收标准
 

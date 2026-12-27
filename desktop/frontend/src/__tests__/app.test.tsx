@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
 import { formatCents, taskStatusLabel } from "../api/client";
 import { HomeView } from "../components/HomeView";
 import { GovernorView } from "../components/GovernorView";
@@ -63,6 +63,10 @@ const sampleOverview: Overview = {
 };
 
 describe("Linyan workbench core UI", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("formats cents and task status labels accurately", () => {
     expect(formatCents(0)).toBe("¥0.00");
     expect(formatCents(40150)).toBe("¥401.50");
@@ -94,7 +98,15 @@ describe("Linyan workbench core UI", () => {
     expect(screen.getByText(/可用新增 6144 MiB/)).toBeInTheDocument();
   });
 
-  it("renders SystemView with device privacy note, MCP catalog, and eval cases", () => {
+  it("renders SystemView with device privacy note, MCP catalog, and eval cases", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/policy/history") || url.includes("/api/sect/expiring")) {
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 404, headers: { "Content-Type": "application/json" } });
+    });
+
     render(
       <SystemView
         profile={{
@@ -118,8 +130,11 @@ describe("Linyan workbench core UI", () => {
         onRefresh={async () => {}}
       />
     );
-    expect(screen.getByText(/无硬件序列号/)).toBeInTheDocument();
-    expect(screen.getByText("read_local_commits")).toBeInTheDocument();
-    expect(screen.getByText("eval-1")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText(/无硬件序列号/)).toBeInTheDocument();
+      expect(screen.getByText("read_local_commits")).toBeInTheDocument();
+      expect(screen.getByText("eval-1")).toBeInTheDocument();
+      expect(screen.getByText(/暂未提供原生信号接口/)).toBeInTheDocument();
+    });
   });
 });

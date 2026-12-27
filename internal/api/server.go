@@ -165,6 +165,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/devices", s.handleListDevices)
 	s.mux.HandleFunc("DELETE /api/devices/{id}", s.handleRevokeDevice)
 
+	s.mux.HandleFunc("GET /api/policy/history", s.handlePolicyHistory)
+	s.mux.HandleFunc("POST /api/policy/rollback", s.handlePolicyRollback)
+	s.mux.HandleFunc("GET /api/sect/expiring", s.handleSectExpiring)
+	s.mux.HandleFunc("GET /api/governor/native", s.handleGovernorNative)
+	s.mux.HandleFunc("GET /api/device/baseline", s.handleDeviceBaseline)
+	s.mux.HandleFunc("POST /api/device/local-llm/probe", s.handleProbeLocalLLM)
+
 	if s.staticDir != "" {
 		s.mux.HandleFunc("GET /", s.handleStatic)
 	}

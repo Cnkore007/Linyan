@@ -1,17 +1,24 @@
 import type {
+  BaselineMatrix,
   ConsolidationReport,
   DeviceBenchmark,
   DeviceProfile,
   Entitlement,
   EvalCaseRecord,
   EvalSuiteReport,
+  ExpiringQuotaReminder,
   GovernorStatus,
   LegacyInspectReport,
+  LocalLLMProbeResult,
+  LocalLLMRuntime,
   MCPToolSummary,
   MemoryEdge,
   MemoryNode,
   MemoryTombstone,
+  NativeSignals,
   Overview,
+  PolicyHistoryEntry,
+  PolicyRollbackResponse,
   RouteDecision,
   Skill,
   SkillSelection,
@@ -29,6 +36,29 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(data.error || `请求失败（HTTP ${res.status}）`);
   }
   return data;
+}
+
+async function reqOptional<T>(path: string, fallback: T, init?: RequestInit): Promise<T> {
+  try {
+    const res = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...init,
+    });
+    if (res.status === 404) {
+      return fallback;
+    }
+    if (!res.ok) {
+      return fallback;
+    }
+    const text = await res.text();
+    if (!text.trim()) {
+      return fallback;
+    }
+    const parsed = JSON.parse(text) as T | null;
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 export function formatCents(cents: number): string {
@@ -137,5 +167,21 @@ export const api = {
     req<ConsolidationReport>("/api/memory/consolidate", {
       method: "POST",
       body: JSON.stringify({ scope, propose_procedural: proposeProcedural }),
+    }),
+  getPolicyHistory: (scope = "project:qinghe") =>
+    reqOptional<PolicyHistoryEntry[]>(`/api/policy/history?scope=${encodeURIComponent(scope)}`, []),
+  rollbackPolicy: (payload: { scope: string; target_version: number; reason: string }) =>
+    req<PolicyRollbackResponse>("/api/policy/rollback", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getExpiringQuotas: (withinHours = 168) =>
+    reqOptional<ExpiringQuotaReminder[]>(`/api/sect/expiring?within_hours=${encodeURIComponent(String(withinHours))}`, []),
+  getNativeSignals: () => reqOptional<NativeSignals | null>("/api/governor/native", null),
+  getDeviceBaseline: () => reqOptional<BaselineMatrix | null>("/api/device/baseline", null),
+  probeLocalLLM: (payload: { runtime: LocalLLMRuntime; endpoint: string; model?: string }) =>
+    req<LocalLLMProbeResult>("/api/device/local-llm/probe", {
+      method: "POST",
+      body: JSON.stringify(payload.model?.trim() ? { ...payload, model: payload.model.trim() } : { runtime: payload.runtime, endpoint: payload.endpoint }),
     }),
 };

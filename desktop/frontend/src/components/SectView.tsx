@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Entitlement, RouteDecision } from "../types/linyan";
+import type { Entitlement, ExpiringQuotaReminder, RouteDecision } from "../types/linyan";
 
 interface SectViewProps {
   entitlements: Entitlement[];
@@ -19,6 +19,19 @@ export function SectView({ entitlements }: SectViewProps) {
   const [allowUpload, setAllowUpload] = useState(false);
   const [budgetCap, setBudgetCap] = useState(0);
   const [decision, setDecision] = useState<RouteDecision | null>(null);
+  const [expiring, setExpiring] = useState<ExpiringQuotaReminder[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    void api.getExpiringQuotas(168).then((items) => {
+      if (active && Array.isArray(items)) {
+        setExpiring(items);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleEvaluate = async () => {
     const res = await api.evaluateSect({
@@ -31,6 +44,18 @@ export function SectView({ entitlements }: SectViewProps) {
 
   return (
     <div className="stack">
+      {expiring.length > 0 && (
+        <section className="alert warn row" aria-label="快过期额度提醒">
+          <div>
+            <strong>快过期额度提醒（{expiring.length} 项）</strong>
+            <div style={{ fontSize: 13 }}>
+              {expiring[0].message}
+              {expiring.length > 1 ? `（另有 ${expiring.length - 1} 项即将到期）` : ""}
+            </div>
+          </div>
+          <span className="chip warn">绝不自动消耗</span>
+        </section>
+      )}
       <section className="card stack">
         <div>
           <h2>宗门（账号、订阅与额度证据目录）</h2>

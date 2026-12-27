@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { formatCents, taskStatusLabel } from "../api/client";
 import type { TaskDetail } from "../types/linyan";
+import { LargeTextPreview } from "./LargeTextPreview";
 
 interface TaskWorkbenchProps {
   detail: TaskDetail;
@@ -124,7 +125,7 @@ export function TaskWorkbench({ detail, onBack, onPause, onCancel, onRevise, onC
             <h3>交付产物（v{latestArt?.version ?? 0}）</h3>
             {latestArt && <span className="muted" style={{ fontSize: 12 }}>SHA-256: {latestArt.content_sha256.slice(0, 12)}…</span>}
           </div>
-          <div className="pre-box">{latestArt ? latestArt.content : "暂无产物"}</div>
+          <LargeTextPreview text={latestArt?.content ?? ""} emptyText="暂无产物" ariaLabel="交付产物预览" />
           {latestArt?.sources && latestArt.sources.length > 0 && (
             <div className="muted">来源引用：{latestArt.sources.join("、")}</div>
           )}

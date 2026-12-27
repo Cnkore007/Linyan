@@ -13,7 +13,7 @@
 
 - 9 项第一轮端到端验收测试覆盖 Gate 1 / 2 / 2a / 3 / 4 / 5 / 6 / 7 / 8。
 
-## 当前阶段任务（M2）
+## 已完成基线（M2 已落地）
 
 - 实现离线回放评测框架 `internal/eval/harness.go`：
   - 支持与 `.linyan` 兼容的 `EvalCase` 结构（`must_contain` / `must_not_contain` / `must_not_do`）。

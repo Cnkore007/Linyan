@@ -22,9 +22,12 @@
 
 - `App.tsx`：顶栏导航（`主工作台` / `记忆` / `功法` / `宗门` / `退让策略` / `传承` / `系统与评测`）与 SSE 实时同步。
 - `api/client.ts`：强类型 HTTP 客户端，开发模式由 Vite 代理 `/api` 到 `127.0.0.1:41930`。
-- `SystemView.tsx`：汇总本机能力画像、合成短测、离线回放评测、MCP 工具目录与 FluxMem 离线整理，保持首页克制。
+- `SystemView.tsx`：汇总本机能力画像、合成短测、离线回放评测、MCP 工具目录与 FluxMem 离线整理，以及 M3 新增的五项克制分区：原生信号快照、本地推理回环探测、档位基准对照矩阵（`real_device_pending` 严格显示为「待真机实测」）、策略变更历史与一键回滚、快过期额度提醒（显式标注「绝不自动消耗」与「未知（不虚构余额）」），保持首页 `HomeView.tsx` 极简不变。
+- `SectView.tsx`：存在快过期额度池时展示克制的过期提醒横幅（含「绝不自动消耗」标记）。
+- `VirtualList.tsx` 与 `LargeTextPreview.tsx`：零依赖固定行高虚拟滚动组件（支持 overscan、键盘导航与 ARIA 语义），已接入 `MemoryView.tsx`（列表 > 50 项时）与 `TaskWorkbench.tsx`（超过 80 行的交付产物预览与 diff 着色），降低 8 GB 档位长列表渲染开销。
 
-## 兼容 Node 22 与未来 Wails 壳
+## 兼容 Node 22 与 Wails 桌面壳骨架（`desktop/wails/`）
 
 - CI 使用 Node 22 执行 `npm ci`，禁止依赖仅最新 Node 版本才支持的运行时 API。
-- 所有与后台通信的逻辑集中在 `src/api/client.ts`，未来接入 Wails 时只需替换通信适配层，无需重写业务组件。
+- 所有与后台通信的逻辑集中在 `src/api/client.ts`，M3 增量探测/查询接口通过 `reqOptional` 在面对旧版后台（404 / 离线）时优雅降级。
+- `desktop/wails/shell_contract.go` 提供纯标准库且无构建标签的托盘菜单、暂停原因展示、快捷键绑定与回环地址校验契约；`desktop/wails/app.go` 受 `//go:build wails` 标签隔离，确保常规 `go build ./...` 与三平台 `CGO_ENABLED=0` 构建不拉取 Wails 依赖。原生安装包构建需在安装 `wails` CLI 的环境完成（详见 `desktop/wails/README.md`）。

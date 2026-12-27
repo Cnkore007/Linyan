@@ -349,3 +349,108 @@ export interface ConsolidationReport {
   effectiveness_note: string;
   proposed_waiting_ids?: string[];
 }
+
+export interface Policy {
+  id: string;
+  scope: string;
+  version: number;
+  allow_upload: boolean;
+  allow_paid_call: boolean;
+  allow_download: boolean;
+  local_only: boolean;
+  budget_cap_cents: number;
+  forbidden_actions?: string[];
+  forbidden_terms?: string[];
+  prefer_order?: string[];
+  updated_at: string;
+}
+
+export interface PolicyHistoryEntry {
+  id: string;
+  policy_id: string;
+  scope: string;
+  version: number;
+  policy: Policy;
+  snapshot_json: string;
+  snapshot_sha256: string;
+  actor: string;
+  reason: string;
+  rollback_from_version?: number;
+  created_at: string;
+}
+
+export interface PolicyRollbackResponse {
+  policy: Policy;
+  entry: PolicyHistoryEntry;
+}
+
+export interface ExpiringQuotaReminder {
+  entitlement_id: string;
+  provider: string;
+  product: string;
+  quota_pool_id: string;
+  remaining_units: number | null;
+  unit_name?: string;
+  expires_at: string;
+  remaining_time: number;
+  never_auto_consume: boolean;
+  message: string;
+}
+
+export interface NativeSignals {
+  thermal: string;
+  memory_pressure: boolean;
+  on_ac_power: boolean;
+  low_power_mode: boolean;
+  audio_output_active: boolean;
+  eco_qos_supported: boolean;
+  source: string;
+  observed_at: string;
+  notes?: string[];
+}
+
+export interface MatrixMetric {
+  name: string;
+  status: "measured" | "real_device_pending" | string;
+  value?: number | null;
+  unit: string;
+  note?: string;
+}
+
+export interface TierBaselineRow {
+  tier: string;
+  target_device: boolean;
+  recommended_reserve_mib: number;
+  max_heavy_concurrency: number;
+  measured_bench_count: number;
+  passed_bench_count: number;
+  best_latency_ms?: number | null;
+  peak_mem_mib?: number | null;
+  synthetic_bench_status: "measured" | "real_device_pending" | string;
+  frame_drop_rate: MatrixMetric;
+  input_latency_p95_ms: MatrixMetric;
+}
+
+export interface BaselineMatrix {
+  device_tier: string;
+  os: string;
+  arch: string;
+  total_mem_mib: number;
+  generated_at: string;
+  rows: TierBaselineRow[];
+  contains_fabricated_metrics: boolean;
+}
+
+export type LocalLLMRuntime = "ollama" | "llama.cpp" | "mlx";
+
+export interface LocalLLMProbeResult {
+  runtime: string;
+  endpoint: string;
+  status: "available" | "unavailable" | "rejected_non_local" | "failed" | string;
+  model?: string;
+  available_models?: string[];
+  latency_ms: number;
+  locality_verified: boolean;
+  reason?: string;
+  probed_at: string;
+}

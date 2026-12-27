@@ -30,6 +30,20 @@
 | 传承（离线备份） | `internal/legacy` | Argon2id + XChaCha20-Poly1305 加密 `.linyan` 快照、校验与幂等恢复 |
 | 后台、CLI 与工作台 | `cmd/linyan-daemon`, `cmd/linyan`, `desktop/frontend` | 本机 HTTP/SSE 后台、离线 CLI 工具与 React + TypeScript 工作台 |
 
+## 第三阶段（M3）增量模块（代码与契约已落地）
+
+| 增量能力 | 路径 | 说明 |
+|---|---|---|
+| 策略历史回滚与 Ed25519 快照 | `internal/policy/history.go` | 只追加 `policy_history` 审计表、新增递增版本回滚与规范化 JSON 签名校验 |
+| 宗门只读连接器与过期提醒 | `internal/sect/connector.go` | 显式授权 GET 只读权益抓取（未知余额保持 `nil`）与 `NeverAutoConsume` 过期提醒 |
+| 受控 MCP 传输客户端 | `internal/mcp/client.go` | `stdio` / Streamable HTTP 客户端，默认禁用自启、强制二次审阅与幂等重试边界 |
+| ACP 适配器与 TLS 租约心跳 | `internal/runtime/acp.go`, `internal/scheduler/cluster_http.go` | 严格本机校验、非回环/云代理拦截；Bearer + TLS 1.2+ 租约心跳、过期 Epoch `409` 与断连对账 |
+| 原生信号桥接与本地推理探测 | `internal/governor/native_*.go`, `internal/device/local_llm.go`, `internal/device/bench_matrix.go` | 纯 Go macOS/Windows 粗粒度信号桥接、回环本地推理探测（拒绝 `:cloud`）、档位基准矩阵（真机指标保持 `real_device_pending`） |
+| Wails 桌面壳骨架与虚拟滚动 | `desktop/wails/`, `desktop/frontend/src/components/VirtualList.tsx`, `LargeTextPreview.tsx` | `//go:build wails` 壳与托盘契约；长列表与大产物虚拟滚动（保持首页极简） |
+
+> [!NOTE]
+> M3 当前已完成纯 Go 核心实现、合约测试与前端构建验证；Wails 原生安装包构建（需 `wails` CLI）、8 GB / 16 GB 真机播放掉帧与 P95 输入延迟实测、真实外部 OAuth 权益连接器仍待真机/外部环境验收，仓库内不预填任何虚构实测数据。
+
 ## 快速开始
 
 ### 启动后台与工作台

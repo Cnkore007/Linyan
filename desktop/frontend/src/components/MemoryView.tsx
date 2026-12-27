@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { api } from "../api/client";
 import type { MemoryEdge, MemoryNode, MemoryTombstone } from "../types/linyan";
+import { VirtualList } from "./VirtualList";
+
+const VIRTUALIZE_MEMORY_THRESHOLD = 50;
 
 interface MemoryViewProps {
   nodes: MemoryNode[];
@@ -107,9 +110,52 @@ export function MemoryView({ nodes, edges, tombstones, onRefresh }: MemoryViewPr
       </section>
 
       <section className="card">
-        <h3>{filtered !== null ? `检索结果（仅 ${scope} 及个人范围）` : "全部记忆节点"}</h3>
+        <div className="row" style={{ marginBottom: 10 }}>
+          <h3>{filtered !== null ? `检索结果（仅 ${scope} 及个人范围）` : "全部记忆节点"}</h3>
+          {shown.length > VIRTUALIZE_MEMORY_THRESHOLD && (
+            <span className="chip">已启用虚拟窗口（共 {shown.length} 条）</span>
+          )}
+        </div>
         {shown.length === 0 ? (
           <div className="empty-state">无匹配记录（已排除越界范围与已遗忘节点）。</div>
+        ) : shown.length > VIRTUALIZE_MEMORY_THRESHOLD ? (
+          <div>
+            <div className="memory-virtual-header" aria-hidden="true">
+              <span>层级</span>
+              <span>范围</span>
+              <span>内容</span>
+              <span>状态</span>
+              <span>操作</span>
+            </div>
+            <VirtualList
+              items={shown}
+              itemHeight={74}
+              height={460}
+              overscan={5}
+              ariaLabel="记忆节点列表"
+              getItemKey={(n) => n.id}
+              renderItem={(n) => (
+                <div className="memory-virtual-row">
+                  <div>
+                    <span className="chip">{KIND_LABEL[n.kind] ?? n.kind}</span>
+                  </div>
+                  <div>
+                    <code>{n.scope}</code>
+                  </div>
+                  <div className="memory-virtual-text" title={n.text}>
+                    <strong>{n.title || n.id}</strong>
+                    <div className="muted">{n.text}</div>
+                  </div>
+                  <div>{n.confirmed ? "已确认" : "推断待审"}</div>
+                  <div>
+                    <button type="button" className="btn btn-danger" onClick={() => handleForget(n.id)}>
+                      忘掉这条
+                    </button>
+                  </div>
+                </div>
+              )}
+            />
+          </div>
         ) : (
           <table>
             <thead>

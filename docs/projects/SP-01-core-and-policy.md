@@ -9,6 +9,8 @@
 - `internal/core/types.go`
 - `internal/policy/policy.go`
 - `internal/policy/policy_test.go`
+- `internal/policy/history.go`
+- `internal/policy/history_test.go`
 
 ## 已完成基线（M1）
 
@@ -19,10 +21,16 @@
 - `AuthorizeAction`（校验吊销、过期、修订号一致性、禁止动作、上传/付费/下载三权分立与预算上限）。
 - `BuildReviewerGrant`（强制只读盲审、`HideAuthorClaims: true`）与 `CanReplayAction`（已提交/已完成/未知状态永不可重放）。
 
-## 下一阶段任务（M3）
+## 已完成基线（M3 已落地）
 
-- 支持按用户/空间/项目策略变更历史审计查询与一键回滚上一策略版本。
-- 为跨设备协同补充签名策略快照校验接口。
+- `internal/policy/history.go` / `internal/policy/history_test.go`：
+  - 幂等创建 `policy_history` SQLite 表（`EnsureHistorySchema`），通过 append-only `UPDATE`/`DELETE` 触发器保护审计记录不可篡改。
+  - 提供 `RecordPolicyVersion`、`ListPolicyHistory`（按版本排序并校验 SHA-256 摘要）与 `RollbackPolicy`（恢复目标版本配置为**新增递增版本号**并记录 `rollback_from_version` 与原因，永不擦除历史）。
+  - 提供基于标准库 `crypto/ed25519` 的签名策略快照 API：`SignPolicySnapshot`、`SignPolicySnapshotWithTTL` 与 `VerifyPolicySnapshot`（规范化 JSON 载荷、严格解码拒收尾随字节/未知字段、常时间 SHA-256 校验、`IssuedAt`/`ExpiresAt` 过期检查及 1 字节篡改拦截）。
+
+## 待联调与验收项
+
+- 策略历史查询与回滚已接入 `GET /api/policy/history`、`POST /api/policy/rollback`（`internal/api/phase3.go`）、CLI（`policy history|rollback`）与 `SystemView.tsx`；跨设备协同下的签名策略快照轮换与吊销流程待多节点联调验收。
 
 ## 验收标准
 

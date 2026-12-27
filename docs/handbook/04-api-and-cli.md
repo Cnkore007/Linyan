@@ -43,6 +43,15 @@
 | `POST` | `/api/devices/pair` | 凭一次性配对码换取设备令牌（`ly_dev_*`） |
 | `GET` | `/api/devices` | 列出已配对设备（隐藏令牌明文） |
 | `DELETE` | `/api/devices/{id}` | 立即吊销已配对设备 |
+| `GET` | `/api/policy/history?scope=` | 查询不可变策略变更历史（默认 `project:qinghe`，空返回 `[]`） |
+| `POST` | `/api/policy/rollback` | 回滚目标策略版本为新递增版本并广播 `policy_rolled_back` |
+| `GET` | `/api/sect/expiring?within_hours=` | 快过期额度池提醒（默认 `168` 小时，`never_auto_consume: true`） |
+| `GET` | `/api/governor/native` | 当前粗粒度原生信号快照（热状态、内存压力、电源、音频、EcoQoS） |
+| `GET` | `/api/device/baseline` | `8GB` / `16GB` / `24GB+` 档位基准对照矩阵（真机未测项为 `real_device_pending`） |
+| `POST` | `/api/device/local-llm/probe` | 探测显式指定的回环本地推理服务（拦截非回环与 `:cloud`/代理模型） |
+
+> [!NOTE]
+> 以上 6 个 M3 路由均位于 `internal/api/phase3.go`，并在 `internal/api/server.go` 中注册到受 `s.authMiddleware` 保护的 `s.mux` 下，远程配对模式未鉴权请求同样返回 HTTP `401`。
 
 ## 远程鉴权规则
 
@@ -61,6 +70,11 @@ linyan mcp list
 linyan sect list | evaluate
 linyan governor status | set <none|foreground_first|pause_30m|away>
 linyan device
+linyan device baseline
+linyan device probe-local --runtime <ollama|llama.cpp|mlx> --endpoint http://127.0.0.1:11434 [--model <name>]
+linyan policy history [--scope <scope>]
+linyan policy rollback --scope <scope> --to-version <N> [--reason <text>]
+linyan sect expiring [--within-hours <N>]
 linyan eval run
 linyan --data-dir ~/.linyan legacy export --out backup.linyan --passphrase "..."
 linyan legacy inspect --file backup.linyan --passphrase "..."

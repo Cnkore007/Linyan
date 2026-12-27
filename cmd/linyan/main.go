@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,12 +42,14 @@ func main() {
 		handleMemory(*addr, sub)
 	case "skill":
 		handleSkill(*addr, sub)
+	case "policy":
+		handlePolicy(*addr, sub)
 	case "sect":
 		handleSect(*addr, sub)
 	case "governor":
 		handleGovernor(*addr, sub)
 	case "device":
-		mustPrintJSON(httpGet(*addr + "/api/device"))
+		handleDevice(*addr, sub)
 	case "mcp":
 		handleMCP(*addr, sub)
 	case "eval":
@@ -72,9 +75,10 @@ Commands:
   memory list|search|add|forget|consolidate
   skill list|select
   mcp list
-  sect list|evaluate
+  policy history|rollback
+  sect list|evaluate|expiring
   governor status|set <none|foreground_first|pause_30m|away>
-  device
+  device [baseline|probe-local]
   eval run
   legacy export|inspect|restore   (works fully offline without daemon)`)
 }
@@ -190,9 +194,38 @@ func handleEval(base string, args []string) {
 	fatal("usage: linyan eval run")
 }
 
+func handlePolicy(base string, args []string) {
+	if len(args) == 0 {
+		fatal("missing policy subcommand: history|rollback")
+	}
+	switch args[0] {
+	case "history":
+		fs := flag.NewFlagSet("policy history", flag.ExitOnError)
+		scope := fs.String("scope", "project:qinghe", "Isolation scope")
+		_ = fs.Parse(args[1:])
+		mustPrintJSON(httpGet(base + "/api/policy/history?scope=" + url.QueryEscape(*scope)))
+	case "rollback":
+		fs := flag.NewFlagSet("policy rollback", flag.ExitOnError)
+		scope := fs.String("scope", "project:qinghe", "Isolation scope")
+		toVer := fs.Int("to-version", 0, "Target policy version to restore")
+		reason := fs.String("reason", "", "Reason for rollback")
+		_ = fs.Parse(args[1:])
+		if *toVer <= 0 {
+			fatal("policy rollback requires --to-version N (N > 0)")
+		}
+		mustPrintJSON(httpPost(base+"/api/policy/rollback", map[string]any{
+			"scope":          *scope,
+			"target_version": *toVer,
+			"reason":         *reason,
+		}))
+	default:
+		fatal("unknown policy subcommand: " + args[0])
+	}
+}
+
 func handleSect(base string, args []string) {
 	if len(args) == 0 {
-		fatal("missing sect subcommand: list|evaluate")
+		fatal("missing sect subcommand: list|evaluate|expiring")
 	}
 	switch args[0] {
 	case "list":
@@ -201,8 +234,37 @@ func handleSect(base string, args []string) {
 		mustPrintJSON(httpPost(base+"/api/sect/evaluate", map[string]any{
 			"billing_entity": "personal", "allow_upload": false, "budget_cap_cents": 0, "require_zero_spend": true,
 		}))
+	case "expiring":
+		fs := flag.NewFlagSet("sect expiring", flag.ExitOnError)
+		within := fs.Int("within-hours", 168, "Window in hours to check expiring quotas")
+		_ = fs.Parse(args[1:])
+		mustPrintJSON(httpGet(fmt.Sprintf("%s/api/sect/expiring?within_hours=%d", base, *within)))
 	default:
 		fatal("unknown sect subcommand: " + args[0])
+	}
+}
+
+func handleDevice(base string, args []string) {
+	if len(args) == 0 {
+		mustPrintJSON(httpGet(base + "/api/device"))
+		return
+	}
+	switch args[0] {
+	case "baseline":
+		mustPrintJSON(httpGet(base + "/api/device/baseline"))
+	case "probe-local":
+		fs := flag.NewFlagSet("device probe-local", flag.ExitOnError)
+		rt := fs.String("runtime", "ollama", "Local runtime: ollama|llama.cpp|mlx")
+		endpoint := fs.String("endpoint", "http://127.0.0.1:11434", "Explicit loopback runtime endpoint")
+		model := fs.String("model", "", "Optional model name to verify")
+		_ = fs.Parse(args[1:])
+		mustPrintJSON(httpPost(base+"/api/device/local-llm/probe", map[string]any{
+			"runtime":  *rt,
+			"endpoint": *endpoint,
+			"model":    *model,
+		}))
+	default:
+		fatal("unknown device subcommand: " + args[0])
 	}
 }
 

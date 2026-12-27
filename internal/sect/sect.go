@@ -51,6 +51,10 @@ type Entitlement struct {
 	UnitName          string            `json:"unit_name"`
 	ExpiresAt         *time.Time        `json:"expires_at,omitempty"`
 	EvidenceAt        time.Time         `json:"evidence_at"`
+	Source            string            `json:"source,omitempty"`
+	FetchedAt         *time.Time        `json:"fetched_at,omitempty"`
+	EffectiveAt       *time.Time        `json:"effective_at,omitempty"`
+	EvidenceMeta      map[string]string `json:"evidence_meta,omitempty"`
 	Notes             string            `json:"notes,omitempty"`
 	UpdatedAt         time.Time         `json:"updated_at"`
 }

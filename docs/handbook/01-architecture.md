@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart TD
-  UI["React + TypeScript 工作台 / CLI / 未来 Wails 壳"]
+  UI["React + TypeScript 工作台 / CLI / Wails 壳骨架"]
   API["本机 HTTP/SSE API（远程需设备配对鉴权）"]
   DAEMON["Go 主脑 daemon（单写者）"]
   CORE["core / policy：作用域与更严边界优先"]
@@ -34,6 +34,20 @@ flowchart TD
 3. **前端工作台（`desktop/frontend`）**：纯视图与交互层，通过 `/api/*` 和 `/api/events`（SSE）与后台通信，不重复启动后台或直接操作数据库。
 4. **可选执行器（`internal/runtime`）**：仅承担单次执行尝试（`Run`）。任务目标、产物与授权始终归主脑所有；切换执行器只传交接单，不拷贝整段对话历史。
 5. **单写者约束**：每个个人空间同一时间只允许一个活动 Go 主脑写入本地 SQLite 卷。严禁跨网络挂载并直接打开同一数据库文件。
+
+## M3 增量模块分层（代码与契约已落地）
+
+| 层级 / 路径 | 职责与边界 |
+|---|---|
+| `internal/policy/history.go` | 只追加 `policy_history` 审计表、新增递增版本回滚与 Ed25519 规范化 JSON 签名策略快照 |
+| `internal/sect/connector.go` | 显式授权 GET 只读权益抓取（未知余额保持 `nil`）与 `NeverAutoConsume` 快过期提醒 |
+| `internal/mcp/client.go` | 受控 `stdio` / Streamable HTTP JSON-RPC 2.0 客户端（默认禁用自启、强制二次审阅、幂等重试边界） |
+| `internal/runtime/acp.go` | Agent Client Protocol（ACP）适配器，执行 `LocalityVerified()` 并拦截云端代理冒充本机 |
+| `internal/scheduler/cluster_http.go` | 受控 HTTP/TLS 1.2+ 租约心跳与断连对账（Bearer 常时间校验、过期 Epoch 与吊销租约返回 `409`） |
+| `internal/governor/native_*.go` | 纯 Go macOS / Windows 粗粒度原生信号桥接（零 CGO、零硬件序列号、零录屏） |
+| `internal/device/local_llm.go`, `bench_matrix.go` | 回环本地推理（Ollama / llama.cpp / MLX）探测与档位基准对照矩阵（真机未测项保持 `real_device_pending`） |
+| `internal/api/phase3.go` | 挂载 6 个受 `s.authMiddleware` 保护的 M3 REST 路由 |
+| `desktop/wails/` | `//go:build wails` 桌面壳封装与纯标准库托盘/快捷键契约（原生打包需 `wails` CLI） |
 
 ## 不依赖聊天格式的能力契约
 

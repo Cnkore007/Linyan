@@ -19,7 +19,7 @@
 - `ForgetMemoryNode`：原子清除节点、边、FTS5 条目与衍生 `routing_feedback` 并写入遗忘墓碑。
 - 纯 Go CPU 线性排序器：支持「这次不记」、归因隔离（网络/权限/额度错误不惩罚偏好权重）、影子评估晋升、回滚与一键清空。
 
-## 当前阶段任务（M2）
+## 已完成基线（M2 已落地）
 
 - 实现 `PinnedRef`（草稿阶段引用最新版，验收阶段锁定 `Version` 与 `ContentSHA256`）。
 - 实现 `Consolidate(ctx, scope, opts)` 离线整理：同范围去重并以 `SupersedesEdge` 链接、计算 PEMS 风格稳定性分数并保留反例、新权限候选进入待确认队列（绝不将收敛度等同于留出有效性）。

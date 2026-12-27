@@ -30,6 +30,26 @@
 | `eval_cases` | 离线回放回归样例 | 随 `.linyan` 打包为 `evaluation/cases.json` |
 | `paired_devices` | 远程已配对设备 | 仅保存令牌 SHA-256 哈希，支持吊销 |
 | `device_benchmarks` | 合成中文短测缓存 | 按任务/引擎/版本/架构缓存 |
+| `policy_history` | 策略变更只追加审计与回滚快照 | 由 `policy.EnsureHistorySchema` 幂等创建，含 `UPDATE`/`DELETE` 阻断触发器 |
+
+## M3 增量表与字段契约
+
+### `policy_history`（`internal/policy/history.go`）
+
+- 不修改 `internal/store/schema.go` 基线，由 `policy.EnsureHistorySchema(ctx, db)` 幂等建表，并创建 `trg_policy_history_no_update` 与 `trg_policy_history_no_delete` 触发器保护审计历史不可篡改。
+- 关键列与快照结构：`id`、`policy_id`、`scope`、`version`、`snapshot_json`、`snapshot_sha256`、`actor`、`reason`、`rollback_from_version`（仅回滚新增版本非空）、`created_at`。
+- 回滚策略时通过 `RollbackPolicy` **追加一条递增版本号记录**，绝不删除或改写旧版本。
+
+### `Entitlement` 可选来源元数据（`internal/sect/sect.go`）
+
+在原有权益记录上新增 4 个 `omitempty` 可选字段，向后兼容既有 JSON 与 SQLite 记录：
+
+| 字段 | JSON 键 | 用途 |
+|---|---|---|
+| `Source` | `source` | 脱敏后的权益来源 URL 或说明（不包含 query 或凭据） |
+| `FetchedAt` | `fetched_at` | 最近一次只读抓取时间 |
+| `EffectiveAt` | `effective_at` | 权益生效时间 |
+| `EvidenceMeta` | `evidence_meta` | 非敏感来源证据键值元数据（敏感键会被过滤） |
 
 ## 中文 FTS5 索引策略
 
