@@ -1,0 +1,71 @@
+# 04 · API 与 CLI 参考
+
+## HTTP / SSE 端点（默认监听 `127.0.0.1:41930`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/health` | 健康检查（远程模式亦放行） |
+| `GET` | `/api/events` | SSE 实时事件流（`update`、`governor`） |
+| `GET` | `/api/overview` | 首页聚合概览（人格、任务、待处理、退让状态与计数） |
+| `POST` | `/api/demo/seed` | 幂等加载虚构演示数据 |
+| `GET/POST` | `/api/tasks` | 任务列表 / 创建并可选自动运行 |
+| `GET` | `/api/tasks/{id}` | 展开式多窗格任务详情 |
+| `POST` | `/api/tasks/{id}/run` | 运行任务 |
+| `POST` | `/api/tasks/{id}/pause` | 暂停任务（控制通道始终放行） |
+| `POST` | `/api/tasks/{id}/cancel` | 取消任务并作废旧待办动作 |
+| `POST` | `/api/tasks/{id}/revise` | 中途改口并递增修订号 |
+| `POST` | `/api/tasks/{id}/correction` | 记录修正（可选「这次不记」或仅对当前范围长期生效） |
+| `GET` | `/api/waiting` | 查询「等你处理」队列 |
+| `POST` | `/api/waiting/{id}/resolve` | 处理并可选晋升确认规则 |
+| `GET/POST` | `/api/memory` | 记忆图谱列表 / 新增节点 |
+| `POST` | `/api/memory/search` | 范围硬过滤中文检索 |
+| `DELETE` | `/api/memory/{id}` | 彻底遗忘并写入墓碑 |
+| `POST` | `/api/memory/consolidate` | 离线整理（去重、PEMS 稳定性与待确认候选） |
+| `GET` | `/api/skills` | 功法列表 |
+| `POST` | `/api/skills/select` | 模拟三阶段渐进选技 |
+| `POST` | `/api/skills/{id}/toggle` | 启用或禁用功法 |
+| `GET` | `/api/mcp/tools` | 已索引的可信 MCP 工具摘要 |
+| `POST` | `/api/mcp/select` | 按作用域与授权筛选并加载参数表 |
+| `GET` | `/api/sect` | 宗门权益目录 |
+| `POST` | `/api/sect/evaluate` | 评估权益路线（输出三项解释） |
+| `GET` | `/api/governor` | 当前前台退让状态 |
+| `POST` | `/api/governor/activity` | 更新/模拟前台活动信号 |
+| `POST` | `/api/governor/manual` | 切换快捷模式（`none` / `foreground_first` / `pause_30m` / `away`） |
+| `GET` | `/api/device` | 粗粒度本机能力画像（无硬件序列号） |
+| `POST` | `/api/device/bench` | 执行零副作用合成中文短测 |
+| `GET` | `/api/eval/cases` | 查询回归评测样例 |
+| `POST` | `/api/eval/run` | 运行离线回放评测并返回通过率与回退建议 |
+| `GET` | `/api/learning` | 轻量排序器统计 |
+| `POST` | `/api/learning/reset` | 清空学习记录回到基线 |
+| `POST` | `/api/legacy/export` | 导出 `.linyan` 快照 |
+| `POST` | `/api/legacy/inspect` | 离线预览与完整性校验 |
+| `POST` | `/api/legacy/restore` | 幂等恢复（保留冲突与墓碑） |
+| `POST` | `/api/devices/pair` | 凭一次性配对码换取设备令牌（`ly_dev_*`） |
+| `GET` | `/api/devices` | 列出已配对设备（隐藏令牌明文） |
+| `DELETE` | `/api/devices/{id}` | 立即吊销已配对设备 |
+
+## 远程鉴权规则
+
+- 默认关闭 `--allow-remote`：后台**拒绝绑定任何非回环地址**（如 `0.0.0.0`），确保个人工作台不会意外暴露公网。
+- 开启 `--allow-remote --pairing-code <一次性口令>` 后，除 `/api/health` 与 `/api/devices/pair` 外，所有 `/api/*` 请求必须携带合法的 `Authorization: Bearer ly_dev_<token>`。数据库仅保存令牌的 SHA-256 哈希。
+
+## CLI 命令参考（`cmd/linyan`）
+
+```bash
+linyan status
+linyan seed
+linyan task list | create | show <id> | pause <id> | cancel <id> | revise <id> <goal>
+linyan memory list | search --scope <scope> --q <query> | add | forget <id> | consolidate --scope <scope>
+linyan skill list | select <query>
+linyan mcp list
+linyan sect list | evaluate
+linyan governor status | set <none|foreground_first|pause_30m|away>
+linyan device
+linyan eval run
+linyan --data-dir ~/.linyan legacy export --out backup.linyan --passphrase "..."
+linyan legacy inspect --file backup.linyan --passphrase "..."
+linyan --data-dir ~/.linyan legacy restore --file backup.linyan --passphrase "..."
+```
+
+> [!TIP]
+> `legacy` 子命令完全离线运行，不要求 `linyan-daemon` 正在运行。

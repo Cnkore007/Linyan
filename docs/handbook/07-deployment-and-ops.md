@@ -1,0 +1,40 @@
+# 07 · 部署与运维指南
+
+## 三种部署形态
+
+| 形态 | 主脑与 SQLite 位置 | 日常电脑休眠后 | 适用说明 |
+|---|---|---|---|
+| **单机本机** | 个人电脑 `~/.linyan` | 任务暂停，唤醒后先对账 | 默认模式，仅监听 `127.0.0.1:41930` |
+| **家庭独立主机** | 常开 Linux 迷你主机 / Mac mini / NAS | 主机获准任务继续，本机专属步骤等待 | 推荐长期托管个人记忆，独立限额 |
+| **云端独立主机** | 自托管容器或虚拟机持久卷 | 获准远端任务继续 | 仅存放明确允许上云的数据，必须开启配对鉴权 |
+
+## 使用 Docker 部署（`deploy/Dockerfile`）
+
+```bash
+# 构建镜像
+docker build -f deploy/Dockerfile -t linyan-daemon:local .
+
+# 运行（显式设置 cgroup 内存与 CPU 限额，并强制启用配对码）
+docker run -d --name linyan \
+  --memory=1g --cpus=1.0 \
+  -p 127.0.0.1:41930:41930 \
+  -v "$HOME/.linyan-server:/data" \
+  linyan-daemon:local \
+  --addr 0.0.0.0:41930 --data-dir /data --static-dir /app/web \
+  --allow-remote --pairing-code "change-this-one-time-code"
+```
+
+> [!CAUTION]
+> 切勿直接将未加密 HTTP 端口匿名暴露到公网。远程接入应配合 Tailscale / WireGuard / TLS 反向代理，并立即完成设备配对后吊销不再使用的设备令牌。
+
+## 使用 systemd 部署（`deploy/systemd/linyan-daemon.service`）
+
+服务模板默认启用 cgroup v2 资源保护（`MemoryHigh=768M`、`MemoryMax=1G`、`CPUQuota=100%`）以及 `NoNewPrivileges=true`、`ProtectSystem=strict` 等最小权限加固。
+
+## 跨主机迁移与回滚手册
+
+1. 在旧主机暂停任务并检查是否存在 `unknown` 回执。
+2. 离线导出加密传承包：`linyan --data-dir <旧目录> legacy export --out backup.linyan --passphrase "..."`。
+3. 在新主机先预览校验：`linyan legacy inspect --file backup.linyan --passphrase "..."`。
+4. 恢复到新主机独立数据目录：`linyan --data-dir <新目录> legacy restore --file backup.linyan --passphrase "..."`。
+5. 核对数据与回执后，再逐步恢复需要运行的定时任务与外部授权；旧主机失联时先撤销其设备与云端凭据。
