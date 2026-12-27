@@ -1,0 +1,50 @@
+name: Bug 报告
+description: 反馈程序缺陷、异常行为或跨平台兼容问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认**不要**在 Issue 或日志中附带 API 密钥、私钥、离线备份包或真实个人资料。
+        如涉及安全漏洞，请改用 Private Vulnerability Reporting 私下提交。
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Commit
+      placeholder: 例如：v0.1.0 或 main@abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行平台与内存档位
+      options:
+        - macOS 14+ (Apple Silicon, 8-16 GB)
+        - macOS 14+ (Apple Silicon, 24 GB+)
+        - Windows 11 x64 (8-16 GB)
+        - Windows 11 x64 (32 GB+)
+        - Linux x64 (桌面 / 无界面主机)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. 观察到...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为 vs 实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或补充信息
+      render: text

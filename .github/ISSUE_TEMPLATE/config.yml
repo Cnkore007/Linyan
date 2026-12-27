@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 私密安全漏洞报告（Private Vulnerability Reporting）
+    url: https://github.com/Cnkore007/Linyan/security/advisories/new
+    about: 涉及密钥泄露、权限越界或安全漏洞请勿提交公开 Issue，请通过此入口私下报告。
