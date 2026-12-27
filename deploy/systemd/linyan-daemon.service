@@ -1,0 +1,27 @@
+[Unit]
+Description=Linyan Personal Orchestrator Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=linyan
+Group=linyan
+ExecStart=/usr/local/bin/linyan-daemon --addr 127.0.0.1:41930 --data-dir /var/lib/linyan --static-dir /opt/linyan/web
+Restart=on-failure
+RestartSec=5s
+
+# cgroup v2 resource limits (tune per host capacity)
+MemoryHigh=768M
+MemoryMax=1G
+CPUQuota=100%
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/linyan
+
+[Install]
+WantedBy=multi-user.target

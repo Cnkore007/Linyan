@@ -1,0 +1,19 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "linyan",
+  "outputfilename": "linyan",
+  "frontend:dir": "../frontend",
+  "frontend:install": "npm install",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "author": {
+    "name": "Linyan Contributors"
+  },
+  "info": {
+    "companyName": "Linyan",
+    "productName": "灵衍 · Linyan",
+    "productVersion": "0.1.0",
+    "comments": "本地优先 · 永久免费 · 前台体验保护"
+  }
+}
