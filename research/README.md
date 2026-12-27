@@ -1,4 +1,4 @@
-# 灵衍 · Linyan — 隔离研究轨（SP-10）
+# 灵衍 · Linyan — 隔离研究轨
 
 > [!CAUTION]
 > **隔离边界红线**：本目录（`research/`）完全独立于灵衍主产品。桌面壳（`desktop/`）、后台主脑（`cmd/linyan-daemon`）、离线 CLI（`cmd/linyan`）以及 `go.mod` / `desktop/frontend/package.json` **均不得依赖本目录中的任何代码、实验脚本或检查点**。本仓库绝不提交模型权重、私有训练数据、凭证或未脱敏任务样本。

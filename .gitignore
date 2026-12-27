@@ -44,11 +44,14 @@ CODEX.md
 .windsurfrules
 .clinerules
 
-# --- Local drafts and prototypes ---
-docs/reference/
-docs/internal/
-docs/drafts/
-docs/design/
+# --- Local drafts, design docs, handbooks and prototypes ---
+docs/
+handbook/
+manuals/
+specs/
+plans/
+rfc/
+rfcs/
 design/
 designs/
 prototypes/
@@ -56,6 +59,10 @@ mockups/
 wireframes/
 *Cnkore*
 *cnkore*
+*handbook*.md
+*manual*.md
+*design*.md
+*spec*.md
 *.fig
 *.sketch
 *.xd
