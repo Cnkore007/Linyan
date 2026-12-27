@@ -291,6 +291,25 @@ CREATE TABLE IF NOT EXISTS legacy_imports (
 	imported_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS legacy_attachments (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	bytes INTEGER NOT NULL CHECK (bytes >= 0),
+	sha256 TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS legacy_attachment_chunks (
+	attachment_id TEXT NOT NULL REFERENCES legacy_attachments(id) ON DELETE CASCADE,
+	chunk_number INTEGER NOT NULL,
+	data BLOB NOT NULL,
+	PRIMARY KEY (attachment_id, chunk_number)
+);
+
+CREATE TABLE IF NOT EXISTS legacy_backup_settings (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	settings_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS node_leases (
 	node_id TEXT NOT NULL,
 	task_id TEXT NOT NULL,

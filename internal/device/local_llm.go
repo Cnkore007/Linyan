@@ -84,6 +84,9 @@ func normalizeRuntimeConfig(cfg LocalRuntimeConfig) (LocalRuntimeConfig, error) 
 		return cfg, fmt.Errorf("unsupported local runtime %q", cfg.Runtime)
 	}
 	cfg.Endpoint = strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
+	if cfg.Runtime != RuntimeOllama {
+		cfg.Endpoint = strings.TrimSuffix(cfg.Endpoint, "/v1")
+	}
 	cfg.Model = strings.TrimSpace(cfg.Model)
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultLocalLLMTimeout
@@ -101,6 +104,9 @@ func isLoopbackEndpoint(rawURL string) (bool, string) {
 	}
 	if u.User != nil {
 		return false, "endpoint must not contain embedded credentials"
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(rawURL, "#") {
+		return false, "endpoint must not contain a query or fragment"
 	}
 	host := strings.ToLower(u.Hostname())
 	if host == "" {
@@ -146,10 +152,36 @@ func isCloudOrProxiedModel(model string) (bool, string) {
 	return false, ""
 }
 
+var localRuntimeTransport = &http.Transport{
+	DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		dialer := net.Dialer{Timeout: 5 * time.Second}
+		if strings.EqualFold(host, "localhost") {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+			if err == nil {
+				return conn, nil
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort("::1", port))
+		}
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			return nil, errors.New("non-loopback runtime connection rejected")
+		}
+		return dialer.DialContext(ctx, network, address)
+	},
+	IdleConnTimeout:     30 * time.Second,
+	TLSHandshakeTimeout: 5 * time.Second,
+}
+
 func safeLocalHTTPClient(cfg LocalRuntimeConfig) *http.Client {
-	var c http.Client
+	c := http.Client{Transport: localRuntimeTransport}
 	if cfg.HTTPClient != nil {
 		c = *cfg.HTTPClient
+		if c.Transport == nil {
+			c.Transport = localRuntimeTransport
+		}
 	}
 	c.Timeout = cfg.Timeout
 	c.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
@@ -299,8 +331,16 @@ func ProbeLocalRuntime(ctx context.Context, cfg LocalRuntimeConfig) LocalRuntime
 
 	if norm.Model != "" {
 		probe.Model = norm.Model
-		probe.Status = RuntimeStatusAvailable
-		probe.LocalityVerified = true
+		for _, model := range localModels {
+			if model == norm.Model || (norm.Runtime == RuntimeOllama && model == norm.Model+":latest") {
+				probe.Model = model
+				probe.Status = RuntimeStatusAvailable
+				probe.LocalityVerified = true
+				return probe
+			}
+		}
+		probe.Status = RuntimeStatusUnavailable
+		probe.Reason = "configured model not found among the local runtime's available models"
 		return probe
 	}
 
@@ -331,8 +371,10 @@ func parseModelList(runtimeKind string, body []byte) ([]string, error) {
 	if runtimeKind == RuntimeOllama {
 		var payload struct {
 			Models []struct {
-				Name  string `json:"name"`
-				Model string `json:"model"`
+				Name        string `json:"name"`
+				Model       string `json:"model"`
+				RemoteModel string `json:"remote_model"`
+				RemoteHost  string `json:"remote_host"`
 			} `json:"models"`
 		}
 		if err := json.Unmarshal(body, &payload); err != nil {
@@ -340,6 +382,9 @@ func parseModelList(runtimeKind string, body []byte) ([]string, error) {
 		}
 		out := make([]string, 0, len(payload.Models))
 		for _, m := range payload.Models {
+			if m.RemoteModel != "" || m.RemoteHost != "" {
+				continue
+			}
 			name := strings.TrimSpace(m.Name)
 			if name == "" {
 				name = strings.TrimSpace(m.Model)

@@ -1,10 +1,21 @@
 import { useState } from "react";
 import { formatCents, taskStatusLabel } from "../api/client";
-import type { Overview, Task } from "../types/linyan";
+import type { LocalSourceSelection, Overview, Task } from "../types/linyan";
+import { boundedError } from "./PathField";
 
 interface HomeViewProps {
   overview: Overview;
-  onCreateTask: (goal: string, scope: string, localOnly: boolean) => Promise<void>;
+  localSources?: LocalSourceSelection[];
+  externalCostCents?: number;
+  externalService?: string;
+  externalSettingsRevision?: string;
+  onCreateTask: (
+    goal: string,
+    scope: string,
+    localOnly: boolean,
+    localSources?: LocalSourceSelection[],
+    externalBudgetCents?: number,
+  ) => Promise<void>;
   onOpenTask: (taskId: string) => void;
   onPauseTask: (taskId: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
@@ -32,6 +43,10 @@ const STARTERS = [
 
 export function HomeView({
   overview,
+  localSources = [],
+  externalCostCents,
+  externalService,
+  externalSettingsRevision,
   onCreateTask,
   onOpenTask,
   onPauseTask,
@@ -43,13 +58,28 @@ export function HomeView({
   const [scope, setScope] = useState("project:qinghe");
   const [localOnly, setLocalOnly] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [selectedSources, setSelectedSources] = useState<string[]>([]);
+  const [externalApproval, setExternalApproval] = useState("");
+  const [submitError, setSubmitError] = useState("");
+  const sourceKey = ({ kind, path }: LocalSourceSelection) => `${kind}:${path}`;
+  const activeSources = localSources.filter((source) => selectedSources.includes(sourceKey(source)));
+  const staysLocal = localOnly || activeSources.length > 0;
+  const externalEligible = !staysLocal && externalCostCents !== undefined && externalCostCents > 0 &&
+    Boolean(externalSettingsRevision) && goal.trim() !== "" && !/周报|report|报销|核算|发票|短片|视频|分镜/.test(goal);
+  const approvalKey = JSON.stringify([goal, scope, externalCostCents, externalService, externalSettingsRevision]);
+  const approvedBudget = externalEligible && externalApproval === approvalKey ? externalCostCents : undefined;
 
-  const submit = async (text = goal, sc = scope) => {
+  const submit = async (text = goal, sc = scope, approveExternal = false) => {
     if (!text.trim()) return;
     setSubmitting(true);
+    setSubmitError("");
+    setExternalApproval("");
     try {
-      await onCreateTask(text.trim(), sc, localOnly);
+      await onCreateTask(text.trim(), sc, staysLocal, activeSources, approveExternal ? approvedBudget : undefined);
       setGoal("");
+      setSelectedSources([]);
+    } catch (cause) {
+      setSubmitError(boundedError(cause, "任务处理失败，请检查输入与本机来源。"));
     } finally {
       setSubmitting(false);
     }
@@ -62,7 +92,7 @@ export function HomeView({
           <span className="mono">主脑 · 唯一入口</span>
           <div className="row-left">
             <span className="chip dark">永久免费 · 无会员门槛</span>
-            <span className="chip dark">追加支出上限：¥0.00</span>
+            <span className="chip dark">本次调用费用上限 {formatCents(approvedBudget ?? 0)}</span>
           </div>
         </div>
         <h2 style={{ marginTop: 8, fontSize: 22, fontWeight: 560 }}>
@@ -72,18 +102,67 @@ export function HomeView({
           aria-label="主对话输入框"
           placeholder="例如：把本周的改动整理成客户周报，跟上周一样，不要出现内部代号，先别发。"
           value={goal}
-          onChange={(e) => setGoal(e.target.value)}
+          onChange={(e) => {
+            setGoal(e.target.value);
+            setExternalApproval("");
+          }}
         />
+        {localSources.length > 0 && (
+          <fieldset className="stack" style={{ marginTop: 12 }}>
+            <legend>此任务的本地来源</legend>
+            {localSources.map((source) => {
+              const key = sourceKey(source);
+              const selected = selectedSources.includes(key);
+              return (
+                <label className="toggle" key={key} style={{ overflowWrap: "anywhere" }}>
+                  <input
+                    type="checkbox"
+                    checked={selected}
+                    disabled={submitting || (!selected && activeSources.length >= 4)}
+                    onChange={(event) => {
+                      setSelectedSources((current) => event.target.checked
+                        ? [...current, key] : current.filter((item) => item !== key));
+                      setExternalApproval("");
+                    }}
+                  />
+                  {source.kind === "git" ? "Git" : "文件夹"} · {source.path}
+                </label>
+              );
+            })}
+          </fieldset>
+        )}
+        {externalEligible && (
+          <label className="toggle" style={{ marginTop: 12 }}>
+            <input
+              type="checkbox"
+              checked={externalApproval === approvalKey}
+              disabled={submitting}
+              onChange={(event) => setExternalApproval(event.target.checked ? approvalKey : "")}
+            />
+            允许将此任务目标上传至 {externalService || "所配置的外部服务"} 并付费调用一次（预计 {formatCents(externalCostCents ?? 0)}，按此金额设定任务上限）
+          </label>
+        )}
         <div className="row" style={{ marginTop: 12 }}>
           <div className="row-left">
             <label className="toggle" style={{ color: "#d9efdf" }}>
-              <input type="checkbox" checked={localOnly} onChange={(e) => setLocalOnly(e.target.checked)} />
+              <input
+                type="checkbox"
+                checked={staysLocal}
+                disabled={submitting || activeSources.length > 0}
+                onChange={(event) => {
+                  setLocalOnly(event.target.checked);
+                  setExternalApproval("");
+                }}
+              />
               仅本机处理
             </label>
             <select
               className="field-select"
               value={scope}
-              onChange={(e) => setScope(e.target.value)}
+              onChange={(e) => {
+                setScope(e.target.value);
+                setExternalApproval("");
+              }}
               style={{ padding: "4px 10px", fontSize: 13 }}
             >
               <option value="project:qinghe">青禾（project:qinghe）</option>
@@ -103,11 +182,12 @@ export function HomeView({
                 {s.label}
               </button>
             ))}
-            <button type="button" className="btn btn-brand" disabled={submitting || !goal.trim()} onClick={() => submit()}>
+            <button type="button" className="btn btn-brand" disabled={submitting || !goal.trim()} onClick={() => submit(goal, scope, true)}>
               {submitting ? "执行中…" : "开始处理"}
             </button>
           </div>
         </div>
+        {submitError && <p className="alert danger" role="alert">{submitError}</p>}
       </section>
 
       {overview.waiting.length > 0 && (

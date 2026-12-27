@@ -249,7 +249,7 @@ func (r *Registry) Upsert(ctx context.Context, sk Skill) error {
 	anti, _ := json.Marshal(sk.AntiTriggers)
 	caps, _ := json.Marshal(sk.RequiredCapabilities)
 	grts, _ := json.Marshal(sk.RequiredGrants)
-	_, err := r.store.DB().ExecContext(ctx, `
+	_, err := r.store.Queries().ExecContext(ctx, `
 		INSERT INTO skill_versions(id, name, version, scope, description, triggers_json, anti_triggers_json,
 			required_capabilities_json, required_grants_json, offline_capable, enabled, scripts_disabled,
 			body, source_path, previous_version, updated_at)
@@ -297,7 +297,7 @@ func (r *Registry) Get(ctx context.Context, id string) (*Skill, error) {
 }
 
 func (r *Registry) ListAll(ctx context.Context) ([]Skill, error) {
-	rows, err := r.store.DB().QueryContext(ctx, `
+	rows, err := r.store.Queries().QueryContext(ctx, `
 		SELECT id, name, version, scope, description, triggers_json, anti_triggers_json,
 			required_capabilities_json, required_grants_json, offline_capable, enabled, scripts_disabled,
 			body, source_path, previous_version, updated_at

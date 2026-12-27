@@ -12,9 +12,11 @@ import (
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/governor"
 	"github.com/Cnkore007/Linyan/internal/learning"
+	"github.com/Cnkore007/Linyan/internal/localsource"
 	"github.com/Cnkore007/Linyan/internal/memory"
 	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/routing"
+	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
@@ -22,20 +24,21 @@ import (
 
 // RunOptions customizes a single execution attempt without mutating task ownership.
 type RunOptions struct {
-	PreferredEngineID      string
-	RawCommits             []string
-	ReleaseReceipts        []string
-	HasTemplate            bool
-	TimeRangeLabel         string
-	ExpenseItems           []ExpenseItem
-	BillingEntity          string
-	AllowUpload            bool
-	AllowPaidCall          bool
-	BudgetCapCents         int64
-	HandoffNote            string
-	AuthorClaimOverride    string // Used to test blind verifier immunity to false author claims
-	ForceUnsupportedPhrase string // Used by Gate 4 acceptance test
-	UseAdaptiveRanker      bool
+	PreferredEngineID             string
+	ExpectedModelSettingsRevision string
+	RawCommits                    []string
+	ReleaseReceipts               []string
+	HasTemplate                   bool
+	TimeRangeLabel                string
+	ExpenseItems                  []ExpenseItem
+	BillingEntity                 string
+	AllowUpload                   bool
+	AllowPaidCall                 bool
+	BudgetCapCents                int64
+	HandoffNote                   string
+	AuthorClaimOverride           string // Used to test blind verifier immunity to false author claims
+	ForceUnsupportedPhrase        string // Used by Gate 4 acceptance test
+	UseAdaptiveRanker             bool
 }
 
 // RunResult returns everything needed by the UI, CLI, and acceptance gates.
@@ -128,6 +131,31 @@ func (s *Scheduler) ReconcileOnStartup(ctx context.Context) (int, error) {
 		}
 	}
 	for _, a := range actions {
+		if a.Operation == runtime.ExternalInferenceAction && (a.State == core.ActionSubmitted || a.State == core.ActionUnknown) {
+			if a.State == core.ActionSubmitted {
+				a.State = core.ActionUnknown
+				if err := s.store.UpsertAction(ctx, a); err != nil {
+					return count, err
+				}
+			}
+			waiting, err := s.store.GetWaitingItem(ctx, "review:"+a.ID)
+			if err != nil {
+				return count, err
+			}
+			if waiting == nil {
+				task, err := s.store.GetTask(ctx, a.TaskID)
+				if err != nil {
+					return count, err
+				}
+				if task != nil {
+					if err := s.addExternalReview(ctx, *task, a); err != nil {
+						return count, err
+					}
+					count++
+				}
+			}
+			continue
+		}
 		if a.State == core.ActionUnknown && !hasWaitFor[a.TaskID] {
 			_ = s.store.UpsertWaitingItem(ctx, core.WaitingItem{
 				ID:        store.NewID("wait"),
@@ -250,6 +278,21 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		return RunResult{}, errors.New("scheduler: task is cancelled")
 	}
 
+	selections, err := taskLocalSources(*t)
+	if err != nil {
+		return RunResult{}, err
+	}
+	sourceBacked := HasLocalSources(*t)
+	externalRequested := opts.PreferredEngineID == runtime.ConfiguredExternalID
+	if externalRequested && (sourceBacked || t.Kind != core.TaskKindGeneral || t.LocalOnly ||
+		!opts.AllowUpload || !opts.AllowPaidCall || t.BudgetCapCents <= 0 || opts.BudgetCapCents <= 0) {
+		return RunResult{}, errors.New("外部模型仅适用于明确授权上传及付费的普通任务，并需要正数费用上限")
+	}
+	if sourceBacked {
+		t.LocalOnly = true
+		opts.PreferredEngineID = ""
+	}
+
 	now := time.Now().UTC()
 	runID := store.NewID("run")
 
@@ -325,12 +368,27 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		BudgetCapCents:    effPol.BudgetCapCents,
 		PreferredEngineID: opts.PreferredEngineID,
 		BillingEntity:     opts.BillingEntity,
-		Deterministic:     t.Kind == core.TaskKindExpenseAudit || t.Kind == core.TaskKindWeeklyReport,
+		Deterministic:     sourceBacked || t.Kind == core.TaskKindExpenseAudit || t.Kind == core.TaskKindWeeklyReport,
+	}
+	if t.Kind == core.TaskKindGeneral && !sourceBacked {
+		prompt := t.Goal
+		if strings.TrimSpace(prompt) == "" {
+			prompt = t.Title
+		}
+		capReq.Inputs = map[string]any{"prompt": prompt}
+		if externalRequested {
+			capReq.Inputs["external_settings_revision"] = opts.ExpectedModelSettingsRevision
+		}
 	}
 	plan, adapter := s.router.Plan(ctx, capReq)
 	if adapter == nil {
 		t.Status = core.TaskStatusWaitingUser
-		_ = s.store.UpsertTask(ctx, *t)
+		if externalRequested {
+			t.ActiveRunID = ""
+			_ = s.store.SetRunStatusAtRevision(ctx, *t)
+		} else {
+			_ = s.store.UpsertTask(ctx, *t)
+		}
 		return RunResult{Task: *t, Plan: plan, SkillSelect: sel, Recalled: recalled}, errors.New(plan.Decision.WhyChosen)
 	}
 
@@ -347,10 +405,45 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		DeniedActions:  []string{"send_email", "publish", "pay", "merge"},
 		ExpiresAt:      &exp,
 	}
-	_ = s.store.UpsertGrant(ctx, authorGrant)
+	if externalRequested && plan.EngineID == runtime.ConfiguredExternalID {
+		authorGrant.AllowedActions = append(authorGrant.AllowedActions, runtime.ExternalInferenceAction)
+	}
+	if err := s.store.UpsertGrant(ctx, authorGrant); err != nil {
+		return RunResult{}, err
+	}
 
-	// Run workflow locally via deterministic logic (adapter boundary preserved).
-	_, _ = adapter.Execute(ctx, capReq, authorGrant)
+	var modelReceipt core.ExecutionReceipt
+	var snapshots []localsource.Snapshot
+	if sourceBacked {
+		var since time.Time
+		if t.Kind == core.TaskKindWeeklyReport {
+			since = now.AddDate(0, 0, -7)
+		}
+		snapshots, err = localsource.Collect(ctx, selections, since)
+		if err != nil {
+			return RunResult{}, err
+		}
+	} else if externalRequested {
+		if plan.EngineID != runtime.ConfiguredExternalID || plan.CostUpperCents <= 0 {
+			return RunResult{}, errors.New("外部模型当前不可用")
+		}
+		modelReceipt, err = s.executeExternalModel(ctx, *t, capReq, plan, adapter, authorGrant)
+		if err != nil {
+			return RunResult{}, err
+		}
+	} else if runtime.IsConfiguredModel(plan.EngineID) {
+		modelReceipt, err = adapter.Execute(ctx, capReq, authorGrant)
+		if err != nil {
+			return RunResult{}, err
+		}
+		if modelReceipt.ErrorMessage != "" {
+			return RunResult{}, errors.New(modelReceipt.ErrorMessage)
+		}
+	} else {
+		_, _ = adapter.Execute(ctx, capReq, authorGrant)
+	}
+	localRefs, localRaw, localBytes := localEvidence(snapshots)
+	localSection := renderLocalSources(snapshots, effPol.ForbiddenTerms, t.Kind == core.TaskKindWeeklyReport)
 
 	draftContent := ""
 	artifactTitle := t.Title + " · 草稿"
@@ -373,7 +466,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		}
 		draftContent = buildWeeklyReportDraft(
 			*t, commits, opts.ReleaseReceipts, riskFirst, hasTemplate, opts.TimeRangeLabel,
-			effPol.ForbiddenTerms, opts.ForceUnsupportedPhrase,
+			effPol.ForbiddenTerms, opts.ForceUnsupportedPhrase, localSection,
 		)
 	case core.TaskKindExpenseAudit:
 		items := opts.ExpenseItems
@@ -398,7 +491,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		}
 		secDec, _ := s.sect.EvaluateRoute(ctx, sect.RouteRequest{
 			BillingEntity:    billing,
-			AllowUpload:      effPol.AllowUpload,
+			AllowUpload:      effPol.AllowUpload && !sourceBacked,
 			BudgetCapCents:   effPol.BudgetCapCents,
 			RequireZeroSpend: effPol.BudgetCapCents == 0,
 		}, now)
@@ -424,6 +517,15 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		draftContent = fmt.Sprintf("# %s\n\n%s\n\n- 状态：已在本机完成初步整理，未执行外发或付费操作。\n", t.Title, t.Goal)
 		sources = []string{"user-request"}
 	}
+
+	if t.Kind == core.TaskKindGeneral && runtime.IsConfiguredModel(plan.EngineID) && !sourceBacked {
+		draftContent = modelReceipt.ArtifactContent
+		sources = modelReceipt.Sources
+	}
+	if t.Kind != core.TaskKindWeeklyReport && localSection != "" {
+		draftContent = strings.TrimRight(draftContent, "\n") + "\n\n" + localSection
+	}
+	sources = append(sources, localRefs...)
 
 	sum := sha256.Sum256([]byte(draftContent))
 	existingArts, _ := s.store.ListArtifactsByTask(ctx, t.ID)
@@ -453,6 +555,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		Grant:            reviewGrant,
 		Artifact:         art,
 		RawCommits:       opts.RawCommits,
+		LocalSourceInput: localRaw,
 		ReleaseReceipts:  opts.ReleaseReceipts,
 		ForbiddenTerms:   effPol.ForbiddenTerms,
 		ExpectedTotalCts: expectedTotal,
@@ -472,6 +575,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		SkillMetaBytes:  sel.MetaBytes,
 		SkillBodyBytes:  sel.BodyBytes,
 		ToolSchemaBytes: 0, // Deterministic local path loads zero external tool schemas.
+		OfflineBytes:    localBytes,
 	}
 
 	fin := time.Now().UTC()
@@ -494,6 +598,10 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	}
 
 	prevRuns, _ := s.store.ListRunsByTask(ctx, t.ID)
+	cost := plan.CostUpperCents
+	if runtime.IsConfiguredModel(plan.EngineID) && !sourceBacked {
+		cost = modelReceipt.CostCents
+	}
 	run := core.Run{
 		ID:           runID,
 		TaskID:       t.ID,
@@ -503,7 +611,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		Epoch:        int64(len(prevRuns) + 1),
 		Status:       finalStatus,
 		HandoffNote:  opts.HandoffNote,
-		CostCents:    plan.CostUpperCents,
+		CostCents:    cost,
 		ContextStats: ctxStats,
 		StartedAt:    now,
 		FinishedAt:   &fin,
@@ -514,7 +622,12 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 
 	t.Status = finalStatus
 	t.ActiveRunID = runID
-	if err := s.store.UpsertTask(ctx, *t); err != nil {
+	if externalRequested {
+		err = s.store.SetRunStatusAtRevision(ctx, *t)
+	} else {
+		err = s.store.UpsertTask(ctx, *t)
+	}
+	if err != nil {
 		return RunResult{}, err
 	}
 

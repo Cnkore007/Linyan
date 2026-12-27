@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,8 +19,10 @@ import (
 	"github.com/Cnkore007/Linyan/internal/governor"
 	"github.com/Cnkore007/Linyan/internal/learning"
 	"github.com/Cnkore007/Linyan/internal/legacy"
+	"github.com/Cnkore007/Linyan/internal/localsource"
 	"github.com/Cnkore007/Linyan/internal/mcp"
 	"github.com/Cnkore007/Linyan/internal/memory"
+	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
 	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
@@ -41,9 +44,10 @@ type Server struct {
 	staticDir string
 	dataDir   string
 
-	mu      sync.Mutex
-	clients map[chan string]struct{}
-	mux     *http.ServeMux
+	backupSchedulerOnce sync.Once
+	mu                  sync.Mutex
+	clients             map[chan string]struct{}
+	mux                 *http.ServeMux
 }
 
 func NewServer(
@@ -99,7 +103,10 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) corsAndLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" && (strings.HasPrefix(origin, "http://127.0.0.1") || strings.HasPrefix(origin, "http://localhost")) {
+		parsed, _ := url.Parse(origin)
+		if parsed != nil && parsed.Scheme == "http" && parsed.User == nil && parsed.Path == "" &&
+			parsed.RawQuery == "" && parsed.Fragment == "" && IsLoopbackAddr(parsed.Host) {
+			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
@@ -164,6 +171,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/legacy/export", s.handleLegacyExport)
 	s.mux.HandleFunc("POST /api/legacy/inspect", s.handleLegacyInspect)
 	s.mux.HandleFunc("POST /api/legacy/restore", s.handleLegacyRestore)
+	s.registerBackupRoutes()
 
 	s.mux.HandleFunc("POST /api/memory/consolidate", s.handleConsolidateMemory)
 	s.mux.HandleFunc("GET /api/mcp/tools", s.handleListMCPTools)
@@ -197,6 +205,14 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// jsonArray keeps empty list responses compatible with clients expecting arrays.
+func jsonArray[T any](items []T) []T {
+	if items == nil {
+		return []T{}
+	}
+	return items
 }
 
 func readJSON(r *http.Request, dst any) error {
@@ -257,6 +273,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	projects, _ := s.store.ListProjects(ctx)
 	tasks, _ := s.store.ListTasks(ctx)
 	waiting, _ := s.store.ListWaitingItems(ctx, true)
+	if !hostLocalRequest(w, r) {
+		tasks = visibleTasks(tasks)
+		waiting = s.visibleWaiting(ctx, waiting)
+	}
 	nodes, _ := s.store.ListMemoryNodes(ctx, "")
 	sks, _ := s.skills.ListSummaries(ctx, "")
 	ents, _ := s.sect.ListEntitlements(ctx)
@@ -264,9 +284,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"persona":      persona,
-		"projects":     projects,
-		"tasks":        tasks,
-		"waiting":      waiting,
+		"projects":     jsonArray(projects),
+		"tasks":        jsonArray(tasks),
+		"waiting":      jsonArray(waiting),
 		"memory_count": len(nodes),
 		"skill_count":  len(sks),
 		"sect_count":   len(ents),
@@ -290,7 +310,10 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, tasks)
+	if !hostLocalRequest(w, r) {
+		tasks = visibleTasks(tasks)
+	}
+	writeJSON(w, http.StatusOK, jsonArray(tasks))
 }
 
 func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) {
@@ -306,6 +329,7 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 		ReleaseProofs  []string                `json:"release_receipts"`
 		HasTemplate    bool                    `json:"has_template"`
 		ExpenseItems   []scheduler.ExpenseItem `json:"expense_items"`
+		LocalSources   []localsource.Selection `json:"local_sources"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -324,21 +348,28 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 	if body.Kind == "" {
 		body.Kind = inferTaskKind(body.Title + " " + body.Goal)
 	}
-	task, err := s.sched.CreateTask(r.Context(), core.Task{
+	if len(body.LocalSources) > 0 && !requireHostLocalRequest(w, r) {
+		return
+	}
+	if err := localsource.CheckDirectories(body.LocalSources); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	task, err := s.sched.CreateTaskWithSources(r.Context(), core.Task{
 		Title:          body.Title,
 		Goal:           body.Goal,
 		Kind:           body.Kind,
 		Scope:          body.Scope,
 		LocalOnly:      body.LocalOnly,
 		BudgetCapCents: body.BudgetCapCents,
-	})
+	}, body.LocalSources)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if body.AutoRun {
 		commits := body.RawCommits
-		if body.Kind == core.TaskKindWeeklyReport && len(commits) == 0 {
+		if body.Kind == core.TaskKindWeeklyReport && len(commits) == 0 && len(body.LocalSources) == 0 {
 			commits = []string{"本周核心功能变更已合并"}
 		}
 		res, err := s.sched.RunTask(r.Context(), task.ID, scheduler.RunOptions{
@@ -374,6 +405,9 @@ func inferTaskKind(text string) core.TaskKind {
 }
 
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	if !s.allowTaskAccess(w, r, r.PathValue("id")) {
+		return
+	}
 	det, err := s.sched.GetTaskDetail(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -383,12 +417,27 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "任务不存在")
 		return
 	}
+	det.Runs = jsonArray(det.Runs)
+	det.Artifacts = jsonArray(det.Artifacts)
+	det.Evidences = jsonArray(det.Evidences)
+	det.Actions = jsonArray(det.Actions)
+	det.Grants = jsonArray(det.Grants)
+	det.Waiting = jsonArray(det.Waiting)
 	writeJSON(w, http.StatusOK, det)
 }
 
 func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
+	if !s.allowTaskAccess(w, r, r.PathValue("id")) {
+		return
+	}
 	var opts scheduler.RunOptions
-	_ = readJSON(r, &opts)
+	if err := readJSON(r, &opts); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if opts.PreferredEngineID == runtime.ConfiguredExternalID && !requireHostLocalRequest(w, r) {
+		return
+	}
 	res, err := s.sched.RunTask(r.Context(), r.PathValue("id"), opts)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -399,6 +448,9 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
+	if !s.allowTaskAccess(w, r, r.PathValue("id")) {
+		return
+	}
 	t, err := s.sched.PauseTask(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
@@ -409,6 +461,9 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	if !s.allowTaskAccess(w, r, r.PathValue("id")) {
+		return
+	}
 	t, inv, err := s.sched.CancelTask(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
@@ -419,6 +474,9 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReviseTask(w http.ResponseWriter, r *http.Request) {
+	if !s.allowTaskAccess(w, r, r.PathValue("id")) {
+		return
+	}
 	var body struct {
 		Goal             string   `json:"goal"`
 		LocalOnly        bool     `json:"local_only"`
@@ -438,6 +496,9 @@ func (s *Server) handleReviseTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaskCorrection(w http.ResponseWriter, r *http.Request) {
+	if !s.allowTaskAccess(w, r, r.PathValue("id")) {
+		return
+	}
 	taskID := r.PathValue("id")
 	tk, err := s.store.GetTask(r.Context(), taskID)
 	if err != nil || tk == nil {
@@ -476,7 +537,10 @@ func (s *Server) handleListWaiting(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	if !hostLocalRequest(w, r) {
+		items = s.visibleWaiting(r.Context(), items)
+	}
+	writeJSON(w, http.StatusOK, jsonArray(items))
 }
 
 func (s *Server) handleResolveWaiting(w http.ResponseWriter, r *http.Request) {
@@ -492,6 +556,9 @@ func (s *Server) handleResolveWaiting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
+	if !s.allowTaskAccess(w, r, item.TaskID) {
+		return
+	}
 	item.Resolved = true
 	item.Resolution = body.Resolution
 	item.ResolvedAt = &now
@@ -523,9 +590,9 @@ func (s *Server) handleListMemory(w http.ResponseWriter, r *http.Request) {
 	edges, _ := s.store.ListMemoryEdges(r.Context())
 	tombs, _ := s.store.ListTombstones(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"nodes":      nodes,
-		"edges":      edges,
-		"tombstones": tombs,
+		"nodes":      jsonArray(nodes),
+		"edges":      jsonArray(edges),
+		"tombstones": jsonArray(tombs),
 	})
 }
 
@@ -586,7 +653,7 @@ func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, all)
+	writeJSON(w, http.StatusOK, jsonArray(all))
 }
 
 func (s *Server) handleSelectSkill(w http.ResponseWriter, r *http.Request) {
@@ -626,7 +693,7 @@ func (s *Server) handleListSect(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, ents)
+	writeJSON(w, http.StatusOK, jsonArray(ents))
 }
 
 func (s *Server) handleEvaluateSect(w http.ResponseWriter, r *http.Request) {
@@ -724,6 +791,9 @@ func (s *Server) handleResetLearning(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLegacyExport(w http.ResponseWriter, r *http.Request) {
+	if !requireHostLocalRequest(w, r) {
+		return
+	}
 	var body struct {
 		OutputPath string   `json:"output_path"`
 		Passphrase string   `json:"passphrase"`
@@ -750,6 +820,9 @@ func (s *Server) handleLegacyExport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLegacyInspect(w http.ResponseWriter, r *http.Request) {
+	if !requireHostLocalRequest(w, r) {
+		return
+	}
 	var body struct {
 		ArchivePath string `json:"archive_path"`
 		Passphrase  string `json:"passphrase"`
@@ -767,6 +840,9 @@ func (s *Server) handleLegacyInspect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLegacyRestore(w http.ResponseWriter, r *http.Request) {
+	if !requireHostLocalRequest(w, r) {
+		return
+	}
 	var body struct {
 		ArchivePath             string `json:"archive_path"`
 		Passphrase              string `json:"passphrase"`

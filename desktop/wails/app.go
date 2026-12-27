@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,6 +30,7 @@ type DaemonConfig struct {
 	LoopbackAddr string
 	DataDir      string
 	StaticDir    string
+	DesktopToken string
 	PollInterval time.Duration
 	HTTPTimeout  time.Duration
 }
@@ -54,8 +57,11 @@ type App struct {
 	onAction  func(action string)
 	client    *http.Client
 
+	trayRequests        sync.Mutex
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
+	childDone           chan struct{}
+	startupDone         chan struct{}
 	cancel              context.CancelFunc
 	lastTray            TrayStatus
 	baseURL             string
@@ -79,9 +85,14 @@ func NewApp(cfg DaemonConfig, tray TrayAdapter, shortcuts ShortcutRegistrar, onA
 		tray:      tray,
 		shortcuts: shortcuts,
 		onAction:  onAction,
-		client:    &http.Client{Timeout: cfg.HTTPTimeout},
-		baseURL:   "http://" + cfg.LoopbackAddr,
-		lastTray:  BuildOfflineTrayMenu("正在启动本机主脑后台"),
+		client: &http.Client{
+			Timeout: cfg.HTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		baseURL:  "http://" + cfg.LoopbackAddr,
+		lastTray: BuildOfflineTrayMenu("正在启动本机主脑后台"),
 	}, nil
 }
 
@@ -97,20 +108,26 @@ func (a *App) Startup(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
 	a.started = true
+	startupDone := make(chan struct{})
+	a.startupDone = startupDone
 	a.mu.Unlock()
+	defer close(startupDone)
 
-	if err := a.ensureDaemon(runCtx); err != nil {
-		a.applyTray(BuildOfflineTrayMenu(err.Error()))
-		return err
+	a.applyTray(a.TraySnapshot())
+	startErr := a.ensureDaemon(runCtx)
+	if startErr != nil {
+		a.applyTray(BuildOfflineTrayMenu("无法连接已授权的本机后台"))
 	}
 	if err := a.registerShortcuts(); err != nil {
 		// Non-fatal: window and tray remain usable even if global hotkeys are unavailable.
 		a.applyTray(BuildOfflineTrayMenu(fmt.Sprintf("全局快捷键未启用：%v", err)))
 	}
 
-	_ = a.RefreshTray(runCtx)
+	if startErr == nil {
+		_ = a.RefreshTray(runCtx)
+	}
 	go a.pollLoop(runCtx)
-	return nil
+	return startErr
 }
 
 // Shutdown is intended to be wired into Wails `options.App.OnShutdown`.
@@ -118,17 +135,23 @@ func (a *App) Startup(ctx context.Context) error {
 func (a *App) Shutdown(_ context.Context) error {
 	a.mu.Lock()
 	cancel := a.cancel
-	cmd := a.cmd
+	startupDone := a.startupDone
+	a.mu.Unlock()
+	if cancel == nil {
+		return nil
+	}
+	cancel()
+	<-startupDone
+
+	a.mu.Lock()
+	cmd, childDone := a.cmd, a.childDone
 	a.cancel = nil
-	a.cmd = nil
+	a.startupDone = nil
+	a.cmd, a.childDone = nil, nil
 	a.started = false
 	shouldUnregister := a.shortcutsRegistered
 	a.shortcutsRegistered = false
 	a.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
 	var errs []error
 	if shouldUnregister && a.shortcuts != nil {
 		if err := a.shortcuts.UnregisterAll(); err != nil {
@@ -137,13 +160,11 @@ func (a *App) Shutdown(_ context.Context) error {
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Signal(os.Interrupt)
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
 		select {
-		case <-done:
+		case <-childDone:
 		case <-time.After(3 * time.Second):
 			_ = cmd.Process.Kill()
-			<-done
+			<-childDone
 		}
 	}
 	return errors.Join(errs...)
@@ -151,30 +172,9 @@ func (a *App) Shutdown(_ context.Context) error {
 
 // RefreshTray fetches GET /api/governor from the loopback daemon and updates the tray menu.
 func (a *App) RefreshTray(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL+"/api/governor", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := a.client.Do(req)
-	if err != nil {
-		a.applyTray(BuildOfflineTrayMenu("本机主脑后台未响应"))
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("governor HTTP %d", resp.StatusCode)
-		a.applyTray(BuildOfflineTrayMenu(err.Error()))
-		return err
-	}
-
-	var snap GovernorSnapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		a.applyTray(BuildOfflineTrayMenu("状态解析失败"))
-		return err
-	}
-	a.applyTray(BuildTrayMenu(snap))
-	return nil
+	a.trayRequests.Lock()
+	defer a.trayRequests.Unlock()
+	return a.updateTray(ctx, http.MethodGet, "/api/governor", nil)
 }
 
 // SetGovernorMode posts a manual governor mode change to the loopback daemon and refreshes tray state.
@@ -184,22 +184,56 @@ func (a *App) SetGovernorMode(ctx context.Context, mode string) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/api/governor/manual", bytes.NewReader(payload))
+	a.trayRequests.Lock()
+	defer a.trayRequests.Unlock()
+	return a.updateTray(ctx, http.MethodPost, "/api/governor/manual", bytes.NewReader(payload))
+}
+
+func (a *App) updateTray(ctx context.Context, method, path string, body io.Reader) error {
+	resp, err := a.daemonRequest(ctx, method, path, body)
 	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := a.client.Do(req)
-	if err != nil {
-		a.applyTray(BuildOfflineTrayMenu("无法切换退让模式：后台未响应"))
+		if ctx.Err() == nil {
+			a.applyTray(BuildOfflineTrayMenu("本机主脑后台未响应"))
+		}
 		return err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("set governor mode HTTP %d", resp.StatusCode)
+	if err := a.checkDaemonResponse(resp); err != nil {
+		a.applyTray(BuildOfflineTrayMenu("本机后台不可用或未授权"))
+		return err
 	}
-	return a.RefreshTray(ctx)
+	var snap GovernorSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		a.applyTray(BuildOfflineTrayMenu("状态解析失败"))
+		return err
+	}
+	a.applyTray(BuildTrayMenu(snap))
+	return nil
+}
+
+func (a *App) daemonRequest(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, a.baseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if a.cfg.DesktopToken != "" {
+		req.Header.Set("Authorization", "Bearer "+a.cfg.DesktopToken)
+	}
+	return a.client.Do(req)
+}
+
+func (a *App) checkDaemonResponse(resp *http.Response) error {
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("governor HTTP %d", resp.StatusCode)
+	}
+	if a.cfg.DesktopToken != "" && resp.Header.Get("X-Linyan-Desktop-Authenticated") != "1" {
+		return errors.New("daemon did not confirm desktop authentication")
+	}
+	return nil
 }
 
 // TraySnapshot returns the latest derived tray state.
@@ -215,8 +249,11 @@ func (a *App) DaemonURL() string {
 }
 
 func (a *App) ensureDaemon(ctx context.Context) error {
-	if a.probeDaemon(ctx) {
-		return nil
+	if answered, err := a.probeDaemon(ctx); answered {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if a.cfg.DataDir != "" {
 		if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
@@ -230,21 +267,35 @@ func (a *App) ensureDaemon(ctx context.Context) error {
 	if a.cfg.StaticDir != "" {
 		args = append(args, "--static-dir", a.cfg.StaticDir)
 	}
-	cmd := exec.CommandContext(ctx, a.cfg.BinaryPath, args...)
+	cmd := exec.Command(a.cfg.BinaryPath, args...)
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, DesktopTokenEnv+"=") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, DesktopTokenEnv+"="+a.cfg.DesktopToken)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start %s: %w", a.cfg.BinaryPath, err)
 	}
 
+	childDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(childDone)
+	}()
 	a.mu.Lock()
 	a.cmd = cmd
+	a.childDone = childDone
 	a.mu.Unlock()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if a.probeDaemon(ctx) {
-			return nil
+		if answered, err := a.probeDaemon(ctx); answered {
+			return err
 		}
 		select {
+		case <-childDone:
+			return errors.New("daemon stopped before becoming ready")
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(150 * time.Millisecond):
@@ -253,17 +304,13 @@ func (a *App) ensureDaemon(ctx context.Context) error {
 	return fmt.Errorf("daemon did not become ready on %s", a.baseURL)
 }
 
-func (a *App) probeDaemon(ctx context.Context) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL+"/api/governor", nil)
+func (a *App) probeDaemon(ctx context.Context) (answered bool, err error) {
+	resp, err := a.daemonRequest(ctx, http.MethodGet, "/api/governor", nil)
 	if err != nil {
-		return false
+		return false, err
 	}
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return false
-	}
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	defer resp.Body.Close()
+	return true, a.checkDaemonResponse(resp)
 }
 
 func (a *App) registerShortcuts() error {

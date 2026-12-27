@@ -1,4 +1,5 @@
 import type {
+  BackupSettings,
   BaselineMatrix,
   ConsolidationReport,
   DeviceBenchmark,
@@ -8,10 +9,14 @@ import type {
   EvalSuiteReport,
   ExpiringQuotaReminder,
   GovernorStatus,
+  LegacyAttachment,
   LegacyInspectReport,
   LocalLLMProbeResult,
   LocalLLMRuntime,
+  LocalSourceSelection,
   MCPToolSummary,
+  ModelSettings,
+  ModelSettingsInput,
   MemoryEdge,
   MemoryNode,
   MemoryTombstone,
@@ -80,7 +85,10 @@ export function taskStatusLabel(status: string): string {
 }
 
 export const api = {
-  overview: () => req<Overview>("/api/overview"),
+  overview: async (): Promise<Overview> => {
+    const overview = await req<Overview>("/api/overview");
+    return { ...overview, projects: overview.projects ?? [], tasks: overview.tasks ?? [], waiting: overview.waiting ?? [] };
+  },
   seedDemo: () => req<{ ok: boolean }>("/api/demo/seed", { method: "POST", body: "{}" }),
   createTask: (payload: {
     title?: string;
@@ -91,7 +99,20 @@ export const api = {
     budget_cap_cents: number;
     auto_run: boolean;
     has_template?: boolean;
-  }) => req<unknown>("/api/tasks", { method: "POST", body: JSON.stringify(payload) }),
+    local_sources?: LocalSourceSelection[];
+  }) => req<{ id: string } | { task: { id: string } }>("/api/tasks", { method: "POST", body: JSON.stringify(payload) }),
+  runLocalSourcesTask: (id: string) => req<unknown>(`/api/tasks/${encodeURIComponent(id)}/run`, { method: "POST", body: "{}" }),
+  runExternalTask: (id: string, budgetCapCents: number, settingsRevision: string) =>
+    req<unknown>(`/api/tasks/${encodeURIComponent(id)}/run`, {
+      method: "POST",
+      body: JSON.stringify({
+        PreferredEngineID: "configured-external",
+        AllowUpload: true,
+        AllowPaidCall: true,
+        BudgetCapCents: budgetCapCents,
+        ExpectedModelSettingsRevision: settingsRevision,
+      }),
+    }),
   getTask: (id: string) => req<TaskDetail>(`/api/tasks/${id}`),
   pauseTask: (id: string) => req<unknown>(`/api/tasks/${id}/pause`, { method: "POST", body: "{}" }),
   cancelTask: (id: string) => req<unknown>(`/api/tasks/${id}/cancel`, { method: "POST", body: "{}" }),
@@ -141,6 +162,19 @@ export const api = {
   setGovernorManual: (mode: string) =>
     req<GovernorStatus>("/api/governor/manual", { method: "POST", body: JSON.stringify({ mode }) }),
   resetLearning: () => req<{ ok: boolean }>("/api/learning/reset", { method: "POST", body: "{}" }),
+  getBackupSettings: () => req<BackupSettings>("/api/legacy/backup/settings"),
+  saveBackupSettings: (payload: Pick<BackupSettings, "enabled" | "directory" | "interval_minutes"> & { passphrase?: string }) =>
+    req<BackupSettings>("/api/legacy/backup/settings", { method: "PUT", body: JSON.stringify(payload) }),
+  listLegacyAttachments: () => req<LegacyAttachment[]>("/api/legacy/attachments"),
+  addLegacyAttachment: (path: string) => req<LegacyAttachment>("/api/legacy/attachments", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  }),
+  saveLegacyAttachment: (id: string, directory: string) =>
+    req<{ path: string }>(`/api/legacy/attachments/${encodeURIComponent(id)}/save`, {
+      method: "POST",
+      body: JSON.stringify({ directory }),
+    }),
   exportLegacy: (passphrase: string, outputPath = "") =>
     req<{ output_path: string; snapshot_id: string; encrypted: boolean; bytes: number; file_count: number; warnings?: string[] }>(
       "/api/legacy/export",
@@ -152,7 +186,7 @@ export const api = {
       body: JSON.stringify({ archive_path: archivePath, passphrase }),
     }),
   restoreLegacy: (archivePath: string, passphrase: string) =>
-    req<{ snapshot_id: string; skipped_duplicate_snapshot: boolean; restored_nodes: number; paused_items: number; pending_actions: number }>(
+    req<{ snapshot_id: string; skipped_duplicate_snapshot: boolean; restored_nodes: number; paused_items: number; pending_actions: number; restored_attachments?: number }>(
       "/api/legacy/restore",
       { method: "POST", body: JSON.stringify({ archive_path: archivePath, passphrase, preserve_conflicts: true }) }
     ),
@@ -179,6 +213,13 @@ export const api = {
     reqOptional<ExpiringQuotaReminder[]>(`/api/sect/expiring?within_hours=${encodeURIComponent(String(withinHours))}`, []),
   getNativeSignals: () => reqOptional<NativeSignals | null>("/api/governor/native", null),
   getDeviceBaseline: () => reqOptional<BaselineMatrix | null>("/api/device/baseline", null),
+  getModelSettings: () => req<ModelSettings>("/api/settings/models"),
+  saveModelSettings: (payload: ModelSettingsInput) => req<ModelSettings>("/api/settings/models", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  }),
+  probeConfiguredLocalModel: (payload: ModelSettingsInput["local"]) =>
+    req<LocalLLMProbeResult>("/api/settings/models/probe", { method: "POST", body: JSON.stringify(payload) }),
   probeLocalLLM: (payload: { runtime: LocalLLMRuntime; endpoint: string; model?: string }) =>
     req<LocalLLMProbeResult>("/api/device/local-llm/probe", {
       method: "POST",

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
+import { LocalSourceSettings } from "./LocalSourceSettings";
+import { ModelSettingsView } from "./ModelSettingsView";
 import type {
   BaselineMatrix,
   ConsolidationReport,
@@ -10,7 +12,9 @@ import type {
   ExpiringQuotaReminder,
   LocalLLMProbeResult,
   LocalLLMRuntime,
+  LocalSourceSelection,
   MCPToolSummary,
+  ModelSettings,
   MatrixMetric,
   NativeSignals,
   PolicyHistoryEntry,
@@ -22,6 +26,9 @@ interface SystemViewProps {
   mcpTools: MCPToolSummary[];
   evalCases: EvalCaseRecord[];
   onRefresh: () => Promise<void>;
+  localSources?: LocalSourceSelection[];
+  onSaveSources?: (sources: LocalSourceSelection[]) => void;
+  onSaveModels?: (settings: ModelSettings) => void;
 }
 
 const DEFAULT_ENDPOINTS: Record<LocalLLMRuntime, string> = {
@@ -76,7 +83,7 @@ function renderMatrixMetric(metric: MatrixMetric) {
   );
 }
 
-export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh }: SystemViewProps) {
+export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh, localSources = [], onSaveSources, onSaveModels }: SystemViewProps) {
   const [evalReport, setEvalReport] = useState<EvalSuiteReport | null>(null);
   const [consReport, setConsReport] = useState<ConsolidationReport | null>(null);
   const [notice, setNotice] = useState("");
@@ -228,6 +235,8 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
 
   return (
     <div className="stack">
+      <ModelSettingsView onSaved={onSaveModels} />
+      {onSaveSources && <LocalSourceSettings sources={localSources} onSave={onSaveSources} />}
       <section className="card stack">
         <div className="row">
           <div>

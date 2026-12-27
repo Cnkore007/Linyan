@@ -53,6 +53,7 @@ func buildWeeklyReportDraft(
 	timeRange string,
 	forbiddenTerms []string,
 	forceUnsupportedClaim string,
+	localSection string,
 ) string {
 	var riskLines []string
 	var changeLines []string
@@ -61,7 +62,11 @@ func buildWeeklyReportDraft(
 		riskLines = append(riskLines, "- 未找到该客户上期已采纳终稿，当前采用通用版式，等待确认。")
 	}
 	if len(releaseReceipts) == 0 {
-		riskLines = append(riskLines, "- 本周改动仅有合并记录，尚未收到发布回执；状态标注为「已合并，待确认上线」。")
+		if localSection != "" {
+			riskLines = append(riskLines, "- 尚未收到发布回执，本地来源仅用于核对提交与资料。")
+		} else {
+			riskLines = append(riskLines, "- 本周改动仅有合并记录，尚未收到发布回执；状态标注为「已合并，待确认上线」。")
+		}
 	} else {
 		for _, r := range releaseReceipts {
 			changeLines = append(changeLines, fmt.Sprintf("- 发布回执：%s（已确认上线）", r))
@@ -90,7 +95,11 @@ func buildWeeklyReportDraft(
 		riskLines = append(riskLines, "- 暂无阻断性风险。")
 	}
 	if len(changeLines) == 0 {
-		changeLines = append(changeLines, "- 本周无新增提交记录。")
+		if localSection == "" {
+			changeLines = append(changeLines, "- 本周无新增提交记录。")
+		} else {
+			changeLines = append(changeLines, "- 本周变更依据下方的本地来源。")
+		}
 	}
 	if timeRange == "" {
 		timeRange = "本周"
@@ -106,6 +115,9 @@ func buildWeeklyReportDraft(
 		sections = append(sections, riskSection, changeSection)
 	} else {
 		sections = append(sections, changeSection, riskSection)
+	}
+	if localSection != "" {
+		sections = append(sections, strings.TrimSpace(localSection))
 	}
 	sections = append(sections, footer)
 	return strings.Join(sections, "\n\n") + "\n"

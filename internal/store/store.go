@@ -19,7 +19,7 @@ import (
 
 // Store is the single-writer SQLite + FTS5 persistence layer for a Linyan personal space.
 type Store struct {
-	db     *sql.DB
+	db     SQLQueries
 	path   string
 	memory bool
 }
@@ -129,7 +129,32 @@ func ensureEntitlementColumns(db *sql.DB) error {
 }
 
 // DB exposes the underlying *sql.DB for specialized package queries (e.g., atomic reservations).
-func (s *Store) DB() *sql.DB { return s.db }
+func (s *Store) DB() *sql.DB { return s.db.(*sql.DB) }
+
+// SQLQueries is the query surface shared by a store and its transactional view.
+type SQLQueries interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// Queries returns the store's current database or transaction.
+func (s *Store) Queries() SQLQueries { return s.db }
+
+// Transaction runs the supplied work atomically against a transaction-bound store.
+func (s *Store) Transaction(ctx context.Context, fn func(*Store) error) error {
+	tx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	view := *s
+	view.db = tx
+	if err := fn(&view); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 // Path returns the filesystem path (or ":memory:").
 func (s *Store) Path() string { return s.path }
@@ -139,7 +164,7 @@ func (s *Store) Close() error {
 	if s.db == nil {
 		return nil
 	}
-	return s.db.Close()
+	return s.DB().Close()
 }
 
 // ConsistentSnapshotSQLite writes a consistent backup copy using VACUUM INTO
@@ -812,6 +837,9 @@ func (s *Store) ListWaitingItems(ctx context.Context, onlyOpen bool) ([]core.Wai
 // --- Memory Nodes / Edges / FTS / Tombstones ---
 
 func (s *Store) UpsertMemoryNode(ctx context.Context, n core.MemoryNode) error {
+	if _, inTransaction := s.db.(*sql.Tx); !inTransaction {
+		return s.Transaction(ctx, func(tx *Store) error { return tx.UpsertMemoryNode(ctx, n) })
+	}
 	now := time.Now().UTC()
 	if n.CreatedAt.IsZero() {
 		n.CreatedAt = now
@@ -824,13 +852,7 @@ func (s *Store) UpsertMemoryNode(ctx context.Context, n core.MemoryNode) error {
 		n.Confidence = 1.0
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	_, err = tx.ExecContext(ctx, `
+	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO memory_nodes(id, version, kind, scope, title, text, source, artifact_id, confirmed, result,
 			confidence, metadata_json, expires_at, revoked_at, superseded_by, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -849,12 +871,12 @@ func (s *Store) UpsertMemoryNode(ctx context.Context, n core.MemoryNode) error {
 		return err
 	}
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE node_id = ?`, n.ID); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM memory_fts WHERE node_id = ?`, n.ID); err != nil {
 		return err
 	}
 	if n.RevokedAt == nil && n.SupersededBy == "" {
 		indexed := IndexText(n.Title + " " + n.Text + " " + n.Source)
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := s.db.ExecContext(ctx, `
 			INSERT INTO memory_fts(node_id, scope, kind, indexed_text) VALUES (?, ?, ?, ?)`,
 			n.ID, n.Scope, string(n.Kind), indexed,
 		); err != nil {
@@ -862,7 +884,7 @@ func (s *Store) UpsertMemoryNode(ctx context.Context, n core.MemoryNode) error {
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) GetMemoryNode(ctx context.Context, id string) (*core.MemoryNode, error) {
@@ -1008,7 +1030,7 @@ func (s *Store) ListMemoryEdges(ctx context.Context) ([]core.MemoryEdge, error) 
 // entry, and derived routing_feedback rows, then records a tombstone so backup
 // merges never silently resurrect the forgotten memory.
 func (s *Store) ForgetMemoryNode(ctx context.Context, nodeID, reason string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
