@@ -3,6 +3,7 @@ import { render, screen } from "@testing-library/react";
 import { formatCents, taskStatusLabel } from "../api/client";
 import { HomeView } from "../components/HomeView";
 import { GovernorView } from "../components/GovernorView";
+import { SystemView } from "../components/SystemView";
 import type { GovernorStatus, Overview } from "../types/linyan";
 
 const sampleGovernor: GovernorStatus = {
@@ -91,5 +92,34 @@ describe("Linyan workbench core UI", () => {
     render(<GovernorView status={sampleGovernor} onUpdate={() => {}} />);
     expect(screen.getByText(/观影保护/)).toBeInTheDocument();
     expect(screen.getByText(/可用新增 6144 MiB/)).toBeInTheDocument();
+  });
+
+  it("renders SystemView with device privacy note, MCP catalog, and eval cases", () => {
+    render(
+      <SystemView
+        profile={{
+          os: "darwin",
+          arch: "arm64",
+          num_cpu: 8,
+          total_mem_mib: 16384,
+          memory_tier: "16GB",
+          free_disk_gib: 120,
+          has_deterministic_engine: true,
+          no_hardware_serial: true,
+          collected_at: "2026-12-27T00:00:00Z",
+        }}
+        benchmarks={[]}
+        mcpTools={[
+          { server_id: "builtin-local", name: "read_local_commits", description: "read commits", read_only: true },
+        ]}
+        evalCases={[
+          { id: "eval-1", version: 1, scope: "project:qinghe", kind: "weekly_report", input: "无发布回执" },
+        ]}
+        onRefresh={async () => {}}
+      />
+    );
+    expect(screen.getByText(/无硬件序列号/)).toBeInTheDocument();
+    expect(screen.getByText("read_local_commits")).toBeInTheDocument();
+    expect(screen.getByText("eval-1")).toBeInTheDocument();
   });
 });

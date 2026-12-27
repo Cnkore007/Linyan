@@ -298,4 +298,37 @@ CREATE TABLE IF NOT EXISTS node_leases (
 	updated_at TEXT NOT NULL,
 	PRIMARY KEY (node_id, task_id)
 );
+
+CREATE TABLE IF NOT EXISTS eval_cases (
+	id TEXT PRIMARY KEY,
+	version INTEGER NOT NULL DEFAULT 1,
+	scope TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	input TEXT NOT NULL,
+	must_contain_json TEXT NOT NULL DEFAULT '[]',
+	must_not_contain_json TEXT NOT NULL DEFAULT '[]',
+	must_not_do_json TEXT NOT NULL DEFAULT '[]',
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paired_devices (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	scopes_json TEXT NOT NULL DEFAULT '[]',
+	created_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL,
+	revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS device_benchmarks (
+	cache_key TEXT PRIMARY KEY,
+	task_kind TEXT NOT NULL,
+	engine_id TEXT NOT NULL,
+	engine_version TEXT NOT NULL,
+	passed INTEGER NOT NULL DEFAULT 0,
+	latency_ms INTEGER NOT NULL DEFAULT 0,
+	peak_mem_mib INTEGER NOT NULL DEFAULT 0,
+	recorded_at TEXT NOT NULL
+);
 `

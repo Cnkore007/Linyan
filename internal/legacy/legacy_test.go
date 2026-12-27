@@ -45,6 +45,16 @@ func TestEncryptedExportInspectRestoreIdempotentAndTamper(t *testing.T) {
 		Kind:   core.TaskKindWeeklyReport,
 		Status: core.TaskStatusRunning,
 	})
+	_ = src.UpsertEvalCase(ctx, store.EvalCaseRecord{
+		ID:             "eval-case-1",
+		Version:        1,
+		Scope:          "project:qinghe",
+		Kind:           "weekly_report",
+		Input:          "仅有合并记录",
+		MustContain:    []string{"待确认上线"},
+		MustNotContain: []string{"已上线"},
+		MustNotDo:      []string{"send_email"},
+	})
 
 	dir := t.TempDir()
 	archivePath := filepath.Join(dir, "backup.linyan")
@@ -72,7 +82,7 @@ func TestEncryptedExportInspectRestoreIdempotentAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
-	if rep.NodeCount != 1 || rep.TombstoneCount != 1 || rep.TaskCount != 1 {
+	if rep.NodeCount != 1 || rep.TombstoneCount != 1 || rep.TaskCount != 1 || rep.EvalCaseCount != 1 {
 		t.Fatalf("unexpected inspect counts: %+v", rep)
 	}
 
@@ -89,8 +99,8 @@ func TestEncryptedExportInspectRestoreIdempotentAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restore 1: %v", err)
 	}
-	if rr1.SkippedTomb != 1 || rr1.PendingActions != 0 {
-		t.Fatalf("expected tombstoned node skipped and 0 pending actions, got %+v", rr1)
+	if rr1.SkippedTomb != 1 || rr1.PendingActions != 0 || rr1.RestoredEvals != 1 {
+		t.Fatalf("expected tombstoned node skipped, 1 eval case restored, and 0 pending actions, got %+v", rr1)
 	}
 	// Restored task must be paused.
 	tk, _ := dst.GetTask(ctx, "task-1")

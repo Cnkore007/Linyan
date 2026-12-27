@@ -1,7 +1,13 @@
 import type {
+  ConsolidationReport,
+  DeviceBenchmark,
+  DeviceProfile,
   Entitlement,
+  EvalCaseRecord,
+  EvalSuiteReport,
   GovernorStatus,
   LegacyInspectReport,
+  MCPToolSummary,
   MemoryEdge,
   MemoryNode,
   MemoryTombstone,
@@ -120,4 +126,16 @@ export const api = {
       "/api/legacy/restore",
       { method: "POST", body: JSON.stringify({ archive_path: archivePath, passphrase, preserve_conflicts: true }) }
     ),
+  getDevice: () => req<{ profile: DeviceProfile; benchmarks: DeviceBenchmark[] | null }>("/api/device"),
+  runDeviceBench: (taskKind = "weekly_report") =>
+    req<DeviceBenchmark>("/api/device/bench", { method: "POST", body: JSON.stringify({ task_kind: taskKind }) }),
+  listMCPTools: () => req<MCPToolSummary[]>("/api/mcp/tools"),
+  listEvalCases: () => req<EvalCaseRecord[]>("/api/eval/cases"),
+  runEval: (baselinePassRate = 1.0) =>
+    req<EvalSuiteReport>("/api/eval/run", { method: "POST", body: JSON.stringify({ baseline_pass_rate: baselinePassRate }) }),
+  consolidateMemory: (scope = "project:qinghe", proposeProcedural = true) =>
+    req<ConsolidationReport>("/api/memory/consolidate", {
+      method: "POST",
+      body: JSON.stringify({ scope, propose_procedural: proposeProcedural }),
+    }),
 };

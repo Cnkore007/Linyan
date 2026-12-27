@@ -45,6 +45,12 @@ func main() {
 		handleSect(*addr, sub)
 	case "governor":
 		handleGovernor(*addr, sub)
+	case "device":
+		mustPrintJSON(httpGet(*addr + "/api/device"))
+	case "mcp":
+		handleMCP(*addr, sub)
+	case "eval":
+		handleEval(*addr, sub)
 	case "legacy":
 		handleLegacy(*dataDir, sub)
 	default:
@@ -63,10 +69,13 @@ Commands:
   status                    Show daemon overview and governor status
   seed                      Seed synthetic demo scenarios
   task list|create|show|pause|cancel|revise
-  memory list|search|add|forget
+  memory list|search|add|forget|consolidate
   skill list|select
+  mcp list
   sect list|evaluate
   governor status|set <none|foreground_first|pause_30m|away>
+  device
+  eval run
   legacy export|inspect|restore   (works fully offline without daemon)`)
 }
 
@@ -139,6 +148,12 @@ func handleMemory(base string, args []string) {
 			fatal("usage: linyan memory forget <id>")
 		}
 		mustPrintJSON(httpDo(http.MethodDelete, base+"/api/memory/"+args[1], nil))
+	case "consolidate":
+		fs := flag.NewFlagSet("memory consolidate", flag.ExitOnError)
+		scope := fs.String("scope", "project:qinghe", "Scope to consolidate")
+		propose := fs.Bool("propose", true, "Queue candidate procedural rule for confirmation")
+		_ = fs.Parse(args[1:])
+		mustPrintJSON(httpPost(base+"/api/memory/consolidate", map[string]any{"scope": *scope, "propose_procedural": *propose}))
 	default:
 		fatal("unknown memory subcommand: " + args[0])
 	}
@@ -157,6 +172,22 @@ func handleSkill(base string, args []string) {
 	default:
 		fatal("unknown skill subcommand: " + args[0])
 	}
+}
+
+func handleMCP(base string, args []string) {
+	if len(args) == 0 || args[0] == "list" {
+		mustPrintJSON(httpGet(base + "/api/mcp/tools"))
+		return
+	}
+	fatal("usage: linyan mcp list")
+}
+
+func handleEval(base string, args []string) {
+	if len(args) == 0 || args[0] == "run" {
+		mustPrintJSON(httpPost(base+"/api/eval/run", map[string]any{"baseline_pass_rate": 1.0}))
+		return
+	}
+	fatal("usage: linyan eval run")
 }
 
 func handleSect(base string, args []string) {

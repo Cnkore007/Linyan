@@ -14,9 +14,11 @@ import (
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/demo"
+	"github.com/Cnkore007/Linyan/internal/eval"
 	"github.com/Cnkore007/Linyan/internal/governor"
 	"github.com/Cnkore007/Linyan/internal/learning"
 	"github.com/Cnkore007/Linyan/internal/legacy"
+	"github.com/Cnkore007/Linyan/internal/mcp"
 	"github.com/Cnkore007/Linyan/internal/memory"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
 	"github.com/Cnkore007/Linyan/internal/sect"
@@ -33,6 +35,9 @@ type Server struct {
 	sect      *sect.Ledger
 	gov       *governor.Governor
 	sched     *scheduler.Scheduler
+	mcpCat    *mcp.Catalog
+	evalH     *eval.Harness
+	authCfg   AuthConfig
 	staticDir string
 	dataDir   string
 
@@ -59,6 +64,8 @@ func NewServer(
 		sect:      sec,
 		gov:       gov,
 		sched:     sched,
+		mcpCat:    mcp.NewCatalog(),
+		evalH:     eval.NewHarness(st, sched),
 		dataDir:   dataDir,
 		staticDir: staticDir,
 		clients:   make(map[chan string]struct{}),
@@ -68,8 +75,14 @@ func NewServer(
 	return s
 }
 
+func (s *Server) SetMCPCatalog(cat *mcp.Catalog) {
+	if cat != nil {
+		s.mcpCat = cat
+	}
+}
+
 func (s *Server) Handler() http.Handler {
-	return s.corsAndLog(s.mux)
+	return s.corsAndLog(s.authMiddleware(s.mux))
 }
 
 func (s *Server) corsAndLog(next http.Handler) http.Handler {
@@ -140,6 +153,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/legacy/export", s.handleLegacyExport)
 	s.mux.HandleFunc("POST /api/legacy/inspect", s.handleLegacyInspect)
 	s.mux.HandleFunc("POST /api/legacy/restore", s.handleLegacyRestore)
+
+	s.mux.HandleFunc("POST /api/memory/consolidate", s.handleConsolidateMemory)
+	s.mux.HandleFunc("GET /api/mcp/tools", s.handleListMCPTools)
+	s.mux.HandleFunc("POST /api/mcp/select", s.handleSelectMCPTools)
+	s.mux.HandleFunc("GET /api/device", s.handleGetDevice)
+	s.mux.HandleFunc("POST /api/device/bench", s.handleRunDeviceBench)
+	s.mux.HandleFunc("GET /api/eval/cases", s.handleListEvalCases)
+	s.mux.HandleFunc("POST /api/eval/run", s.handleRunEval)
+	s.mux.HandleFunc("POST /api/devices/pair", s.handlePairDevice)
+	s.mux.HandleFunc("GET /api/devices", s.handleListDevices)
+	s.mux.HandleFunc("DELETE /api/devices/{id}", s.handleRevokeDevice)
 
 	if s.staticDir != "" {
 		s.mux.HandleFunc("GET /", s.handleStatic)

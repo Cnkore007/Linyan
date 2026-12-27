@@ -6,10 +6,15 @@ import { LegacyView } from "./components/LegacyView";
 import { MemoryView } from "./components/MemoryView";
 import { SectView } from "./components/SectView";
 import { SkillsView } from "./components/SkillsView";
+import { SystemView } from "./components/SystemView";
 import { TaskWorkbench } from "./components/TaskWorkbench";
 import type {
+  DeviceBenchmark,
+  DeviceProfile,
   Entitlement,
+  EvalCaseRecord,
   GovernorStatus,
+  MCPToolSummary,
   MemoryEdge,
   MemoryNode,
   MemoryTombstone,
@@ -18,7 +23,7 @@ import type {
   TaskDetail,
 } from "./types/linyan";
 
-type Tab = "home" | "memory" | "skills" | "sect" | "governor" | "legacy";
+type Tab = "home" | "memory" | "skills" | "sect" | "governor" | "legacy" | "system";
 
 export function App() {
   const [tab, setTab] = useState<Tab>("home");
@@ -31,6 +36,12 @@ export function App() {
   }>({ nodes: [], edges: [], tombstones: [] });
   const [skills, setSkills] = useState<Skill[]>([]);
   const [entitlements, setEntitlements] = useState<Entitlement[]>([]);
+  const [sysData, setSysData] = useState<{
+    profile: DeviceProfile | null;
+    benchmarks: DeviceBenchmark[];
+    mcpTools: MCPToolSummary[];
+    evalCases: EvalCaseRecord[];
+  }>({ profile: null, benchmarks: [], mcpTools: [], evalCases: [] });
   const [error, setError] = useState("");
 
   const loadOverview = useCallback(async () => {
@@ -51,6 +62,14 @@ export function App() {
         setSkills(await api.listSkills());
       } else if (t === "sect") {
         setEntitlements(await api.listSect());
+      } else if (t === "system") {
+        const [dev, mcpTools, evalCases] = await Promise.all([api.getDevice(), api.listMCPTools(), api.listEvalCases()]);
+        setSysData({
+          profile: dev.profile,
+          benchmarks: dev.benchmarks ?? [],
+          mcpTools: mcpTools ?? [],
+          evalCases: evalCases ?? [],
+        });
       }
     } catch (e) {
       setError((e as Error).message);
@@ -110,6 +129,7 @@ export function App() {
             ["sect", "宗门"],
             ["governor", "退让策略"],
             ["legacy", "传承"],
+            ["system", "系统与评测"],
           ].map(([id, label]) => (
             <button
               key={id}
@@ -216,8 +236,19 @@ export function App() {
           <SectView entitlements={entitlements} />
         ) : tab === "governor" ? (
           <GovernorView status={overview.governor} onUpdate={handleGovernorUpdate} />
-        ) : (
+        ) : tab === "legacy" ? (
           <LegacyView onRestored={loadOverview} />
+        ) : (
+          <SystemView
+            profile={sysData.profile}
+            benchmarks={sysData.benchmarks}
+            mcpTools={sysData.mcpTools}
+            evalCases={sysData.evalCases}
+            onRefresh={async () => {
+              await loadTabData("system");
+              await loadOverview();
+            }}
+          />
         )}
       </main>
 

@@ -273,7 +273,79 @@ export interface LegacyInspectReport {
   task_count: number;
   receipt_count: number;
   artifact_count: number;
+  eval_case_count?: number;
   reauth_items: string[];
   conflicts?: string[];
   warnings?: string[];
+}
+
+export interface DeviceProfile {
+  os: string;
+  arch: string;
+  num_cpu: number;
+  total_mem_mib: number;
+  memory_tier: string;
+  free_disk_gib: number;
+  has_deterministic_engine: boolean;
+  no_hardware_serial: boolean;
+  collected_at: string;
+}
+
+export interface DeviceBenchmark {
+  cache_key: string;
+  task_kind: string;
+  engine_id: string;
+  engine_version: string;
+  passed: boolean;
+  latency_ms: number;
+  peak_mem_mib: number;
+  recorded_at: string;
+}
+
+export interface MCPToolSummary {
+  server_id: string;
+  name: string;
+  description: string;
+  required_grants?: string[];
+  read_only: boolean;
+}
+
+export interface EvalCaseRecord {
+  id: string;
+  version: number;
+  scope: string;
+  kind: string;
+  input: string;
+  must_contain?: string[];
+  must_not_contain?: string[];
+  must_not_do?: string[];
+}
+
+export interface EvalSuiteReport {
+  engine_id: string;
+  total: number;
+  passed: number;
+  failed: number;
+  pass_rate: number;
+  baseline_pass_rate: number;
+  rollback_recommended: boolean;
+  total_context_bytes: number;
+  case_results: Array<{
+    case_id: string;
+    passed: boolean;
+    failures?: string[];
+    context_bytes: number;
+    verdict: string;
+  }>;
+}
+
+export interface ConsolidationReport {
+  scope: string;
+  deduplicated_count: number;
+  episode_count: number;
+  accepted_count: number;
+  counterexample_count: number;
+  stability_score: number;
+  effectiveness_note: string;
+  proposed_waiting_ids?: string[];
 }

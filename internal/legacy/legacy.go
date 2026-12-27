@@ -103,6 +103,7 @@ type InspectReport struct {
 	TaskCount       int      `json:"task_count"`
 	ReceiptCount    int      `json:"receipt_count"`
 	ArtifactCount   int      `json:"artifact_count"`
+	EvalCaseCount   int      `json:"eval_case_count"`
 	ReauthItems     []string `json:"reauth_items"`
 	Conflicts       []string `json:"conflicts,omitempty"`
 	Warnings        []string `json:"warnings,omitempty"`
@@ -125,6 +126,7 @@ type RestoreResult struct {
 	RestoredTasks  int      `json:"restored_tasks"`
 	RestoredSkills int      `json:"restored_skills"`
 	RestoredArts   int      `json:"restored_artifacts"`
+	RestoredEvals  int      `json:"restored_eval_cases"`
 	PausedItems    int      `json:"paused_items"`
 	PendingActions int      `json:"pending_actions"` // Always 0 after safe restore!
 	ConflictsKept  []string `json:"conflicts_kept,omitempty"`
@@ -297,6 +299,12 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		return ExportResult{}, err
 	}
 
+	// Export portable regression eval cases (evaluation/cases.json).
+	evalCases, _ := st.ListEvalCases(ctx)
+	if err := addJSON("evaluation/cases.json", evalCases); err != nil {
+		return ExportResult{}, err
+	}
+
 	// Connection requirements record NO credentials, only reauthorization reminders.
 	reqs := []map[string]any{
 		{
@@ -453,6 +461,11 @@ func Inspect(ctx context.Context, archivePath, passphrase string, targetStore *s
 	if b, ok := fileMap["artifacts/index.json"]; ok {
 		_ = json.Unmarshal(b, &arts)
 		rep.ArtifactCount = len(arts)
+	}
+	var evals []store.EvalCaseRecord
+	if b, ok := fileMap["evaluation/cases.json"]; ok {
+		_ = json.Unmarshal(b, &evals)
+		rep.EvalCaseCount = len(evals)
 	}
 
 	if targetStore != nil {
@@ -615,7 +628,17 @@ func Restore(ctx context.Context, targetStore *store.Store, archivePath string, 
 		}
 	}
 
-	totalItems := res.RestoredNodes + res.RestoredEdges + res.RestoredTasks + res.RestoredSkills + res.RestoredArts
+	if b, ok := fileMap["evaluation/cases.json"]; ok {
+		var evals []store.EvalCaseRecord
+		if err := json.Unmarshal(b, &evals); err == nil {
+			for _, c := range evals {
+				_ = targetStore.UpsertEvalCase(ctx, c)
+				res.RestoredEvals++
+			}
+		}
+	}
+
+	totalItems := res.RestoredNodes + res.RestoredEdges + res.RestoredTasks + res.RestoredSkills + res.RestoredArts + res.RestoredEvals
 	if err := targetStore.RecordLegacySnapshot(ctx, m.SnapshotID, m.SourcePlatform, totalItems); err != nil {
 		return res, err
 	}
