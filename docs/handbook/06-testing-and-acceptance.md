@@ -64,7 +64,7 @@ python3 scripts/repo-guard.py --all
 | `governor_yielding`（接入 `linyan-daemon`） | 301 / 0 | `0.00%`（`+0.00pp`） | `16.50 ms`（`+1.80 ms`） | `0` | 观影中 `0.00 ops/s`；转空闲恢复 `2265.00 ops/s`；控制接口均值 `1.52 ms` | ✅ 通过 |
 
 > [!NOTE]
-> 以上实测仅覆盖 **16 GB（Apple M4 / `darwin/arm64`）** 档位；`8GB` 与 `24GB+` 档位仍保持 `real_device_pending`（`Value: nil`），待对应真机测量后再回填。本次测试使用 headless Chromium 合成播放管线，不能替代全部第三方商业播放器的系统级帧率数据。
+> 已确认以本机 **Apple M4 16 GB（`darwin/arm64`）** 实测结果作为定案的真机流畅度验收基线，**不再单独安排 8 GB / 24 GB+ 真机测试**；代码矩阵中未测档位仍如实保持 `real_device_pending`（`Value: nil`），绝不虚构数值。本次测试使用 headless Chromium 合成播放管线，不能替代全部第三方商业播放器的系统级帧率数据。
 
 ### Wails v2 原生桌面安装包验证
 

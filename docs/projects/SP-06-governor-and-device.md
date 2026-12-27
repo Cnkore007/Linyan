@@ -31,13 +31,14 @@
 - `internal/device/local_llm.go` / `local_llm_test.go`：
   - 实现 `ProbeLocalRuntime` 与 `RunLocalLLMShortBench`，支持 `ollama`、`llama.cpp`、`mlx` 回环 API 探测与短测；严格拦截非回环地址、重定向与 `:cloud`/代理模型名。
 - `internal/device/bench_matrix.go` / `bench_matrix_test.go`：
-  - 实现 `BuildBaselineMatrix` 构造 `8GB` / `16GB` / `24GB+` 档位对照矩阵；真机未测项（如 `frame_drop_rate`、`input_latency_p95_ms`）显式保持 `real_device_pending` 且数值为空（绝不虚构真机指标）。
+  - 实现 `BuildBaselineMatrixWithFluency` 与 `EvaluateFluencyTargets`；已实测档位显示 `measured`，未测档位在代码中仍严格保持 `real_device_pending`（`Value: nil`，绝不虚构真机指标）。
+- **本机 Apple M4 16 GB 真机三组流畅度验收已完成（`scripts/bench-fluency.mjs`）**：
+  - `governor_yielding` 相对基线：`+0.00pp` 丢帧（≤ `0.5pp`）、`+1.80 ms` P95 延迟（≤ `10 ms`）、`0` 次音频欠载、观影中重后台吞吐 `0.00 ops/s`、切空闲后恢复 `2265.00 ops/s`（无饥饿），控制接口均值 `1.52 ms`。
 
-## 待真机实测与验收项
+## 范围说明与后续可选验证
 
-- 在 8 GB 与 16 GB 真机上完成播放掉帧率与 P95 输入延迟对照实测，并替换 `real_device_pending` 占位项。
-- 在 Windows 真机验证 EcoQoS 与 Job Object CPU 上限生效行为，以及 macOS 真机各音频/外设场景下的误报率。
-- 面向真实本机安装的 Ollama / llama.cpp / MLX 服务执行端到端中文合成短测。
+- 以本机 **Apple M4 16 GB（`darwin/arm64`）** 作为定案的真机流畅度验收基线，**不再单独安排 8 GB / 24 GB+ 真机测试**（代码中未测档位保持 `real_device_pending`）。
+- 后续按需项：在 Windows 真机验证 EcoQoS 与 Job Object CPU 上限生效行为，以及面向真实本机安装的 Ollama / llama.cpp / MLX 服务执行端到端中文合成短测。
 
 ## 验收标准
 
