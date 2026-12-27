@@ -335,4 +335,25 @@ CREATE TABLE IF NOT EXISTS device_benchmarks (
 	peak_mem_mib INTEGER NOT NULL DEFAULT 0,
 	recorded_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS device_fluency_runs (
+	id TEXT PRIMARY KEY,
+	tier TEXT NOT NULL,
+	os TEXT NOT NULL,
+	arch TEXT NOT NULL,
+	cpu_model TEXT NOT NULL,
+	total_mem_mib INTEGER NOT NULL,
+	mode TEXT NOT NULL,
+	frame_drop_rate_pct REAL NOT NULL,
+	frame_drop_delta_pct REAL NOT NULL,
+	input_latency_p95_ms REAL NOT NULL,
+	input_latency_delta_ms REAL NOT NULL,
+	audio_underruns INTEGER NOT NULL DEFAULT 0,
+	bg_throughput_ops_sec REAL NOT NULL DEFAULT 0,
+	starvation_detected INTEGER NOT NULL DEFAULT 0,
+	passed_targets INTEGER NOT NULL DEFAULT 0,
+	notes TEXT NOT NULL DEFAULT '',
+	recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fluency_tier_mode ON device_fluency_runs(tier, mode, recorded_at);
 `

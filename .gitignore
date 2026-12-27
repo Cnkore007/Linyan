@@ -88,6 +88,9 @@ wireframes/
 
 # --- Build Outputs, Caches, Packages & Archives ---
 /build/
+desktop/app/build/
+desktop/app/assets/assets/
+desktop/frontend/wailsjs/
 dist/
 out/
 release/

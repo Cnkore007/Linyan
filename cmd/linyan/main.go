@@ -78,7 +78,7 @@ Commands:
   policy history|rollback
   sect list|evaluate|expiring|sync --url <URL> [--name <name>] --authorized
   governor status|set <none|foreground_first|pause_30m|away>
-  device [baseline|probe-local]
+  device [baseline|probe-local|fluency list|fluency record]
   eval run
   legacy export|inspect|restore   (works fully offline without daemon)`)
 }
@@ -284,6 +284,26 @@ func handleDevice(base string, args []string) {
 	switch args[0] {
 	case "baseline":
 		mustPrintJSON(httpGet(base + "/api/device/baseline"))
+	case "fluency":
+		if len(args) < 2 || args[1] == "list" {
+			mustPrintJSON(httpGet(base + "/api/device/fluency"))
+			return
+		}
+		if args[1] == "record" {
+			fs := flag.NewFlagSet("device fluency record", flag.ExitOnError)
+			file := fs.String("file", "", "JSON file containing DeviceFluencyRun")
+			_ = fs.Parse(args[2:])
+			if *file == "" {
+				fatal("device fluency record requires --file <path.json>")
+			}
+			raw, err := os.ReadFile(*file)
+			if err != nil {
+				fatal(err.Error())
+			}
+			mustPrintJSON(httpDo(http.MethodPost, base+"/api/device/fluency", raw))
+			return
+		}
+		fatal("usage: linyan device fluency [list|record --file <path.json>]")
 	case "probe-local":
 		fs := flag.NewFlagSet("device probe-local", flag.ExitOnError)
 		rt := fs.String("runtime", "ollama", "Local runtime: ollama|llama.cpp|mlx")

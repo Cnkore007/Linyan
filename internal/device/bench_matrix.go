@@ -1,6 +1,7 @@
 package device
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/store"
@@ -9,6 +10,9 @@ import (
 const (
 	MetricMeasured          = "measured"
 	MetricRealDevicePending = "real_device_pending"
+
+	MaxFrameDropDeltaPct = 0.5
+	MaxLatencyDeltaMs    = 10.0
 )
 
 // MatrixMetric represents a single hardware/experience measurement.
@@ -68,12 +72,42 @@ func pendingRealDeviceMetric(name, unit, note string) MatrixMetric {
 	}
 }
 
+// EvaluateFluencyTargets checks the Section 13 foreground fluency targets:
+// <= +0.5pp frame drop delta, <= +10ms P95 input latency delta, zero new audio
+// underruns, and no background starvation.
+func EvaluateFluencyTargets(baseline, yielding store.DeviceFluencyRun) (frameDropDelta float64, latencyDelta float64, passed bool) {
+	frameDropDelta = yielding.FrameDropRatePct - baseline.FrameDropRatePct
+	latencyDelta = yielding.InputLatencyP95Ms - baseline.InputLatencyP95Ms
+	passed = frameDropDelta <= MaxFrameDropDeltaPct &&
+		latencyDelta <= MaxLatencyDeltaMs &&
+		yielding.AudioUnderruns <= baseline.AudioUnderruns &&
+		!yielding.StarvationDetected
+	return frameDropDelta, latencyDelta, passed
+}
+
 // BuildBaselineMatrix constructs the 8GB / 16GB / 24GB+ comparison matrix.
 // Synthetic benchmark observations attach ONLY to the current device's tier.
 // Frame-drop rate and P95 input latency remain explicitly marked as
 // real_device_pending until measured on real hardware.
 func BuildBaselineMatrix(profile DeviceProfile, benchmarks []store.DeviceBenchmark) BaselineMatrix {
+	return BuildBaselineMatrixWithFluency(profile, benchmarks, nil)
+}
+
+// BuildBaselineMatrixWithFluency merges verified real-device governor_yielding
+// fluency measurements into their exact memory tier while keeping unmeasured
+// tiers strictly marked real_device_pending with nil Value.
+func BuildBaselineMatrixWithFluency(profile DeviceProfile, benchmarks []store.DeviceBenchmark, fluencyRuns []store.DeviceFluencyRun) BaselineMatrix {
 	activeTier := normalizeMemoryTier(profile.MemoryTier)
+
+	latestYield := make(map[string]store.DeviceFluencyRun)
+	for _, r := range fluencyRuns {
+		if r.Mode != "governor_yielding" {
+			continue
+		}
+		if cur, ok := latestYield[r.Tier]; !ok || r.RecordedAt.After(cur.RecordedAt) {
+			latestYield[r.Tier] = r
+		}
+	}
 
 	type tierSpec struct {
 		tier       string
@@ -104,6 +138,27 @@ func BuildBaselineMatrix(profile DeviceProfile, benchmarks []store.DeviceBenchma
 				"ms",
 				"requires real-device interactive input measurement",
 			),
+		}
+
+		if run, ok := latestYield[spec.tier]; ok {
+			fd := run.FrameDropRatePct
+			lat := run.InputLatencyP95Ms
+			hw := fmt.Sprintf("%s/%s %s (delta %+.2fpp, underruns=%d)", run.OS, run.Arch, run.CPUModel, run.FrameDropDeltaPct, run.AudioUnderruns)
+			latNote := fmt.Sprintf("%s/%s %s (delta %+.2fms, starvation=%t)", run.OS, run.Arch, run.CPUModel, run.InputLatencyDeltaMs, run.StarvationDetected)
+			row.FrameDropRate = MatrixMetric{
+				Name:   "frame_drop_rate",
+				Status: MetricMeasured,
+				Value:  &fd,
+				Unit:   "%",
+				Note:   hw,
+			}
+			row.InputLatencyP95Ms = MatrixMetric{
+				Name:   "input_latency_p95_ms",
+				Status: MetricMeasured,
+				Value:  &lat,
+				Unit:   "ms",
+				Note:   latNote,
+			}
 		}
 
 		if row.TargetDevice && len(benchmarks) > 0 {

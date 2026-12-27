@@ -184,6 +184,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/mcp/sync", s.handleMCPSync)
 	s.mux.HandleFunc("GET /api/governor/native", s.handleGovernorNative)
 	s.mux.HandleFunc("GET /api/device/baseline", s.handleDeviceBaseline)
+	s.mux.HandleFunc("GET /api/device/fluency", s.handleListDeviceFluency)
+	s.mux.HandleFunc("POST /api/device/fluency", s.handleRecordDeviceFluency)
 	s.mux.HandleFunc("POST /api/device/local-llm/probe", s.handleProbeLocalLLM)
 
 	if s.staticDir != "" {

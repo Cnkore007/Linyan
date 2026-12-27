@@ -24,17 +24,14 @@ go vet ./desktop/wails/...
 go test -race ./desktop/wails/...
 ```
 
-## Building with Wails CLI (When Available)
+## Building with Wails CLI
 
-1. Install Go, Node.js, platform WebView prerequisites (WebKit on macOS/Linux, WebView2 on Windows), and the Wails v2 CLI (`go install github.com/wailsapp/wails/v2/cmd/wails@latest`).
-2. Build the daemon binary (`linyan-daemon`) and frontend assets:
+The runnable Wails v2 packaging module lives under `desktop/app/` (with an isolated `go.mod` so the root module remains pure Go and zero-CGO).
+
+1. Install Wails v2 CLI (`go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.4`).
+2. Run the cross-platform packaging script:
    ```sh
-   go build -o desktop/wails/linyan-daemon ./cmd/linyan-daemon
-   cd desktop/frontend && npm ci && npm run build
+   bash scripts/build-desktop.sh /tmp/linyan-desktop-out
    ```
-3. In a dedicated packaging branch, add Wails runtime wiring (`main.go` calling `wails.Run` with `App.Startup`, `App.Shutdown`, a platform `TrayAdapter`, and a `ShortcutRegistrar`), then run:
-   ```sh
-   cd desktop/wails
-   wails dev -tags wails
-   wails build -tags wails
-   ```
+   On macOS Apple Silicon this produces a self-signed `linyan.app` (`Mach-O 64-bit executable arm64`) bundling `linyan-daemon` inside `Contents/Resources/`. Temporary copied assets and `desktop/app/build/` are automatically cleaned on exit.
+3. Cloud packaging for `macos-15` and `windows-latest` is available via `.github/workflows/desktop-package.yml` (`workflow_dispatch`).

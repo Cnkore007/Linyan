@@ -49,6 +49,24 @@ python3 scripts/repo-guard.py --all
   - M3 新增单测重点：`internal/policy/history_test.go`（只追加触发器、回滚递增版本、Ed25519 过期/篡改拦截）、`internal/sect/connector_test.go`（只读授权、HTTPS/回环、防泄密、`nil` vs `0` 余额）、`internal/mcp/client_test.go`（stdio/Streamable HTTP、SSE 解析、重试边界、审阅钩子）、`internal/runtime/acp_test.go`（云代理拦截、超时不可重放）、`internal/scheduler/cluster_http_test.go`（Bearer 401、过期 Epoch/吊销租约 409、TLS 1.2+、断连对账）、`internal/governor/native_test.go`（macOS 纯解析器与 Windows EcoQoS 契约）、`internal/device/local_llm_test.go` & `bench_matrix_test.go`（回环/非 `:cloud` 拦截与 `real_device_pending`）、`internal/api/phase3_test.go`（6 个 M3 路由鉴权与语义）、`desktop/wails/shell_contract_test.go`（8 项托盘/快捷键/回环校验测试）。
 - **前端（`desktop/frontend`）**：3 个测试文件共 14 个 Vitest 用例（`app.test.tsx`、`virtualList.test.tsx`、`systemM3.test.tsx`），覆盖主页克制视图、虚拟滚动、M3 五项 `SystemView` 分区与 `SectView` 过期横幅，无 `act(...)` 警告。
 
-## 前台流畅度真机验证协议（待真机实测）
+## 前台流畅度真机验证协议与实测结果
 
-在同一设备上对比「关闭后台 / 持续满载 / 开启退让策略」三组：使用可控测试媒体与测试页记录音频欠载、丢帧率增量（目标 ≤ 0.5 个百分点）、P95 输入延迟增量（目标 ≤ 10 ms）与长期保护下是否饥饿。当前 `internal/device/bench_matrix.go` 中上述指标均保持 `real_device_pending`（值为空）；Wails 原生打包亦待安装 `wails` CLI 后在真机完成验收。
+在同一设备上对比「关闭后台 / 持续满载 / 开启退让策略」三组：使用可控测试媒体与测试页记录音频欠载、丢帧率增量（目标 ≤ 0.5 个百分点）、P95 输入延迟增量（目标 ≤ 10 ms）与长期保护下是否饥饿。
+
+### 16 GB 档位实测记录（2026-12-27 · Apple M4 16 GiB · `darwin/arm64`）
+
+通过 `node scripts/bench-fluency.mjs --duration-ms 5000 --daemon-url http://127.0.0.1:41935 --post` 在真实 Apple M4 16 GB（10 核，macOS 27.0.1，Google Chrome headless CDP + 真实 `linyan-daemon`）上完成三组对照：
+
+| 组别 | 帧数 / 丢帧 | 丢帧率（增量） | P95 输入延迟（增量） | 音频欠载 | 后台吞吐 / 退让观测 | 达标 |
+|---|---:|---:|---:|---:|---|---:|
+| `no_background` | 301 / 0 | `0.00%`（基线） | `14.70 ms`（基线） | `1`（启动瞬态） | — | 基线 |
+| `unthrottled_load`（10 线程突发） | 301 / 0 | `0.00%`（`+0.00pp`） | `15.30 ms`（`+0.60 ms`） | `1` | `12068.40 ops/s`（未退让） | — |
+| `governor_yielding`（接入 `linyan-daemon`） | 301 / 0 | `0.00%`（`+0.00pp`） | `16.50 ms`（`+1.80 ms`） | `0` | 观影中 `0.00 ops/s`；转空闲恢复 `2265.00 ops/s`；控制接口均值 `1.52 ms` | ✅ 通过 |
+
+> [!NOTE]
+> 以上实测仅覆盖 **16 GB（Apple M4 / `darwin/arm64`）** 档位；`8GB` 与 `24GB+` 档位仍保持 `real_device_pending`（`Value: nil`），待对应真机测量后再回填。本次测试使用 headless Chromium 合成播放管线，不能替代全部第三方商业播放器的系统级帧率数据。
+
+### Wails v2 原生桌面安装包验证
+
+- 本机已完成 `wails v2.17.4` 真实构建：`bash scripts/build-desktop.sh /tmp/linyan-desktop-out` 产出 `linyan.app`（`Mach-O 64-bit executable arm64`、含 `Info.plist`、`iconfile.icns` 与伴生 `linyan-daemon`，并完成自签名）。
+- 云端跨平台桌面打包工作流见 `.github/workflows/desktop-package.yml`（手动 `workflow_dispatch` 触发）。

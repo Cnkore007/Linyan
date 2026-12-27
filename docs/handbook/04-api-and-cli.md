@@ -51,7 +51,9 @@
 | `POST` | `/api/mcp/sync` | 仅限受信任 Streamable HTTP/HTTPS 端点同步精简 MCP 工具摘要（禁远程 `stdio`） |
 | `POST` | `/cluster/leases/{acquire,heartbeat,complete,reconcile}` | 仅当配置 `--cluster-token` 时挂载，强制常时间 Bearer 校验与 Epoch 围栏 |
 | `GET` | `/api/governor/native` | 当前粗粒度原生信号快照（热状态、内存压力、电源、音频、EcoQoS） |
-| `GET` | `/api/device/baseline` | `8GB` / `16GB` / `24GB+` 档位基准对照矩阵（真机未测项为 `real_device_pending`） |
+| `GET` | `/api/device/baseline` | `8GB` / `16GB` / `24GB+` 档位基准对照矩阵（已实测档位显示 `measured`，未测档位保持 `real_device_pending`） |
+| `GET` | `/api/device/fluency?tier=` | 查询真机三组播放流畅度实测记录 |
+| `POST` | `/api/device/fluency` | 上报单组真机流畅度实测记录并实时更新对应内存档位矩阵 |
 | `POST` | `/api/device/local-llm/probe` | 探测显式指定的回环本地推理服务（拦截非回环与 `:cloud`/代理模型） |
 
 > [!NOTE]
@@ -75,6 +77,8 @@ linyan sect list | evaluate | expiring [--within-hours <N>] | sync --url <URL> [
 linyan governor status | set <none|foreground_first|pause_30m|away>
 linyan device
 linyan device baseline
+linyan device fluency list
+linyan device fluency record --file <report.json>
 linyan device probe-local --runtime <ollama|llama.cpp|mlx> --endpoint http://127.0.0.1:11434 [--model <name>]
 linyan policy history [--scope <scope>]
 linyan policy rollback --scope <scope> --to-version <N> [--reason <text>]
