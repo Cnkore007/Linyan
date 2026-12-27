@@ -34,8 +34,6 @@ func main() {
 	switch cmd {
 	case "status":
 		mustPrintJSON(httpGet(*addr + "/api/overview"))
-	case "seed":
-		mustPrintJSON(httpPost(*addr+"/api/demo/seed", map[string]any{}))
 	case "task":
 		handleTask(*addr, sub)
 	case "memory":
@@ -44,8 +42,6 @@ func main() {
 		handleSkill(*addr, sub)
 	case "policy":
 		handlePolicy(*addr, sub)
-	case "sect":
-		handleSect(*addr, sub)
 	case "governor":
 		handleGovernor(*addr, sub)
 	case "device":
@@ -70,13 +66,11 @@ Usage:
 
 Commands:
   status                    Show daemon overview and governor status
-  seed                      Seed synthetic demo scenarios
   task list|create|show|pause|cancel|revise
   memory list|search|add|forget|consolidate
   skill list|select
   mcp list|sync --id <id> --url <URL> --trusted
   policy history|rollback
-  sect list|evaluate|expiring|sync --url <URL> [--name <name>] --authorized
   governor status|set <none|foreground_first|pause_30m|away>
   device [baseline|probe-local|fluency list|fluency record]
   eval run
@@ -94,7 +88,7 @@ func handleTask(base string, args []string) {
 		fs := flag.NewFlagSet("task create", flag.ExitOnError)
 		title := fs.String("title", "", "Task title")
 		goal := fs.String("goal", "", "Task goal")
-		scope := fs.String("scope", "project:qinghe", "Isolation scope")
+		scope := fs.String("scope", "personal", "Isolation scope")
 		kind := fs.String("kind", "", "weekly_report|expense_audit|short_video|general")
 		_ = fs.Parse(args[1:])
 		mustPrintJSON(httpPost(base+"/api/tasks", map[string]any{
@@ -136,13 +130,13 @@ func handleMemory(base string, args []string) {
 		mustPrintJSON(httpGet(base + "/api/memory"))
 	case "search":
 		fs := flag.NewFlagSet("memory search", flag.ExitOnError)
-		scope := fs.String("scope", "project:qinghe", "Scope filter")
+		scope := fs.String("scope", "personal", "Scope filter")
 		q := fs.String("q", "", "Query string")
 		_ = fs.Parse(args[1:])
 		mustPrintJSON(httpPost(base+"/api/memory/search", map[string]any{"scope": *scope, "query": *q, "include_personal": true}))
 	case "add":
 		fs := flag.NewFlagSet("memory add", flag.ExitOnError)
-		scope := fs.String("scope", "project:qinghe", "Scope")
+		scope := fs.String("scope", "personal", "Scope")
 		kind := fs.String("kind", "semantic", "semantic|episodic|procedural")
 		text := fs.String("text", "", "Memory content")
 		_ = fs.Parse(args[1:])
@@ -154,7 +148,7 @@ func handleMemory(base string, args []string) {
 		mustPrintJSON(httpDo(http.MethodDelete, base+"/api/memory/"+args[1], nil))
 	case "consolidate":
 		fs := flag.NewFlagSet("memory consolidate", flag.ExitOnError)
-		scope := fs.String("scope", "project:qinghe", "Scope to consolidate")
+		scope := fs.String("scope", "personal", "Scope to consolidate")
 		propose := fs.Bool("propose", true, "Queue candidate procedural rule for confirmation")
 		_ = fs.Parse(args[1:])
 		mustPrintJSON(httpPost(base+"/api/memory/consolidate", map[string]any{"scope": *scope, "propose_procedural": *propose}))
@@ -172,7 +166,7 @@ func handleSkill(base string, args []string) {
 		mustPrintJSON(httpGet(base + "/api/skills"))
 	case "select":
 		q := strings.Join(args[1:], " ")
-		mustPrintJSON(httpPost(base+"/api/skills/select", map[string]any{"scope": "project:qinghe", "query": q}))
+		mustPrintJSON(httpPost(base+"/api/skills/select", map[string]any{"scope": "personal", "query": q}))
 	default:
 		fatal("unknown skill subcommand: " + args[0])
 	}
@@ -219,12 +213,12 @@ func handlePolicy(base string, args []string) {
 	switch args[0] {
 	case "history":
 		fs := flag.NewFlagSet("policy history", flag.ExitOnError)
-		scope := fs.String("scope", "project:qinghe", "Isolation scope")
+		scope := fs.String("scope", "personal", "Isolation scope")
 		_ = fs.Parse(args[1:])
 		mustPrintJSON(httpGet(base + "/api/policy/history?scope=" + url.QueryEscape(*scope)))
 	case "rollback":
 		fs := flag.NewFlagSet("policy rollback", flag.ExitOnError)
-		scope := fs.String("scope", "project:qinghe", "Isolation scope")
+		scope := fs.String("scope", "personal", "Isolation scope")
 		toVer := fs.Int("to-version", 0, "Target policy version to restore")
 		reason := fs.String("reason", "", "Reason for rollback")
 		_ = fs.Parse(args[1:])
@@ -238,41 +232,6 @@ func handlePolicy(base string, args []string) {
 		}))
 	default:
 		fatal("unknown policy subcommand: " + args[0])
-	}
-}
-
-func handleSect(base string, args []string) {
-	if len(args) == 0 {
-		fatal("missing sect subcommand: list|evaluate|expiring")
-	}
-	switch args[0] {
-	case "list":
-		mustPrintJSON(httpGet(base + "/api/sect"))
-	case "evaluate":
-		mustPrintJSON(httpPost(base+"/api/sect/evaluate", map[string]any{
-			"billing_entity": "personal", "allow_upload": false, "budget_cap_cents": 0, "require_zero_spend": true,
-		}))
-	case "expiring":
-		fs := flag.NewFlagSet("sect expiring", flag.ExitOnError)
-		within := fs.Int("within-hours", 168, "Window in hours to check expiring quotas")
-		_ = fs.Parse(args[1:])
-		mustPrintJSON(httpGet(fmt.Sprintf("%s/api/sect/expiring?within_hours=%d", base, *within)))
-	case "sync":
-		fs := flag.NewFlagSet("sect sync", flag.ExitOnError)
-		srcURL := fs.String("url", "", "Official read-only HTTPS endpoint URL")
-		name := fs.String("name", "", "Optional display name for source")
-		authorized := fs.Bool("authorized", false, "Explicit user authorization for read-only fetch")
-		_ = fs.Parse(args[1:])
-		if *srcURL == "" {
-			fatal("sect sync requires --url <URL>")
-		}
-		mustPrintJSON(httpPost(base+"/api/sect/sync", map[string]any{
-			"explicitly_authorized": *authorized,
-			"source_url":            *srcURL,
-			"source_name":           *name,
-		}))
-	default:
-		fatal("unknown sect subcommand: " + args[0])
 	}
 }
 
@@ -342,17 +301,21 @@ func handleLegacy(dataDir string, args []string) {
 	case "export":
 		fs := flag.NewFlagSet("legacy export", flag.ExitOnError)
 		out := fs.String("out", "", "Output .linyan archive path")
-		pass := fs.String("passphrase", "", "Optional AEAD encryption passphrase")
+		pass := fs.String("passphrase", "", "Archive encryption passphrase")
+		excludeAttachments := fs.Bool("exclude-attachments", false, "Exclude manually added attachments")
 		_ = fs.Parse(args[1:])
 		if *out == "" {
 			fatal("legacy export requires --out <path.linyan>")
+		}
+		if *pass == "" {
+			fatal("legacy export requires --passphrase")
 		}
 		st, err := store.Open(filepath.Join(dataDir, "linyan.sqlite"))
 		if err != nil {
 			fatal(err.Error())
 		}
 		defer st.Close()
-		res, err := legacy.Export(ctx, st, legacy.ExportOptions{OutputPath: *out, Passphrase: *pass})
+		res, err := legacy.Export(ctx, st, legacy.ExportOptions{OutputPath: *out, Passphrase: *pass, ExcludeAttachments: *excludeAttachments})
 		if err != nil {
 			fatal(err.Error())
 		}

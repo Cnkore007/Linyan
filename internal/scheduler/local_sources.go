@@ -81,7 +81,11 @@ func renderLocalSources(snapshots []localsource.Snapshot, forbiddenTerms []strin
 			lines = append(lines, "- "+empty)
 		}
 		for _, entry := range snapshot.Entries {
-			lines = append(lines, fmt.Sprintf("- %s（来源：%s）", redactTerms(entry.Text, forbiddenTerms), redactTerms(entry.Reference, forbiddenTerms)))
+			text := entry.Text
+			if localsource.IsWeeklyEvidenceFile(entry.Reference) {
+				text = strings.Join(strings.Fields(text), " ")
+			}
+			lines = append(lines, fmt.Sprintf("- %s（来源：%s）", redactTerms(text, forbiddenTerms), redactTerms(entry.Reference, forbiddenTerms)))
 		}
 		if snapshot.Limited {
 			lines = append(lines, "- 已达到本地读取上限，仅列出已读取部分。")

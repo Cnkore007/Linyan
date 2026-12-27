@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/device"
@@ -18,12 +17,11 @@ import (
 	"github.com/Cnkore007/Linyan/internal/routing"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
-	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
 
-func newTestServer(t *testing.T) (*Server, *httptest.Server, *store.Store, *sect.Ledger) {
+func newTestServer(t *testing.T) (*Server, *httptest.Server, *store.Store) {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -36,18 +34,17 @@ func newTestServer(t *testing.T) (*Server, *httptest.Server, *store.Store, *sect
 	if err := sk.SeedBuiltins(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	sec := sect.NewLedger(st)
 	gov := governor.New(governor.DefaultConfig())
 	router := routing.NewRouter(gov, ranker, runtime.NewLocalDeterministicAdapter("local-deterministic"))
-	sched := scheduler.New(st, mem, sk, ranker, sec, gov, router)
-	srv := NewServer(st, mem, sk, ranker, sec, gov, sched, t.TempDir(), "")
+	sched := scheduler.New(st, mem, sk, ranker, gov, router)
+	srv := NewServer(st, mem, sk, ranker, gov, sched, t.TempDir(), "")
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return srv, ts, st, sec
+	return srv, ts, st
 }
 
 func TestPhase3RemoteAuthEnforcement(t *testing.T) {
-	srv, ts, _, _ := newTestServer(t)
+	srv, ts, _ := newTestServer(t)
 	srv.SetAuthConfig(AuthConfig{AllowRemote: true, PairingCode: "pair-m3-test"})
 
 	cases := []struct {
@@ -57,7 +54,6 @@ func TestPhase3RemoteAuthEnforcement(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/policy/history?scope=project:qinghe", ""},
 		{http.MethodPost, "/api/policy/rollback", `{"scope":"project:qinghe","target_version":1}`},
-		{http.MethodGet, "/api/sect/expiring", ""},
 		{http.MethodGet, "/api/governor/native", ""},
 		{http.MethodGet, "/api/device/baseline", ""},
 		{http.MethodPost, "/api/device/local-llm/probe", `{"runtime":"ollama","endpoint":"http://127.0.0.1:11434"}`},
@@ -89,7 +85,7 @@ func TestPhase3RemoteAuthEnforcement(t *testing.T) {
 }
 
 func TestPhase3PolicyHistoryAndRollback(t *testing.T) {
-	_, ts, st, _ := newTestServer(t)
+	_, ts, st := newTestServer(t)
 	ctx := context.Background()
 
 	// Empty history returns JSON array [] rather than null.
@@ -199,87 +195,8 @@ func TestPhase3PolicyHistoryAndRollback(t *testing.T) {
 	}
 }
 
-func TestPhase3SectExpiring(t *testing.T) {
-	_, ts, _, sec := newTestServer(t)
-	ctx := context.Background()
-
-	// Empty returns [].
-	resp, err := http.Get(ts.URL + "/api/sect/expiring")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var raw bytes.Buffer
-	_, _ = raw.ReadFrom(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(bytes.TrimSpace(raw.Bytes())) != "[]" {
-		t.Fatalf("expected 200 and [], got %d %s", resp.StatusCode, raw.String())
-	}
-
-	// Invalid within_hours returns 400.
-	resp, err = http.Get(ts.URL + "/api/sect/expiring?within_hours=0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for within_hours=0, got %d", resp.StatusCode)
-	}
-
-	expSoon := time.Now().UTC().Add(48 * time.Hour)
-	expLater := time.Now().UTC().Add(30 * 24 * time.Hour)
-	remUnits := int64(250)
-	if err := sec.UpsertEntitlement(ctx, sect.Entitlement{
-		ID:                "ent-soon",
-		Provider:          "provider-a",
-		Product:           "plan-a",
-		EntryType:         sect.EntryAPI,
-		VerificationState: sect.VerifyVerifiedLive,
-		BillingEntity:     "personal",
-		PaymentModel:      "prepaid",
-		PrepaidActive:     true,
-		QuotaPoolID:       "pool-soon",
-		RemainingUnits:    &remUnits,
-		UnitName:          "credits",
-		ExpiresAt:         &expSoon,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := sec.UpsertEntitlement(ctx, sect.Entitlement{
-		ID:                "ent-later",
-		Provider:          "provider-b",
-		Product:           "plan-b",
-		EntryType:         sect.EntryAPI,
-		VerificationState: sect.VerifyVerifiedLive,
-		BillingEntity:     "personal",
-		PaymentModel:      "prepaid",
-		PrepaidActive:     true,
-		QuotaPoolID:       "pool-later",
-		RemainingUnits:    &remUnits,
-		UnitName:          "credits",
-		ExpiresAt:         &expLater,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	resp, err = http.Get(ts.URL + "/api/sect/expiring?within_hours=168")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var reminders []sect.ExpiringQuotaReminder
-	if err := json.NewDecoder(resp.Body).Decode(&reminders); err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if len(reminders) != 1 || reminders[0].EntitlementID != "ent-soon" {
-		t.Fatalf("expected only ent-soon reminder, got %+v", reminders)
-	}
-	if !reminders[0].NeverAutoConsume {
-		t.Fatalf("expected never_auto_consume=true, got %+v", reminders[0])
-	}
-}
-
 func TestPhase3GovernorNativeAndDeviceBaseline(t *testing.T) {
-	_, ts, _, _ := newTestServer(t)
+	_, ts, _ := newTestServer(t)
 
 	resp, err := http.Get(ts.URL + "/api/governor/native")
 	if err != nil {
@@ -326,7 +243,7 @@ func TestPhase3GovernorNativeAndDeviceBaseline(t *testing.T) {
 }
 
 func TestPhase3LocalLLMProbe(t *testing.T) {
-	_, ts, _, _ := newTestServer(t)
+	_, ts, _ := newTestServer(t)
 
 	// Missing runtime or endpoint returns 400.
 	for _, body := range []string{`{"runtime":"","endpoint":"http://127.0.0.1:11434"}`, `{"runtime":"ollama","endpoint":""}`} {
@@ -399,8 +316,8 @@ func TestPhase3LocalLLMProbe(t *testing.T) {
 	}
 }
 
-func TestPhase3PolicyUpsertSectSyncMCPSyncAndClusterMount(t *testing.T) {
-	srv, ts, st, sec := newTestServer(t)
+func TestPhase3PolicyUpsertMCPSyncAndClusterMount(t *testing.T) {
+	srv, ts, st := newTestServer(t)
 	ctx := context.Background()
 
 	// 1. POST /api/policy -> GET /api/policy/history -> POST /api/policy/rollback
@@ -454,58 +371,7 @@ func TestPhase3PolicyUpsertSectSyncMCPSyncAndClusterMount(t *testing.T) {
 		t.Fatalf("expected 3 immutable history entries with v3 rolled back to LocalOnly=true, got %+v err=%v", hist, err)
 	}
 
-	// 2. POST /api/sect/sync rejects unauthorized, succeeds on authorized loopback & persists provenance.
-	resp, err = http.Post(ts.URL+"/api/sect/sync", "application/json",
-		bytes.NewBufferString(`{"explicitly_authorized":false,"source_url":"http://127.0.0.1:9999/ent"}`))
-	if err != nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 when explicitly_authorized=false, got %v err=%v", resp, err)
-	}
-	_ = resp.Body.Close()
-
-	fakeSect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"source":"official-mock",
-			"effective_at":"2026-12-27T00:00:00Z",
-			"entitlements":[{
-				"id":"synced-ent-1",
-				"provider":"MockCloud",
-				"product":"Credits",
-				"plan_name":"Pro",
-				"entry_type":"api",
-				"verification_state":"verified_live",
-				"billing_entity":"personal",
-				"payment_model":"prepaid",
-				"prepaid_active":true,
-				"quota_pool_id":"pool-synced",
-				"remaining_units":null,
-				"unit_name":"cents",
-				"evidence_meta":{"tier":"pro"}
-			}]
-		}`))
-	}))
-	defer fakeSect.Close()
-
-	syncBody, _ := json.Marshal(map[string]any{
-		"explicitly_authorized": true,
-		"source_url":            fakeSect.URL,
-		"source_name":           "official-mock",
-	})
-	resp, err = http.Post(ts.URL+"/api/sect/sync", "application/json", bytes.NewReader(syncBody))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on authorized sect sync, got %v err=%v", resp, err)
-	}
-	_ = resp.Body.Close()
-
-	ents, err := sec.ListEntitlements(ctx)
-	if err != nil || len(ents) != 1 {
-		t.Fatalf("expected 1 persisted entitlement, got %+v err=%v", ents, err)
-	}
-	if ents[0].Source != "official-mock" || ents[0].RemainingUnits != nil || ents[0].EvidenceMeta["tier"] != "pro" {
-		t.Fatalf("expected provenance persisted and nil balance preserved, got %+v", ents[0])
-	}
-
-	// 3. POST /api/mcp/sync rejects untrusted, succeeds on trusted Streamable HTTP tools/list.
+	// 2. POST /api/mcp/sync rejects untrusted, succeeds on trusted Streamable HTTP tools/list.
 	resp, err = http.Post(ts.URL+"/api/mcp/sync", "application/json",
 		bytes.NewBufferString(`{"server_id":"bad","endpoint":"http://127.0.0.1:9999","trusted":false}`))
 	if err != nil || resp.StatusCode != http.StatusForbidden {
@@ -514,8 +380,27 @@ func TestPhase3PolicyUpsertSectSyncMCPSyncAndClusterMount(t *testing.T) {
 	_ = resp.Body.Close()
 
 	fakeMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo_ro","description":"read only echo","read_only":true,"inputSchema":{"type":"object"}}]}}`))
+		var result any
+		switch req.Method {
+		case "server/discover":
+			result = map[string]any{"resultType": "complete", "supportedVersions": []string{"2026-07-28"}}
+		case "tools/list":
+			result = map[string]any{"resultType": "complete", "tools": []map[string]any{{"name": "echo_ro", "inputSchema": map[string]any{"type": "object"}}}}
+		default:
+			t.Errorf("unexpected MCP method %q", req.Method)
+			http.Error(w, "unexpected method", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 	}))
 	defer fakeMCP.Close()
 
@@ -537,7 +422,17 @@ func TestPhase3PolicyUpsertSectSyncMCPSyncAndClusterMount(t *testing.T) {
 		t.Fatalf("expected 1 synced MCP tool, got %d", mcpRes.Count)
 	}
 
-	// 4. Mounted ClusterLeaseHandler enforces Bearer token and epoch fencing.
+	mcpRevoke, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/mcp/servers/mock-mcp", nil)
+	resp, err = http.DefaultClient.Do(mcpRevoke)
+	if err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 revoking MCP server, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+	if got := srv.mcpCat.ListSummaries(); len(got) != 0 {
+		t.Fatalf("revoked MCP tools remained visible: %+v", got)
+	}
+
+	// 3. Mounted ClusterLeaseHandler enforces Bearer token and epoch fencing.
 	srv.SetClusterHandler(scheduler.NewClusterLeaseHandler(srv.sched.MultiNode(), "ly_cluster_test_token"))
 	reqNoAuth, _ := http.NewRequest(http.MethodPost, ts.URL+"/cluster/leases/acquire",
 		bytes.NewBufferString(`{"task_id":"t1","node_id":"n1","epoch":2}`))

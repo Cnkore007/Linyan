@@ -104,3 +104,30 @@ func TestConsistentSnapshotSQLite(t *testing.T) {
 		t.Fatalf("expected task in snapshot, got %+v err=%v", got, err)
 	}
 }
+
+func TestDesktopLeavesRetiredAccountTablesUntouched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upgrade.sqlite")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := st.DB().QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('entitlements','entitlement_reservations')").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unexpected account tables in new workspace: count=%d err=%v", count, err)
+	}
+	if _, err := st.DB().Exec("CREATE TABLE entitlements (id TEXT PRIMARY KEY); INSERT INTO entitlements VALUES ('historical')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var id string
+	if err := reopened.DB().QueryRow("SELECT * FROM entitlements").Scan(&id); err != nil || id != "historical" {
+		t.Fatalf("old table modified: id=%q err=%v", id, err)
+	}
+}

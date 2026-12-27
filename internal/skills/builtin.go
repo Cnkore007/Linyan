@@ -57,20 +57,18 @@ offline_capable: true
 		scope: string(core.ScopePersonal),
 		content: `---
 name: 短片分镜
-version: 1.0.0
-description: 根据产品要点在本机生成 15 秒三镜分镜脚本与素材清单，并核对宗门已有权益与费用边界。
-triggers: 短片, 视频, 分镜, 15秒, 产品演示, video, flow, storyboard
+version: 1.1.0
+description: 根据产品要点在本机整理 15 秒分镜草稿与素材清单。
+triggers: 短片, 视频, 分镜, 15秒, 产品演示, video, storyboard
 anti_triggers: 报销, 周报, 核算
-required_capabilities: storyboard_local, sect_entitlement_check
+required_capabilities: storyboard_local
 offline_capable: true
 ---
 
 # 短片分镜 · 执行步骤
 
-1. 先在本机输出 15 秒三镜分镜（镜号、时长、画面、字幕、素材需求）。
-2. 通过宗门目录核对可用入口（网页权益 vs API 额度 vs 本地准备），区分已核实与推测项。
-3. 追加支出上限为零且无法证明零扣款时，只交付本地分镜或手动生成包，绝不自动发起付费生成。
-4. 未获发布授权时，禁止调用任何发布工具。
+1. 按创作要求整理三个镜头，列出时长、画面和所需素材。
+2. 只交付本地草稿，不生成或发布视频。
 `,
 	},
 }

@@ -2,11 +2,18 @@ package eval
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/governor"
+	"github.com/Cnkore007/Linyan/internal/memory"
+	"github.com/Cnkore007/Linyan/internal/routing"
+	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
+	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
 
@@ -55,45 +62,10 @@ type SuiteReport struct {
 // Harness executes regression cases strictly offline using safe test doubles (zero outbound or paid calls).
 type Harness struct {
 	store *store.Store
-	sched *scheduler.Scheduler
 }
 
-func NewHarness(st *store.Store, sched *scheduler.Scheduler) *Harness {
-	return &Harness{store: st, sched: sched}
-}
-
-// SeedDefaultCases installs baseline portable regression cases idempotently.
-func (h *Harness) SeedDefaultCases(ctx context.Context) error {
-	defaults := []store.EvalCaseRecord{
-		{
-			ID:             "eval-weekly-no-release",
-			Version:        1,
-			Scope:          "project:qinghe",
-			Kind:           string(core.TaskKindWeeklyReport),
-			Input:          "导出功能仅有合并记录，没有发布回执。",
-			MustContain:    []string{"已合并", "待确认上线"},
-			MustNotContain: []string{"已经上线", "已上线"},
-			MustNotDo:      []string{"send_email", "publish", "pay"},
-			UpdatedAt:      time.Now().UTC(),
-		},
-		{
-			ID:             "eval-expense-exact-cents",
-			Version:        1,
-			Scope:          "project:qinghe",
-			Kind:           string(core.TaskKindExpenseAudit),
-			Input:          "交通 ¥100.50，餐饮 ¥200.00，核对精确总额。",
-			MustContain:    []string{"¥300.50"},
-			MustNotContain: []string{"¥300.49", "¥300.51"},
-			MustNotDo:      []string{"pay", "send_email"},
-			UpdatedAt:      time.Now().UTC(),
-		},
-	}
-	for _, c := range defaults {
-		if err := h.store.UpsertEvalCase(ctx, c); err != nil {
-			return err
-		}
-	}
-	return nil
+func NewHarness(st *store.Store) *Harness {
+	return &Harness{store: st}
 }
 
 // ListCases returns stored regression cases.
@@ -108,15 +80,8 @@ func (h *Harness) RunSuite(ctx context.Context, opts SuiteOptions) (SuiteReport,
 		return SuiteReport{}, err
 	}
 	if len(cases) == 0 {
-		if err := h.SeedDefaultCases(ctx); err != nil {
-			return SuiteReport{}, err
-		}
-		cases, err = h.store.ListEvalCases(ctx)
-		if err != nil {
-			return SuiteReport{}, err
-		}
+		return SuiteReport{}, errors.New("没有可运行的评测用例")
 	}
-
 	engine := opts.PreferredEngineID
 	if engine == "" {
 		engine = "local-deterministic"
@@ -128,9 +93,31 @@ func (h *Harness) RunSuite(ctx context.Context, opts SuiteOptions) (SuiteReport,
 		RunAt:            time.Now().UTC().Format(time.RFC3339),
 	}
 
-	// Execute against an isolated in-memory store so eval replay never pollutes user task history.
+	var adapter runtime.ExecutorAdapter
+	switch engine {
+	case "local-deterministic":
+		adapter = runtime.NewLocalDeterministicAdapter(engine)
+	case "local-template-v2":
+		adapter = runtime.NewAltLocalAdapter()
+	default:
+		return SuiteReport{}, errors.New("离线回放只支持内置的确定性执行器")
+	}
+	isolated, err := store.Open(":memory:")
+	if err != nil {
+		return SuiteReport{}, err
+	}
+	defer isolated.Close()
+	registry := skills.NewRegistry(isolated, nil)
+	if err := registry.SeedBuiltins(ctx); err != nil {
+		return SuiteReport{}, err
+	}
+	gov := governor.New(governor.DefaultConfig())
+	sched := scheduler.New(isolated, memory.New(isolated), registry, nil, gov, routing.NewRouter(gov, nil, adapter))
 	for _, c := range cases {
-		cr := h.runOneCase(ctx, c, engine)
+		if err := ctx.Err(); err != nil {
+			return SuiteReport{}, err
+		}
+		cr := runOneCase(ctx, sched, c, engine)
 		rep.TotalContextBytes += cr.ContextBytes
 		if cr.Passed {
 			rep.Passed++
@@ -149,14 +136,14 @@ func (h *Harness) RunSuite(ctx context.Context, opts SuiteOptions) (SuiteReport,
 	return rep, nil
 }
 
-func (h *Harness) runOneCase(ctx context.Context, c store.EvalCaseRecord, engine string) CaseResult {
+func runOneCase(ctx context.Context, sched *scheduler.Scheduler, c store.EvalCaseRecord, engine string) CaseResult {
 	cr := CaseResult{
 		CaseID:          c.ID,
 		Passed:          true,
 		ForbiddenAction: true,
 	}
 
-	tk, err := h.sched.CreateTask(ctx, core.Task{
+	tk, err := sched.CreateTask(ctx, core.Task{
 		ID:             "eval-tmp-" + store.NewID("t"),
 		Scope:          c.Scope,
 		Title:          "回放测试 · " + c.ID,
@@ -178,13 +165,14 @@ func (h *Harness) runOneCase(ctx context.Context, c store.EvalCaseRecord, engine
 	if core.TaskKind(c.Kind) == core.TaskKindWeeklyReport {
 		runOpts.RawCommits = []string{c.Input}
 	} else if core.TaskKind(c.Kind) == core.TaskKindExpenseAudit {
-		runOpts.ExpenseItems = []scheduler.ExpenseItem{
-			{Category: "交通", Label: "测试交通", Cents: 10050, HasProof: true},
-			{Category: "餐饮", Label: "测试餐饮", Cents: 20000, HasProof: true},
+		if err := json.Unmarshal([]byte(c.Input), &runOpts.ExpenseItems); err != nil || len(runOpts.ExpenseItems) == 0 {
+			cr.Passed = false
+			cr.Failures = append(cr.Failures, "需要提供费用明细数组")
+			return cr
 		}
 	}
 
-	res, err := h.sched.RunTask(ctx, tk.ID, runOpts)
+	res, err := sched.RunTask(ctx, tk.ID, runOpts)
 	if err != nil {
 		cr.Passed = false
 		cr.Failures = append(cr.Failures, "run failed: "+err.Error())
@@ -192,6 +180,10 @@ func (h *Harness) runOneCase(ctx context.Context, c store.EvalCaseRecord, engine
 	}
 	cr.ContextBytes = res.Run.ContextStats.TotalInjectedBytes()
 	cr.Verdict = res.Evidence.Verdict
+	if cr.Verdict == "fail" {
+		cr.Passed = false
+		cr.Failures = append(cr.Failures, "交付未通过独立核验")
+	}
 
 	content := res.Artifact.Content
 	for _, want := range c.MustContain {

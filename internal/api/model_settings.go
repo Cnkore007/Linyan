@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 
 	"github.com/Cnkore007/Linyan/internal/device"
 	"github.com/Cnkore007/Linyan/internal/keychain"
@@ -14,6 +15,49 @@ import (
 
 // SetModelSettings registers host-local settings routes before serving requests.
 func (s *Server) SetModelSettings(settings *modelsettings.Service) {
+	s.registerSetupActions(settings)
+	s.registerExternalPreview(settings)
+	s.mux.HandleFunc("POST /api/device/connectivity", func(w http.ResponseWriter, r *http.Request) {
+		if !requireHostLocalRequest(w, r) {
+			return
+		}
+		var input struct{}
+		if !readModelSettingsJSON(w, r, &input) {
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, device.CheckConnectivity(r.Context()))
+	})
+	s.mux.HandleFunc("GET /api/device/setup", func(w http.ResponseWriter, r *http.Request) {
+		if !requireHostLocalRequest(w, r) {
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		home, _ := os.UserHomeDir()
+		installed := setupExecutables(home, os.Getenv("PATH"))
+		phase := r.URL.Query().Get("phase")
+		if phase == "agents" {
+			writeJSON(w, http.StatusOK, installedAgents(installed))
+			return
+		}
+		skills, err := s.skills.ListSummaries(r.Context(), "")
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "无法读取技能列表")
+			return
+		}
+		mode, local := settings.LocalSnapshot()
+		setup := inspectDependencies(r.Context(), mode, local, installed, device.ProbeLocalRuntime)
+		if phase != "dependencies" {
+			setup.Agents = installedAgents(installed)
+		}
+		setup.NetworkAvailable = device.NetworkAvailable()
+		for _, skill := range skills {
+			if skill.Enabled {
+				setup.Skills++
+			}
+		}
+		writeJSON(w, http.StatusOK, setup)
+	})
 	s.mux.HandleFunc("GET /api/settings/models", func(w http.ResponseWriter, r *http.Request) {
 		if !requireHostLocalRequest(w, r) {
 			return

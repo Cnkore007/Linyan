@@ -1,10 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SystemView } from "../components/SystemView";
-import { SectView } from "../components/SectView";
 import type {
   BaselineMatrix,
-  ExpiringQuotaReminder,
   LocalLLMProbeResult,
   NativeSignals,
   PolicyHistoryEntry,
@@ -67,30 +65,15 @@ const sampleBaseline: BaselineMatrix = {
   ],
 };
 
-const sampleExpiring: ExpiringQuotaReminder[] = [
-  {
-    entitlement_id: "ent-1",
-    provider: "demo-provider",
-    product: "api-credits",
-    quota_pool_id: "pool-dec",
-    remaining_units: null,
-    unit_name: "credits",
-    expires_at: "2026-12-30T00:00:00Z",
-    remaining_time: 72 * 3600 * 1_000_000_000,
-    never_auto_consume: true,
-    message: "demo-provider / api-credits（池 pool-dec）即将到期，实时余额未知；仅作提醒，不会自动消耗。",
-  },
-];
-
 const initialHistory: PolicyHistoryEntry[] = [
   {
     id: "ph-1",
-    policy_id: "policy-project:qinghe",
-    scope: "project:qinghe",
+    policy_id: "policy-personal",
+    scope: "personal",
     version: 1,
     policy: {
-      id: "policy-project:qinghe",
-      scope: "project:qinghe",
+      id: "policy-personal",
+      scope: "personal",
       version: 1,
       allow_upload: false,
       allow_paid_call: false,
@@ -107,12 +90,12 @@ const initialHistory: PolicyHistoryEntry[] = [
   },
   {
     id: "ph-2",
-    policy_id: "policy-project:qinghe",
-    scope: "project:qinghe",
+    policy_id: "policy-personal",
+    scope: "personal",
     version: 2,
     policy: {
-      id: "policy-project:qinghe",
-      scope: "project:qinghe",
+      id: "policy-personal",
+      scope: "personal",
       version: 2,
       allow_upload: true,
       allow_paid_call: false,
@@ -136,17 +119,16 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe("SystemView and SectView M3 integrations", () => {
+describe("SystemView desktop integrations", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("renders native signals, baseline matrix real_device_pending badges, and never_auto_consume reminders", async () => {
+  it("renders native signals, baseline matrix real_device_pending badges, without subscription management", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.includes("/api/governor/native")) return jsonResponse(sampleNative);
       if (url.includes("/api/device/baseline")) return jsonResponse(sampleBaseline);
-      if (url.includes("/api/sect/expiring")) return jsonResponse(sampleExpiring);
       if (url.includes("/api/policy/history")) return jsonResponse(initialHistory);
       return jsonResponse({}, 404);
     });
@@ -175,10 +157,7 @@ describe("SystemView and SectView M3 integrations", () => {
     expect(screen.getByText(/零虚构指标/)).toBeInTheDocument();
     expect(screen.getAllByText("待真机实测").length).toBeGreaterThanOrEqual(6);
 
-    // Expiring quota reminders always display 绝不自动消耗 and unknown balance honestly
-    expect(screen.getAllByText("绝不自动消耗").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText(/未知（不虚构余额）/)).toBeInTheDocument();
-
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/sect"))).toBe(false);
     expect(fetchMock).toHaveBeenCalled();
   });
 
@@ -199,7 +178,6 @@ describe("SystemView and SectView M3 integrations", () => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.includes("/api/governor/native")) return jsonResponse(sampleNative);
       if (url.includes("/api/device/baseline")) return jsonResponse(sampleBaseline);
-      if (url.includes("/api/sect/expiring")) return jsonResponse([]);
       if (url.includes("/api/policy/history")) {
         historyCalls += 1;
         return jsonResponse(historyCalls === 1 ? initialHistory : [...initialHistory, rolledBackEntry]);
@@ -234,7 +212,7 @@ describe("SystemView and SectView M3 integrations", () => {
     const rollbackCall = fetchMock.mock.calls.find(([u]) => String(u).includes("/api/policy/rollback"));
     expect(rollbackCall).toBeDefined();
     expect(JSON.parse(String(rollbackCall?.[1]?.body))).toEqual({
-      scope: "project:qinghe",
+      scope: "personal",
       target_version: 1,
       reason: "撤销外发权限",
     });
@@ -277,20 +255,5 @@ describe("SystemView and SectView M3 integrations", () => {
     });
     expect(screen.getByText(/rejected_non_local/)).toBeInTheDocument();
     expect(screen.getByText(/cloud\/proxy marker/)).toBeInTheDocument();
-  });
-
-  it("renders concise expiring-quota banner in SectView with never_auto_consume notice", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/sect/expiring")) return jsonResponse(sampleExpiring);
-      return jsonResponse({}, 404);
-    });
-
-    render(<SectView entitlements={[]} />);
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("快过期额度提醒")).toBeInTheDocument();
-    });
-    expect(screen.getByText("绝不自动消耗")).toBeInTheDocument();
   });
 });

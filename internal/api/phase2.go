@@ -18,7 +18,7 @@ func (s *Server) handleConsolidateMemory(w http.ResponseWriter, r *http.Request)
 	}
 	_ = readJSON(r, &body)
 	if body.Scope == "" {
-		body.Scope = "project:qinghe"
+		body.Scope = "personal"
 	}
 	rep, err := s.mem.Consolidate(r.Context(), body.Scope, memory.ConsolidateOptions{
 		ProposeProcedural: body.ProposeProcedural,
@@ -46,9 +46,13 @@ func (s *Server) handleSelectMCPTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Scope == "" {
-		body.Scope = "project:qinghe"
+		body.Scope = "personal"
 	}
-	pols, _ := s.store.ListPolicies(r.Context(), string(core.ScopePersonal), body.Scope)
+	pols, err := s.store.ListPolicies(r.Context(), string(core.ScopePersonal), body.Scope)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	eff := policy.ResolveEffectivePolicy(pols)
 	sel := s.mcpCat.SelectToolsForStep(body.Scope, body.Query, body.GrantedActions, eff)
 	writeJSON(w, http.StatusOK, sel)
@@ -85,11 +89,7 @@ func (s *Server) handleListEvalCases(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if len(cases) == 0 {
-		_ = s.evalH.SeedDefaultCases(r.Context())
-		cases, _ = s.evalH.ListCases(r.Context())
-	}
-	writeJSON(w, http.StatusOK, cases)
+	writeJSON(w, http.StatusOK, jsonArray(cases))
 }
 
 func (s *Server) handleRunEval(w http.ResponseWriter, r *http.Request) {

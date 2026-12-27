@@ -1,37 +1,60 @@
 import { useState } from "react";
-import { formatCents, taskStatusLabel } from "../api/client";
+import { taskStatusLabel } from "../api/client";
 import type { TaskDetail } from "../types/linyan";
-import { LargeTextPreview } from "./LargeTextPreview";
+import { BatchDraftEditor } from "./BatchDraftEditor";
+import { DraftResult } from "./DraftResult";
+import { ExternalTaskControl, ReconcileAction } from "./ExternalTaskControl";
 import { boundedError } from "./PathField";
 
 interface TaskWorkbenchProps {
   detail: TaskDetail;
   onBack: () => void;
+  onRefresh: () => Promise<void>;
+  externalSettingsRevision?: string;
   onRunLocalSources?: (taskId: string) => Promise<void>;
   onPause: (id: string) => Promise<void>;
   onCancel: (id: string) => Promise<void>;
-  onRevise: (id: string, goal: string) => Promise<void>;
+  onRevise: (id: string, goal: string, localOnly: boolean) => Promise<void>;
   onCorrection: (
     taskId: string,
     payload: { episode_text: string; rule_text: string; promote_to_rule: boolean; no_record?: boolean; artifact_id?: string }
   ) => Promise<void>;
 }
 
-export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCancel, onRevise, onCorrection }: TaskWorkbenchProps) {
+export function TaskWorkbench({ detail, onBack, onRefresh, externalSettingsRevision, onRunLocalSources, onPause, onCancel, onRevise, onCorrection }: TaskWorkbenchProps) {
   const { task, runs, artifacts, evidences, actions, grants, waiting } = detail;
   const localSources = task.metadata?.local_sources ?? [];
-  const latestRun = runs[0];
-  const latestArt = artifacts[0];
-  const latestEv = evidences[0];
-  const reviewGrant = grants.find((g) => g.role === "reviewer");
-  const authorGrant = grants.find((g) => g.role === "author");
+  const [selectedArtifactId, setSelectedArtifactId] = useState("");
+  const artifact = artifacts.find((entry) => entry.id === selectedArtifactId) ?? artifacts[0];
+  const relatedReviews = artifact ? evidences.filter((evidence) => evidence.artifact_id === artifact.id) : [];
+  const exactReview = artifact ? relatedReviews.find((evidence) => evidence.artifact_version === artifact.version &&
+    evidence.artifact_content_sha256 === artifact.content_sha256) : undefined;
+  const legacyReview = relatedReviews.find((evidence) => evidence.artifact_version == null && !evidence.artifact_content_sha256);
+  const unverifiedEdit = artifact && detail.unverified_artifact_ids?.includes(artifact.id) && !exactReview;
+  const currentReview = exactReview ?? (unverifiedEdit ? undefined : legacyReview);
+  const reviewed = currentReview ?? relatedReviews[0];
+  const historicalReview = Boolean(reviewed && !currentReview);
+  const currentRun = artifact ? runs.find((run) => run.id === artifact.run_id) : runs[0];
+  const reviewGrant = grants.find((grant) => grant.role === "reviewer" && grant.run_id === currentRun?.id);
+  const authorGrant = grants.find((grant) => grant.role === "author" && grant.run_id === currentRun?.id);
+  const adopted = artifact && detail.adoptions?.some((pin) => pin.artifact_id === artifact.id &&
+    pin.version === artifact.version && pin.content_sha256 === artifact.content_sha256);
 
   const [reviseText, setReviseText] = useState("");
+  const [forceLocal, setForceLocal] = useState(false);
+  const blocksSending = /别发|不要发|不发送|禁止发|不外发|不要分享|发送取消/i.test(reviseText);
   const [corrText, setCorrText] = useState("");
   const [promote, setPromote] = useState(false);
   const [notice, setNotice] = useState("");
+  const unknownActions = actions.filter((action) => action.state === "unknown");
+  const canResume = task.status === "paused" && (task.local_only || task.budget_cap_cents === 0) && localSources.length === 0;
+  const canReadSources = task.status !== "cancelled" && task.status !== "running" && localSources.length > 0;
+  const canUseExternal = externalSettingsRevision && !task.local_only && task.budget_cap_cents > 0 &&
+    (task.status === "pending" || task.status === "paused" || task.status === "failed") && !unknownActions.length;
   const [runningSources, setRunningSources] = useState(false);
   const [sourceError, setSourceError] = useState("");
+  const [revising, setRevising] = useState(false);
+  const [reviseError, setReviseError] = useState("");
 
   async function rerunSources() {
     if (!onRunLocalSources) return;
@@ -40,17 +63,28 @@ export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCa
     try {
       await onRunLocalSources(task.id);
     } catch (cause) {
-      setSourceError(boundedError(cause, "无法重新读取此任务的本地来源。"));
+      setSourceError(boundedError(cause, canResume ? "无法继续执行此任务。" : "无法重新读取此任务的本地来源。"));
     } finally {
       setRunningSources(false);
     }
   }
 
   const handleRevise = async () => {
-    if (!reviseText.trim()) return;
-    await onRevise(task.id, reviseText.trim());
-    setReviseText("");
-    setNotice("已更新任务修订版本，并使旧版本未提交动作失效。");
+    const nextGoal = reviseText.trim();
+    if (!nextGoal && !forceLocal) return;
+    setRevising(true);
+    setReviseError("");
+    setNotice("");
+    try {
+      await onRevise(task.id, nextGoal || task.goal, task.local_only || forceLocal || blocksSending);
+      setReviseText("");
+      setForceLocal(false);
+      setNotice(nextGoal ? "新目标已保存，旧修订中尚未提交的动作已失效。" : "已改为仅本机处理，旧修订中尚未提交的动作已失效。");
+    } catch (cause) {
+      setReviseError(boundedError(cause, "无法修改任务目标。"));
+    } finally {
+      setRevising(false);
+    }
   };
 
   const handleSaveCorrection = async (noRecord = false) => {
@@ -60,7 +94,7 @@ export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCa
       rule_text: corrText.trim(),
       promote_to_rule: !noRecord && promote,
       no_record: noRecord,
-      artifact_id: latestArt?.id,
+      artifact_id: artifact?.id,
     });
     setCorrText("");
     setNotice(
@@ -77,7 +111,7 @@ export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCa
       <div className="row">
         <div className="row-left">
           <button type="button" className="btn" onClick={onBack}>
-            ← 返回主页
+            返回对话
           </button>
           <h2>{task.title}</h2>
           <span className={`chip ${task.status === "waiting_user" ? "warn" : task.status === "cancelled" ? "danger" : ""}`}>
@@ -85,9 +119,9 @@ export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCa
           </span>
         </div>
         <div className="row-left">
-          {onRunLocalSources && localSources.length > 0 && task.status !== "cancelled" && (
+          {onRunLocalSources && (canReadSources || canResume) && (
             <button type="button" className="btn" disabled={runningSources} onClick={() => void rerunSources()}>
-              {runningSources ? "读取中…" : "重新读取本地来源"}
+              {canResume ? (runningSources ? "继续中…" : "继续执行") : (runningSources ? "读取中…" : "重新读取本地来源")}
             </button>
           )}
           {task.status !== "cancelled" && task.status !== "paused" && (
@@ -106,113 +140,85 @@ export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCa
       {notice && <div className="alert">{notice}</div>}
       {sourceError && <div className="alert danger" role="alert">{sourceError}</div>}
 
-      <section className="card">
-        <div className="row" style={{ marginBottom: 12 }}>
-          <span className="mono">任务契约与执行路径</span>
-          <span className="muted">
-            范围：{task.scope} · 修订 v{task.revision} · 预算上限：{formatCents(task.budget_cap_cents)} ·{" "}
-            {task.local_only ? "仅本机" : "允许按授权外发"}
-          </span>
+      {canUseExternal && <ExternalTaskControl key={`${task.revision}:${externalSettingsRevision}`} task={task} settingsRevision={externalSettingsRevision} onRefresh={onRefresh} />}
+      <section className="card stack">
+        <div className="row">
+          <h3>任务结果{artifact ? ` · v${artifact.version}` : ""}</h3>
+          {artifacts.length > 1 && (
+            <label className="row-left">
+              草稿
+              <select className="field-select" value={artifact?.id} onChange={(event) => setSelectedArtifactId(event.target.value)}>
+                {artifacts.map((entry) => <option key={entry.id} value={entry.id}>{entry.title} · v{entry.version}</option>)}
+              </select>
+            </label>
+          )}
         </div>
-        {localSources.length > 0 && (
-          <ul aria-label="本地来源" style={{ overflowWrap: "anywhere" }}>
-            {localSources.map(({ kind, path }) => <li key={`${kind}:${path}`}>{kind === "git" ? "Git" : "文件夹"} · {path}</li>)}
-          </ul>
-        )}
-        <div className="grid-3">
-          <div className="alert">
-            <strong>执行器与花费</strong>
-            <div style={{ marginTop: 4 }}>
-              {latestRun ? `${latestRun.executor_id}（第 ${latestRun.epoch} 次尝试）` : "尚未运行"}
-              <div>{latestRun?.engine_id === "configured-external" ? "预计调用费用" : "实付成本"}：{formatCents(latestRun?.cost_cents ?? 0)}</div>
-            </div>
-          </div>
-          <div className={`alert ${latestEv?.verdict === "fail" ? "danger" : latestEv?.verdict === "warn" ? "warn" : ""}`}>
-            <strong>独立盲审结论</strong>
-            <div style={{ marginTop: 4 }}>
-              {latestEv
-                ? `${latestEv.verdict === "pass" ? "通过" : latestEv.verdict === "warn" ? "待确认项" : "阻断（证据不足或违规）"}`
-                : "尚无盲审记录"}
-              <div>{latestEv?.independent_review ? "✓ 已隔离作者自述" : "自检"}</div>
-            </div>
-          </div>
-          <div className="alert">
-            <strong>上下文开销</strong>
-            <div style={{ marginTop: 4 }}>
-              路由：{latestRun?.context_stats.routing_bytes ?? 0} B · 摘要：{latestRun?.context_stats.skill_meta_bytes ?? 0} B
-              <div>
-                正文：{latestRun?.context_stats.skill_body_bytes ?? 0} B · 工具参数：{latestRun?.context_stats.tool_schema_bytes ?? 0} B
-              </div>
-            </div>
-          </div>
-        </div>
+        {artifact ? (
+          <>
+            {unverifiedEdit && <p className="alert warn">正文已修改，当前草稿尚未核验。</p>}
+            <DraftResult key={artifact.id} task={task} artifact={artifact} adopted={Boolean(adopted)} onRefresh={onRefresh} />
+            <BatchDraftEditor task={task} artifacts={artifacts} onRefresh={onRefresh} />
+          </>
+        ) : <p className="muted">尚无草稿。</p>}
       </section>
 
-      <div className="grid-2">
-        <section className="card stack">
-          <div className="row">
-            <h3>交付产物（v{latestArt?.version ?? 0}）</h3>
-            {latestArt && <span className="muted" style={{ fontSize: 12 }}>SHA-256: {latestArt.content_sha256.slice(0, 12)}…</span>}
-          </div>
-          <LargeTextPreview text={latestArt?.content ?? ""} emptyText="暂无产物" ariaLabel="交付产物预览" />
-          {latestArt?.sources && latestArt.sources.length > 0 && (
-            <div className="muted">来源引用：{latestArt.sources.join("、")}</div>
-          )}
-        </section>
-
-        <section className="card stack">
-          <h3>盲审边界与证据明细</h3>
-          <div className="grid-2" style={{ gap: 10 }}>
-            <div style={{ background: "var(--green-soft)", borderRadius: 10, padding: 12 }}>
-              <strong style={{ fontSize: 13 }}>复核者可见</strong>
-              <p className="muted" style={{ marginTop: 4 }}>
-                原始要求、只读产物、原始证据与提交。授权动作：{reviewGrant?.allowed_actions?.join(", ") || "只读"}
+      <details className="advanced card">
+        <summary>{historicalReview ? "历史核验记录" : "核验与待确认项"}{reviewed ? `（${reviewed.unverified_items?.length ?? 0} 项待确认）` : ""}</summary>
+        <div className="stack">
+          {reviewed ? (
+            <>
+              <p className={`alert ${reviewed.verdict === "pass" ? "" : reviewed.verdict === "fail" ? "danger" : "warn"}`}>
+                {reviewed.independent_review ? "独立核验" : "自检"} · {reviewed.verdict === "pass" ? "通过" : reviewed.verdict === "warn" ? "有待确认项" : "核验未通过"}
               </p>
-            </div>
-            <div style={{ background: "var(--warn-bg)", borderRadius: 10, padding: 12 }}>
-              <strong style={{ fontSize: 13, color: "var(--warn-ink)" }}>本次不提供（隔离）</strong>
-              <p style={{ fontSize: 13, color: "var(--warn-ink)", marginTop: 4 }}>
-                其他客户资料、起草人自述与对话。作者禁用：{authorGrant?.denied_actions?.join(", ") || "send_email, publish, pay"}
-              </p>
-            </div>
-          </div>
-
-          {latestEv?.findings && latestEv.findings.length > 0 ? (
-            <div className="stack" style={{ gap: 8 }}>
-              {latestEv.findings.map((f, idx) => (
-                <div key={idx} className={`alert ${f.severity === "error" ? "danger" : "warn"}`}>
-                  <strong>{f.code}</strong>：{f.message}
-                  {f.recommendation && <div style={{ fontSize: 13 }}>建议：{f.recommendation}</div>}
+              {(reviewed.findings ?? []).map((finding, index) => (
+                <div key={index} className={`alert ${finding.severity === "error" ? "danger" : finding.severity === "warn" ? "warn" : ""}`}>
+                  <strong>{finding.message}</strong>
+                  {finding.snippet && <blockquote>{finding.snippet}</blockquote>}
+                  {finding.recommendation && <p>{finding.recommendation}</p>}
                 </div>
               ))}
-            </div>
-          ) : (
-            <div className="alert">未发现证据缺项或内部代号泄漏。</div>
-          )}
+              {!!reviewed.unverified_items?.length && <ul>{reviewed.unverified_items.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+              {!!reviewed.observations?.length && <ul>{reviewed.observations.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+            </>
+          ) : <p className="muted">此稿尚无核验记录。</p>}
+        </div>
+      </details>
 
-          {latestEv?.observations && (
-            <ul style={{ margin: 0, paddingLeft: 18, color: "var(--muted)", fontSize: 13.5 }}>
-              {latestEv.observations.map((o, i) => (
-                <li key={i}>{o}</li>
-              ))}
+      <details className="advanced card">
+        <summary>执行与授权</summary>
+        <div className="stack">
+          <p>范围 {task.scope} · 修订 v{task.revision} · {task.local_only ? "仅本机" : "外部操作需授权"}</p>
+          <p>{currentRun ? `${currentRun.executor_id}（第 ${currentRun.epoch} 次尝试）` : "尚未运行"}</p>
+          {!!localSources.length && (
+            <ul className="draft-sources" aria-label="本地来源">
+              {localSources.map(({ kind, path }) => <li key={`${kind}:${path}`}>{kind === "git" ? "Git" : "文件夹"} · {path}</li>)}
             </ul>
           )}
-        </section>
-      </div>
+          {reviewGrant && <p>核验授权 {reviewGrant.allowed_actions?.join("、") || "只读"}</p>}
+          {!!authorGrant?.denied_actions?.length && <p>起草禁用动作 {authorGrant.denied_actions.join("、")}</p>}
+        </div>
+      </details>
 
       <div className="grid-2">
         <section className="card stack">
-          <h3>中途改口 / 修正与记忆</h3>
+          <h3>补充要求与记忆</h3>
           <div className="stack" style={{ gap: 8 }}>
             <input
               className="field-input"
-              placeholder="例如：别发，先留本地草稿（会立即递增修订号并作废旧待发动作）"
+              aria-label="修改任务目标"
+              placeholder="例如：别发，先留本地草稿"
+              disabled={revising || task.status === "cancelled"}
               value={reviseText}
               onChange={(e) => setReviseText(e.target.value)}
             />
-            <button type="button" className="btn" onClick={handleRevise} disabled={!reviseText.trim()}>
-              提交修订并作废旧待办动作
+            {!task.local_only && <label className="toggle">
+              <input type="checkbox" checked={forceLocal || blocksSending} disabled={revising || blocksSending || task.status === "cancelled"} onChange={(event) => setForceLocal(event.target.checked)} />
+              改为仅本机处理
+            </label>}
+            <button type="button" className="btn" onClick={() => void handleRevise()} disabled={revising || task.status === "cancelled" || (!reviseText.trim() && !forceLocal)}>
+              {forceLocal && !reviseText.trim() ? "改为仅本机并撤销旧授权" : "保存目标并撤销旧授权"}
             </button>
+            {reviseError && <p role="alert" className="alert danger">{reviseError}</p>}
           </div>
           <hr style={{ border: 0, borderTop: "1px solid var(--line)", margin: "6px 0" }} />
           <div className="stack" style={{ gap: 8 }}>
@@ -238,7 +244,7 @@ export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCa
         </section>
 
         <section className="card stack">
-          <h3>操作回执账本（幂等防重放）</h3>
+          <h3>操作记录</h3>
           {actions.length === 0 && waiting.length === 0 ? (
             <p className="muted">本次任务未触发任何外部提交动作。</p>
           ) : (
@@ -257,7 +263,7 @@ export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCa
                     <td>
                       <code>{a.id}</code>
                     </td>
-                    <td>{a.operation}</td>
+                    <td>{a.operation}{a.external_receipt && <div className="draft-sources">回执 {a.external_receipt}</div>}</td>
                     <td>
                       <span className={`chip ${a.state === "unknown" ? "warn" : a.state === "invalidated" ? "danger" : ""}`}>
                         {a.state}
@@ -269,6 +275,7 @@ export function TaskWorkbench({ detail, onBack, onRunLocalSources, onPause, onCa
               </tbody>
             </table>
           )}
+          {unknownActions.map((action) => <ReconcileAction key={action.id} taskId={task.id} action={action} onRefresh={onRefresh} />)}
         </section>
       </div>
     </div>

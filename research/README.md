@@ -30,18 +30,17 @@ flowchart LR
 | `README.md` | active | 隔离边界政策、实验范围与复现指令 |
 | `router_eval.py` | offline synthetic benchmark | 仅使用 Python 3 标准库的轻量路由离线对照基准 |
 | `lora_experiment_spec.json` | `protocol_only_not_run` | 可选开放权重 LoRA 风格适配器离线评估协议（默认关闭） |
-| `theta_experiment_spec.json` | `protocol_only_not_run` | Theta 潜空间自编码器离线对照协议（默认关闭） |
 | `test_research.py` | active | 纯标准库 `unittest` 单元测试套件 |
 
 ## 实验范围与诚实边界
 
 ### 1. 轻量路由离线基准（`router_eval.py`）
 
-对比三组路由实现（与主脑 `internal/learning` 的 CPU 线性排序哲学对齐）：
+对比确定性规则与线性排序在相同任务上的命中率。
 
 - `rule_baseline`：确定性规则权重打分基线（关键词、作用域、历史采纳/返工、覆写偏好与延迟惩罚）。
 - `linear_sgd_router`：纯 Python L2 正则化在线/批量线性分类器（仅在时间切分训练集上拟合）。
-- `random_latent_baseline`：对照模拟器，用于建模约 `2x` 压缩率下的编码-解码重建失真与额外计算开销，在信任任何潜空间优化器之前提供诚实的对照下界。
+
 
 > [!NOTE]
 > `router_eval.py` 当前使用**合成且已脱敏的中文/结构化任务样本**验证评测流水线、泄露防护与晋级门禁逻辑。合成基准通过不代表已对真实用户任务完成生产验收。
@@ -50,19 +49,7 @@ flowchart LR
 
 - 仅定义离线评估规范（`status: "protocol_only_not_run"`），本仓库**未执行训练**，也**不提交任何权重文件**。
 - 强制要求：`enabled_by_default: false`、`requires_explicit_consent: true`、`deidentified_only: true`、`no_credentials_or_identity_facts: true`。
-- 不允许将「记忆（FluxMem）」「宗门（Sect）」中的凭证、身份事实或未脱敏对话作为训练素材。
-
-### 3. Theta 潜空间自编码器离线对照协议（`theta_experiment_spec.json`）
-
-- 参考检查点标识：`weightspacelabs/theta-200M`（仅作为协议声明字段，客户端**绝不自动下载**）。
-- 状态：`status: "protocol_only_not_run"`，`enabled_by_default: false`，`desktop_dependency: false`。
-- 协议设计为在匹配的轻量神经路由器上，以固定时间/内存预算公平对照：
-  - 标准 Adam 优化基线（`standard_adam`）
-  - 潜空间权重优化方案（`theta_latent_space`）
-  - 确定性规则基线与 CPU 线性分类器对照组
-
-> [!IMPORTANT]
-> **Theta 经验边界说明**：根据公开文献与工程边界假设，约 **2× 压缩比** 的潜空间自编码重建通常会引入可观测的权重质量下降。因此，潜空间方法**不能替代用户的确定性规则、作用域权限边界或高可靠性 API 模型**。本仓库当前**未运行、未宣称且未交付**任何 Theta 训练结果或运行依赖。
+- 不允许将本机工作区中的凭证、身份事实或未脱敏对话作为训练素材。
 
 ## 复现与测试
 

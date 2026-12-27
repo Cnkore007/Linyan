@@ -103,7 +103,7 @@ func (s *Service) Consolidate(ctx context.Context, scope string, opts Consolidat
 			}
 			continue
 		}
-		if n.Kind != core.MemorySemantic || !n.Confirmed {
+		if n.Kind != core.MemorySemantic || !n.Confirmed || isExplicitRule(n) {
 			continue
 		}
 		norm := normalizeMemoryText(n.Text)

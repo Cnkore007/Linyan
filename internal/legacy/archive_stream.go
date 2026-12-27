@@ -231,7 +231,8 @@ func verifyArchiveFile(ctx context.Context, file *os.File, size int64, passphras
 			return Manifest{}, nil, errors.New("legacy: old archive exceeds file size budget")
 		}
 		var source io.ReaderAt = file
-		if bytes.HasPrefix(header, encMagic) {
+		wrapped := bytes.HasPrefix(header, encMagic)
+		if wrapped {
 			raw, err := io.ReadAll(io.LimitReader(input, maxLegacyArchiveBytes+1))
 			if err != nil {
 				return Manifest{}, nil, err
@@ -246,7 +247,9 @@ func verifyArchiveFile(ctx context.Context, file *os.File, size int64, passphras
 			source = bytes.NewReader(payload)
 			size = int64(len(payload))
 		}
-		return verifyLegacyZIP(ctx, source, size)
+		manifest, files, err := verifyLegacyZIP(ctx, source, size)
+		manifest.Encrypted = wrapped
+		return manifest, files, err
 	}
 }
 

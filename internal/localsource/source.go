@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	maxSources = 4
-	maxDepth   = 5
-	maxEntries = 4096
-	maxFiles   = 16
-	maxExcerpt = 1000
+	maxSources      = 4
+	maxDepth        = 5
+	maxEntries      = 4096
+	maxFiles        = 16
+	maxExcerpt      = 1000
+	maxEvidenceFile = 16 << 10
 )
 
 // Selection is an explicit task input. Paths are never inferred from prompts.
@@ -203,13 +204,21 @@ func readFolder(ctx context.Context, dir *os.File, relative string, depth int, r
 		if err != nil {
 			continue
 		}
-		data, err := io.ReadAll(io.LimitReader(file, maxExcerpt+1))
+		structured := IsWeeklyEvidenceFile(name)
+		limit := maxExcerpt
+		if structured {
+			limit = maxEvidenceFile
+		}
+		data, err := io.ReadAll(io.LimitReader(file, int64(limit+1)))
 		file.Close()
 		if err != nil || strings.IndexByte(string(data), 0) >= 0 {
 			continue
 		}
-		if len(data) > maxExcerpt {
+		if len(data) > limit {
 			snapshot.Limited = true
+			if structured {
+				continue
+			}
 			data = data[:maxExcerpt]
 			for len(data) > 0 && !utf8.Valid(data) && !utf8.RuneStart(data[len(data)-1]) {
 				data = data[:len(data)-1]
@@ -218,7 +227,11 @@ func readFolder(ctx context.Context, dir *os.File, relative string, depth int, r
 				data = data[:len(data)-1]
 			}
 		}
-		if text := cleanText(string(data), maxExcerpt); utf8.Valid(data) && text != "" {
+		text := strings.TrimSpace(string(data))
+		if !structured {
+			text = cleanText(text, maxExcerpt)
+		}
+		if utf8.Valid(data) && text != "" {
 			ref := snapshot.Reference + "/" + cleanText(filepath.ToSlash(rel), 512)
 			snapshot.Entries = append(snapshot.Entries, Entry{Reference: ref, Text: text})
 		}
@@ -227,12 +240,25 @@ func readFolder(ctx context.Context, dir *os.File, relative string, depth int, r
 }
 
 func isTextFile(name string) bool {
+	if IsWeeklyEvidenceFile(name) {
+		return true
+	}
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".md", ".txt", ".csv", ".tsv", ".rst", ".log":
 		return true
 	default:
 		return false
 	}
+}
+
+const (
+	WeeklyChangeSuffix  = ".linyan-change.json"
+	WeeklyReleaseSuffix = ".linyan-release.json"
+)
+
+// IsWeeklyEvidenceFile identifies structured change and release records.
+func IsWeeklyEvidenceFile(name string) bool {
+	return strings.HasSuffix(name, WeeklyChangeSuffix) || strings.HasSuffix(name, WeeklyReleaseSuffix)
 }
 
 func cleanText(text string, limit int) string {

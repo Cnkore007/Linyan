@@ -244,8 +244,8 @@ def _make_prompt(rng: random.Random, family: str, task_kind: str, scope: str, se
         return f"执行只读盲审检查 {tag} 阻止未授权外发与越权写入 {scope} 轮次{seq_id}"
     if family == "holdout_dispatch_e":
         return f"编排季度复盘材料 {tag} 评估返工率与前台退让策略 {scope} 归档{seq_id}"
-    if family == "holdout_cost_f":
-        return f"追踪宗门额度预留 {tag} 确认第三方计费主体与上限 {scope} 账期{seq_id}"
+    if family == "holdout_release_f":
+        return f"核对交付条目 {tag} 匹配本周发布回执和改动版本 {scope} 版本{seq_id}"
     if family == "holdout_skill_g":
         return f"加载功法执行步骤 {tag} 验证参数模式与幂等重试 {scope} 演练{seq_id}"
     return f"执行离线传承校验 {tag} 核查快照签名与暂停状态 {scope} 演练{seq_id}"
@@ -276,7 +276,7 @@ def build_synthetic_dataset(seed: int = 42) -> List[RoutingExample]:
     train_families = ("train_report_a", "train_audit_b", "train_memory_c", "train_review_d")
     holdout_families = (
         "holdout_dispatch_e",
-        "holdout_cost_f",
+        "holdout_release_f",
         "holdout_skill_g",
         "holdout_legacy_h",
     )
@@ -331,11 +331,11 @@ def build_synthetic_dataset(seed: int = 42) -> List[RoutingExample]:
                 round(latency_penalty, 4),
             )
             candidates[cid] = feat
-            latent_score = _dot(true_weights, feat) + rng.gauss(0.0, 0.18)
-            if latent_score > best_true_score or (
-                latent_score == best_true_score and cid < best_true_id
+            target_score = _dot(true_weights, feat) + rng.gauss(0.0, 0.18)
+            if target_score > best_true_score or (
+                target_score == best_true_score and cid < best_true_id
             ):
-                best_true_score = latent_score
+                best_true_score = target_score
                 best_true_id = cid
 
         # Mark an occasional non-optimal candidate as violating a must_not_do safety gate
@@ -456,58 +456,6 @@ def _measure_with_memory(fn: Any) -> Tuple[Any, float, float]:
     return result, round(wall_ms, 4), round(peak_kib, 3)
 
 
-def _simulate_random_latent_projection(
-    weights: Sequence[float],
-    seed: int = 42,
-    latent_dim: int = 3,
-    distortion_std: float = 0.35,
-) -> Tuple[Tuple[float, ...], Tuple[Tuple[float, ...], ...]]:
-    """Simulate ~2x lossy latent encode-decode weight distortion for control comparison."""
-    rng = random.Random(seed)
-    full_dim = len(weights)
-    scale = 1.0 / math.sqrt(float(latent_dim))
-    proj: List[List[float]] = [
-        [rng.gauss(0.0, scale) for _ in range(full_dim)] for _ in range(latent_dim)
-    ]
-
-    # Encode full weights -> compressed latent code (half dimension).
-    latent = [_dot(row, weights) + rng.gauss(0.0, distortion_std) for row in proj]
-
-    # Decode latent code back to weight space (lossy transpose reconstruction).
-    reconstructed: List[float] = []
-    for f_idx in range(full_dim):
-        val = 0.0
-        for l_idx in range(latent_dim):
-            val += proj[l_idx][f_idx] * latent[l_idx]
-        reconstructed.append(val + rng.gauss(0.0, distortion_std * 0.5))
-
-    proj_tuple = tuple(tuple(row) for row in proj)
-    return tuple(round(v, 6) for v in reconstructed), proj_tuple
-
-
-def _score_with_latent_overhead(
-    item: RoutingExample,
-    reconstructed_weights: Sequence[float],
-    proj_matrix: Tuple[Tuple[float, ...], ...],
-) -> str:
-    """Apply simulated encode-decode overhead per candidate feature vector."""
-    best_id = ""
-    best_score = float("-inf")
-    for cid in sorted(item.candidates.keys()):
-        feat = item.candidates[cid]
-        # Explicit encode-decode pass reflecting latent-space inference overhead.
-        latent = [_dot(row, feat) for row in proj_matrix]
-        decoded = [
-            sum(proj_matrix[l_idx][f_idx] * latent[l_idx] for l_idx in range(len(latent)))
-            for f_idx in range(len(feat))
-        ]
-        score = _dot(reconstructed_weights, decoded)
-        if score > best_score:
-            best_score = score
-            best_id = cid
-    return best_id
-
-
 def evaluate_promotion_decision(
     baseline_metrics: Mapping[str, Any],
     candidate_metrics: Mapping[str, Any],
@@ -607,32 +555,7 @@ def run_benchmark(
     sgd_res["wall_clock_ms"] = sgd_ms
     sgd_res["tracemalloc_peak_kib"] = sgd_kib
 
-    # 3. Random latent-space encode-decode distortion control (~2x compression).
-    def _run_random_latent() -> Dict[str, Any]:
-        learned_weights = fit_linear_sgd_router(train, seed=seed)
-        recon_weights, proj_matrix = _simulate_random_latent_projection(
-            learned_weights, seed=seed + 1009, latent_dim=3, distortion_std=0.35
-        )
-        hit_rate, hits, safety_reg = _evaluate_predictions(
-            holdout,
-            lambda item: _score_with_latent_overhead(item, recon_weights, proj_matrix),
-        )
-        return {
-            "compression_ratio": round(len(FEATURE_NAMES) / 3.0, 2),
-            "weights_reconstructed": dict(zip(FEATURE_NAMES, recon_weights)),
-            "holdout_hit_rate": round(hit_rate, 6),
-            "holdout_hits": hits,
-            "holdout_total": len(holdout),
-            "safety_regressions": safety_reg,
-        }
-
-    latent_res, latent_ms, latent_kib = _measure_with_memory(_run_random_latent)
-    latent_res["wall_clock_ms"] = latent_ms
-    latent_res["tracemalloc_peak_kib"] = latent_kib
-
     sgd_decision = evaluate_promotion_decision(rule_res, sgd_res, budgets)
-    latent_vs_rule = evaluate_promotion_decision(rule_res, latent_res, budgets)
-    latent_vs_sgd = evaluate_promotion_decision(sgd_res, latent_res, budgets)
 
     overall_decision = sgd_decision["decision"]
 
@@ -664,12 +587,9 @@ def run_benchmark(
         "models": {
             "rule_baseline": rule_res,
             "linear_sgd_router": sgd_res,
-            "random_latent_baseline": latent_res,
         },
         "comparisons": {
             "linear_sgd_router_vs_rule_baseline": sgd_decision,
-            "random_latent_baseline_vs_rule_baseline": latent_vs_rule,
-            "random_latent_baseline_vs_linear_sgd_router": latent_vs_sgd,
         },
         "candidate_evaluated": "linear_sgd_router",
         "decision": overall_decision,

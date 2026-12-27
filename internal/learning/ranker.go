@@ -16,10 +16,15 @@ type Attribution string
 const (
 	AttrQualityOverride  Attribution = "quality_override"
 	AttrAccepted         Attribution = "accepted"
+	AttrVerifiedAdoption Attribution = "verified_adoption"
 	AttrNetworkError     Attribution = "network_error"
 	AttrPermissionDenied Attribution = "permission_denied"
 	AttrQuotaExhausted   Attribution = "quota_exhausted"
 )
+
+func isQualityAttribution(attribution Attribution) bool {
+	return attribution == AttrQualityOverride || attribution == AttrAccepted || attribution == AttrVerifiedAdoption
+}
 
 // Features defines the numeric feature vector scored by the lightweight Go CPU ranker.
 type Features struct {
@@ -135,7 +140,7 @@ func (r *Ranker) ActiveWeights(ctx context.Context) (Weights, string, error) {
 }
 
 // RecordFeedback stores feedback unless NoRecord ("这次不记") is true.
-// Only accepted/quality_override samples influence preference weights; network,
+// Only quality samples influence preference weights. Network,
 // permission, and quota failures are logged separately and NEVER penalize weights.
 func (r *Ranker) RecordFeedback(ctx context.Context, ev FeedbackEvent) error {
 	if ev.NoRecord {
@@ -156,7 +161,7 @@ func (r *Ranker) RecordFeedback(ctx context.Context, ev FeedbackEvent) error {
 	if ev.Reworked {
 		rew = 1
 	}
-	_, err := r.store.DB().ExecContext(ctx, `
+	_, err := r.store.Queries().ExecContext(ctx, `
 		INSERT OR REPLACE INTO routing_feedback(
 			id, task_kind, scope, chosen_id, rejected_id, attribution, accepted, reworked,
 			latency_ms, source_memory_id, features_json, created_at)
@@ -172,8 +177,10 @@ func (r *Ranker) RecordFeedback(ctx context.Context, ev FeedbackEvent) error {
 func (r *Ranker) CandidateOverrideBoost(ctx context.Context, scope, taskKind, candidateID string) (float64, error) {
 	rows, err := r.store.DB().QueryContext(ctx, `
 		SELECT chosen_id, rejected_id, attribution, accepted, reworked
-		FROM routing_feedback WHERE (scope = ? OR scope = 'personal') AND (task_kind = ? OR task_kind = '')`,
-		scope, taskKind,
+		FROM routing_feedback
+		WHERE (attribution = ? AND scope = ? AND task_kind = ?)
+		   OR (attribution <> ? AND (scope = ? OR scope = 'personal') AND (task_kind = ? OR task_kind = ''))`,
+		AttrVerifiedAdoption, scope, taskKind, AttrVerifiedAdoption, scope, taskKind,
 	)
 	if err != nil {
 		return 0, err
@@ -188,7 +195,7 @@ func (r *Ranker) CandidateOverrideBoost(ctx context.Context, scope, taskKind, ca
 			return 0, err
 		}
 		// Never learn preferences from infra/permission/quota failures.
-		if Attribution(attr) != AttrQualityOverride && Attribution(attr) != AttrAccepted {
+		if !isQualityAttribution(Attribution(attr)) {
 			continue
 		}
 		if chosen == candidateID && acc != 0 {
@@ -374,7 +381,7 @@ func (r *Ranker) GetStats(ctx context.Context) (Stats, error) {
 			return Stats{}, err
 		}
 		st.TotalSamples++
-		if Attribution(attr) == AttrQualityOverride || Attribution(attr) == AttrAccepted {
+		if isQualityAttribution(Attribution(attr)) {
 			st.QualitySamples++
 		} else {
 			st.IgnoredInfra++

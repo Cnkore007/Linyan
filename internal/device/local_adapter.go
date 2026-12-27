@@ -3,9 +3,10 @@ package device
 import (
 	"context"
 	"errors"
+	"time"
+
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/runtime"
-	"time"
 )
 
 // LocalModelAdapter invokes an existing loopback model selected by the user.
@@ -15,7 +16,7 @@ type LocalModelAdapter struct {
 
 func NewLocalModelAdapter(cfg LocalRuntimeConfig) *LocalModelAdapter {
 	if cfg.Timeout <= 0 {
-		cfg.Timeout = 60 * time.Second
+		cfg.Timeout = 5 * time.Minute
 	}
 	return &LocalModelAdapter{cfg: cfg}
 }
@@ -52,12 +53,17 @@ func (a *LocalModelAdapter) Execute(ctx context.Context, req core.CapabilityRequ
 		return core.ExecutionReceipt{}, err
 	}
 	start := time.Now()
-	text, err := GenerateLocal(ctx, a.cfg, prompt)
+	text, unfinished, err := generateLocal(ctx, a.cfg, prompt)
 	if err != nil {
 		return core.ExecutionReceipt{}, err
 	}
-	return core.ExecutionReceipt{
+	receipt := core.ExecutionReceipt{
 		Status: "completed", EngineID: a.ID(), ArtifactContent: text,
 		DurationMs: time.Since(start).Milliseconds(),
-	}, nil
+	}
+	if unfinished != "" {
+		receipt.Status = "incomplete"
+		receipt.Observations = []string{unfinished}
+	}
+	return receipt, nil
 }

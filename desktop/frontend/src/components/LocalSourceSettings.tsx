@@ -5,10 +5,11 @@ import { PathField } from "./PathField";
 
 interface LocalSourceSettingsProps {
   sources: LocalSourceSelection[];
+  embedded?: boolean;
   onSave: (sources: LocalSourceSelection[]) => void;
 }
 
-export function LocalSourceSettings({ sources, onSave }: LocalSourceSettingsProps) {
+export function LocalSourceSettings({ sources, onSave, embedded = false }: LocalSourceSettingsProps) {
   const [kind, setKind] = useState<LocalSourceSelection["kind"]>("git");
   const [path, setPath] = useState("");
   const [message, setMessage] = useState("");
@@ -42,10 +43,10 @@ export function LocalSourceSettings({ sources, onSave }: LocalSourceSettingsProp
   }
 
   return (
-    <section className="card stack">
+    <section className={embedded ? "stack local-source-form" : "card stack"}>
       <div>
-        <h2>本机任务来源</h2>
-        <p className="muted">添加 Git 仓库或文件夹后，可在主工作台按任务选择。使用这些来源的任务仅在本机处理。</p>
+        {!embedded && <h2>本机来源</h2>}
+        <p className="muted">添加 Git 仓库或文件夹后，可在对话中按需选择。使用本机来源的任务只在本机处理。</p>
       </div>
       <form className="stack" onSubmit={(event) => { event.preventDefault(); add(); }}>
         <div className="grid-2">

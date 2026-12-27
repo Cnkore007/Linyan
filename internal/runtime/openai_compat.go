@@ -156,7 +156,6 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.Capabili
 		"model":       a.cfg.Model,
 		"messages":    []map[string]string{{"role": "user", "content": prompt}},
 		"temperature": 0,
-		"max_tokens":  1024,
 		"stream":      false,
 	}
 	body, err := json.Marshal(payload)
@@ -184,8 +183,10 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.Capabili
 	}
 
 	var parsed struct {
+		ID      string `json:"id"`
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -202,12 +203,25 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.Capabili
 	if key != "" {
 		text = strings.ReplaceAll(text, key, "[redacted]")
 	}
+	receiptData := map[string]any{}
+	if a.cfg.ID == ConfiguredExternalID && parsed.ID != "" && len(parsed.ID) <= 512 && (key == "" || !strings.Contains(parsed.ID, key)) {
+		receiptData["provider_receipt_id"] = parsed.ID
+	}
+	status := "completed"
+	observations := a.costObservations()
+	switch parsed.Choices[0].FinishReason {
+	case "", "stop", "eos":
+	default:
+		status = "incomplete"
+		observations = append(observations, "模型提前结束，已保留部分草稿供检查。")
+	}
 	return core.ExecutionReceipt{
-		Status:          "completed",
+		Status:          status,
 		EngineID:        a.cfg.ID,
 		ArtifactContent: text,
 		CostCents:       a.cfg.CostPerCallCents,
-		Observations:    a.costObservations(),
+		Observations:    observations,
+		Data:            receiptData,
 		DurationMs:      time.Since(start).Milliseconds(),
 	}, nil
 }

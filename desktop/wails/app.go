@@ -92,7 +92,7 @@ func NewApp(cfg DaemonConfig, tray TrayAdapter, shortcuts ShortcutRegistrar, onA
 			},
 		},
 		baseURL:  "http://" + cfg.LoopbackAddr,
-		lastTray: BuildOfflineTrayMenu("正在启动本机主脑后台"),
+		lastTray: BuildOfflineTrayMenu("正在启动本机后台服务"),
 	}, nil
 }
 
@@ -193,7 +193,7 @@ func (a *App) updateTray(ctx context.Context, method, path string, body io.Reade
 	resp, err := a.daemonRequest(ctx, method, path, body)
 	if err != nil {
 		if ctx.Err() == nil {
-			a.applyTray(BuildOfflineTrayMenu("本机主脑后台未响应"))
+			a.applyTray(BuildOfflineTrayMenu("本机后台服务未响应"))
 		}
 		return err
 	}

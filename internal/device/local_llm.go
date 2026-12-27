@@ -318,7 +318,8 @@ func ProbeLocalRuntime(ctx context.Context, cfg LocalRuntimeConfig) LocalRuntime
 		return probe
 	}
 
-	var localModels []string
+	// A non-nil list distinguishes a successful, possibly empty listing from a failed probe.
+	localModels := make([]string, 0, len(discovered))
 	skippedCloud := 0
 	for _, m := range discovered {
 		if blocked, _ := isCloudOrProxiedModel(m); blocked {
@@ -380,6 +381,9 @@ func parseModelList(runtimeKind string, body []byte) ([]string, error) {
 		if err := json.Unmarshal(body, &payload); err != nil {
 			return nil, fmt.Errorf("invalid ollama tags payload: %w", err)
 		}
+		if payload.Models == nil {
+			return nil, errors.New("missing ollama models array")
+		}
 		out := make([]string, 0, len(payload.Models))
 		for _, m := range payload.Models {
 			if m.RemoteModel != "" || m.RemoteHost != "" {
@@ -403,6 +407,9 @@ func parseModelList(runtimeKind string, body []byte) ([]string, error) {
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("invalid openai-compatible models payload: %w", err)
+	}
+	if payload.Data == nil {
+		return nil, errors.New("missing models data array")
 	}
 	out := make([]string, 0, len(payload.Data))
 	for _, m := range payload.Data {

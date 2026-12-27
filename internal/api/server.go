@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
-	"github.com/Cnkore007/Linyan/internal/demo"
 	"github.com/Cnkore007/Linyan/internal/eval"
 	"github.com/Cnkore007/Linyan/internal/governor"
 	"github.com/Cnkore007/Linyan/internal/learning"
@@ -24,7 +23,6 @@ import (
 	"github.com/Cnkore007/Linyan/internal/memory"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
-	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
@@ -35,7 +33,6 @@ type Server struct {
 	mem       *memory.Service
 	skills    *skills.Registry
 	ranker    *learning.Ranker
-	sect      *sect.Ledger
 	gov       *governor.Governor
 	sched     *scheduler.Scheduler
 	mcpCat    *mcp.Catalog
@@ -55,7 +52,6 @@ func NewServer(
 	mem *memory.Service,
 	sk *skills.Registry,
 	ranker *learning.Ranker,
-	sec *sect.Ledger,
 	gov *governor.Governor,
 	sched *scheduler.Scheduler,
 	dataDir, staticDir string,
@@ -65,11 +61,10 @@ func NewServer(
 		mem:       mem,
 		skills:    sk,
 		ranker:    ranker,
-		sect:      sec,
 		gov:       gov,
 		sched:     sched,
 		mcpCat:    mcp.NewCatalog(),
-		evalH:     eval.NewHarness(st, sched),
+		evalH:     eval.NewHarness(st),
 		dataDir:   dataDir,
 		staticDir: staticDir,
 		clients:   make(map[chan string]struct{}),
@@ -132,10 +127,11 @@ func (s *Server) broadcast(event, data string) {
 }
 
 func (s *Server) registerRoutes() {
+	s.registerRecoveryRoutes()
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/events", s.handleSSE)
 	s.mux.HandleFunc("GET /api/overview", s.handleOverview)
-	s.mux.HandleFunc("POST /api/demo/seed", s.handleSeedDemo)
+	s.mux.HandleFunc("POST /api/projects", s.handleCreateProject)
 
 	s.mux.HandleFunc("GET /api/tasks", s.handleListTasks)
 	s.mux.HandleFunc("POST /api/tasks", s.handleCreateAndRunTask)
@@ -145,6 +141,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/tasks/{id}/cancel", s.handleCancelTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/revise", s.handleReviseTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/correction", s.handleTaskCorrection)
+	s.mux.HandleFunc("POST /api/tasks/{id}/artifacts/{artifact_id}/adopt", s.handleAdoptArtifact)
 
 	s.mux.HandleFunc("GET /api/waiting", s.handleListWaiting)
 	s.mux.HandleFunc("POST /api/waiting/{id}/resolve", s.handleResolveWaiting)
@@ -157,9 +154,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/skills", s.handleListSkills)
 	s.mux.HandleFunc("POST /api/skills/select", s.handleSelectSkill)
 	s.mux.HandleFunc("POST /api/skills/{id}/toggle", s.handleToggleSkill)
-
-	s.mux.HandleFunc("GET /api/sect", s.handleListSect)
-	s.mux.HandleFunc("POST /api/sect/evaluate", s.handleEvaluateSect)
 
 	s.mux.HandleFunc("GET /api/governor", s.handleGetGovernor)
 	s.mux.HandleFunc("POST /api/governor/activity", s.handleSetGovernorActivity)
@@ -187,9 +181,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/policy", s.handleUpsertPolicy)
 	s.mux.HandleFunc("GET /api/policy/history", s.handlePolicyHistory)
 	s.mux.HandleFunc("POST /api/policy/rollback", s.handlePolicyRollback)
-	s.mux.HandleFunc("GET /api/sect/expiring", s.handleSectExpiring)
-	s.mux.HandleFunc("POST /api/sect/sync", s.handleSectSync)
 	s.mux.HandleFunc("POST /api/mcp/sync", s.handleMCPSync)
+	s.mux.HandleFunc("GET /api/mcp/servers", s.handleListMCPServers)
+	s.mux.HandleFunc("DELETE /api/mcp/servers/{id}", s.handleRevokeMCPServer)
 	s.mux.HandleFunc("GET /api/governor/native", s.handleGovernorNative)
 	s.mux.HandleFunc("GET /api/device/baseline", s.handleDeviceBaseline)
 	s.mux.HandleFunc("GET /api/device/fluency", s.handleListDeviceFluency)
@@ -279,7 +273,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes, _ := s.store.ListMemoryNodes(ctx, "")
 	sks, _ := s.skills.ListSummaries(ctx, "")
-	ents, _ := s.sect.ListEntitlements(ctx)
 	stats, _ := s.ranker.GetStats(ctx)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -289,19 +282,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"waiting":      jsonArray(waiting),
 		"memory_count": len(nodes),
 		"skill_count":  len(sks),
-		"sect_count":   len(ents),
 		"governor":     s.gov.Status(),
 		"learning":     stats,
 	})
-}
-
-func (s *Server) handleSeedDemo(w http.ResponseWriter, r *http.Request) {
-	if err := demo.Seed(r.Context(), s.store, s.mem, s.sect, s.sched); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.broadcast("update", `{"kind":"demo_seeded"}`)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
@@ -343,7 +326,7 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 		body.Title = body.Goal
 	}
 	if body.Scope == "" {
-		body.Scope = "project:qinghe"
+		body.Scope = "personal"
 	}
 	if body.Kind == "" {
 		body.Kind = inferTaskKind(body.Title + " " + body.Goal)
@@ -353,6 +336,10 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := localsource.CheckDirectories(body.LocalSources); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.AutoRun && body.Kind == core.TaskKindExpenseAudit && len(body.ExpenseItems) == 0 {
+		writeErr(w, http.StatusBadRequest, "核算需要实际费用明细。请通过任务接口提供 expense_items。")
 		return
 	}
 	task, err := s.sched.CreateTaskWithSources(r.Context(), core.Task{
@@ -368,12 +355,8 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if body.AutoRun {
-		commits := body.RawCommits
-		if body.Kind == core.TaskKindWeeklyReport && len(commits) == 0 && len(body.LocalSources) == 0 {
-			commits = []string{"本周核心功能变更已合并"}
-		}
 		res, err := s.sched.RunTask(r.Context(), task.ID, scheduler.RunOptions{
-			RawCommits:      commits,
+			RawCommits:      body.RawCommits,
 			ReleaseReceipts: body.ReleaseProofs,
 			HasTemplate:     body.HasTemplate,
 			ExpenseItems:    body.ExpenseItems,
@@ -423,6 +406,7 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	det.Actions = jsonArray(det.Actions)
 	det.Grants = jsonArray(det.Grants)
 	det.Waiting = jsonArray(det.Waiting)
+	det.Adoptions = jsonArray(det.Adoptions)
 	writeJSON(w, http.StatusOK, det)
 }
 
@@ -520,6 +504,10 @@ func (s *Server) handleTaskCorrection(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"recorded": false, "message": "已按「这次不记」处理"})
 		return
 	}
+	if strings.TrimSpace(body.EpisodeText) == "" {
+		writeErr(w, http.StatusBadRequest, "修正内容不能为空")
+		return
+	}
 	ep, rule, wait, err := s.mem.RecordUserCorrection(
 		r.Context(), taskID, tk.Scope, body.EpisodeText, body.ArtifactID, "task:"+taskID, body.PromoteToRule, body.RuleText,
 	)
@@ -549,32 +537,26 @@ func (s *Server) handleResolveWaiting(w http.ResponseWriter, r *http.Request) {
 		Resolution string `json:"resolution"`
 		Promote    bool   `json:"promote"`
 	}
-	_ = readJSON(r, &body)
+	if err := readJSON(r, &body); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	item, err := s.store.GetWaitingItem(r.Context(), id)
 	if err != nil || item == nil {
 		writeErr(w, http.StatusNotFound, "待处理项不存在")
 		return
 	}
-	now := time.Now().UTC()
 	if !s.allowTaskAccess(w, r, item.TaskID) {
 		return
 	}
-	item.Resolved = true
-	item.Resolution = body.Resolution
-	item.ResolvedAt = &now
-	if err := s.store.UpsertWaitingItem(r.Context(), *item); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if item.Kind == "reconcile_receipt" && strings.HasPrefix(item.ID, "review:") {
+		writeErr(w, http.StatusConflict, "请在任务的操作记录中核对外部回执")
 		return
 	}
-	if item.Kind == "confirm_preference" && body.Promote {
-		_, _ = s.mem.AddNode(r.Context(), core.MemoryNode{
-			Kind:      core.MemorySemantic,
-			Scope:     item.Scope,
-			Title:     "用户确认规则",
-			Text:      item.Detail,
-			Source:    "waiting:" + item.ID,
-			Confirmed: true,
-		})
+	item, err = s.mem.ResolveWaiting(r.Context(), id, body.Resolution, body.Promote)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	s.broadcast("update", `{"kind":"waiting_resolved"}`)
 	writeJSON(w, http.StatusOK, item)
@@ -622,7 +604,7 @@ func (s *Server) handleSearchMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Scope == "" {
-		body.Scope = "project:qinghe"
+		body.Scope = "personal"
 	}
 	res, err := s.mem.Recall(r.Context(), memory.RecallQuery{
 		Scope:           body.Scope,
@@ -685,29 +667,6 @@ func (s *Server) handleToggleSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	s.broadcast("update", `{"kind":"skill_toggled"}`)
 	writeJSON(w, http.StatusOK, map[string]bool{"enabled": body.Enabled})
-}
-
-func (s *Server) handleListSect(w http.ResponseWriter, r *http.Request) {
-	ents, err := s.sect.ListEntitlements(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, jsonArray(ents))
-}
-
-func (s *Server) handleEvaluateSect(w http.ResponseWriter, r *http.Request) {
-	var req sect.RouteRequest
-	if err := readJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	dec, err := s.sect.EvaluateRoute(r.Context(), req, time.Now().UTC())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, dec)
 }
 
 func (s *Server) handleGetGovernor(w http.ResponseWriter, _ *http.Request) {
@@ -795,12 +754,17 @@ func (s *Server) handleLegacyExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		OutputPath string   `json:"output_path"`
-		Passphrase string   `json:"passphrase"`
-		Scopes     []string `json:"scopes"`
+		OutputPath         string   `json:"output_path"`
+		Passphrase         string   `json:"passphrase"`
+		Scopes             []string `json:"scopes"`
+		ExcludeAttachments bool     `json:"exclude_attachments"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Passphrase == "" {
+		writeErr(w, http.StatusBadRequest, "备份需要加密口令")
 		return
 	}
 	outPath := body.OutputPath
@@ -808,9 +772,10 @@ func (s *Server) handleLegacyExport(w http.ResponseWriter, r *http.Request) {
 		outPath = filepath.Join(s.dataDir, "backups", fmt.Sprintf("linyan-%d.linyan", time.Now().UTC().Unix()))
 	}
 	res, err := legacy.Export(r.Context(), s.store, legacy.ExportOptions{
-		OutputPath: outPath,
-		Passphrase: body.Passphrase,
-		Scopes:     body.Scopes,
+		OutputPath:         outPath,
+		Passphrase:         body.Passphrase,
+		Scopes:             body.Scopes,
+		ExcludeAttachments: body.ExcludeAttachments,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

@@ -1,19 +1,31 @@
+import {
+  MessageSquare,
+  Brain,
+  Blocks,
+  Activity,
+  Archive,
+  Monitor,
+  Settings,
+  X,
+} from "lucide-static";
 import { useCallback, useEffect, useState } from "react";
+import type { SetupReport } from "./appearance/adapt";
 import { api } from "./api/client";
-import { readLocalSourcePreferences, saveLocalSourcePreferences } from "./api/localSourcePreferences";
-import { boundedError } from "./components/PathField";
+import {
+  readLocalSourcePreferences,
+  saveLocalSourcePreferences,
+} from "./api/localSourcePreferences";
 import { GovernorView } from "./components/GovernorView";
+import { completeGuide, initialGuide, Onboarding } from "./components/Onboarding";
 import { HomeView } from "./components/HomeView";
 import { LegacyView } from "./components/LegacyView";
 import { MemoryView } from "./components/MemoryView";
-import { SectView } from "./components/SectView";
 import { SkillsView } from "./components/SkillsView";
 import { SystemView } from "./components/SystemView";
 import { TaskWorkbench } from "./components/TaskWorkbench";
 import type {
   DeviceBenchmark,
   DeviceProfile,
-  Entitlement,
   EvalCaseRecord,
   GovernorStatus,
   LocalSourceSelection,
@@ -27,7 +39,25 @@ import type {
   TaskDetail,
 } from "./types/linyan";
 
-type Tab = "home" | "memory" | "skills" | "sect" | "governor" | "legacy" | "system";
+type Tab =
+  "home" | "memory" | "skills" | "governor" | "legacy" | "system";
+
+const icons: Record<string, string> = {
+  home: MessageSquare,
+  memory: Brain,
+  skills: Blocks,
+  governor: Activity,
+  legacy: Archive,
+  system: Monitor,
+};
+const pages: Record<Tab, string> = {
+  home: "对话",
+  memory: "记忆",
+  skills: "技能",
+  legacy: "备份与恢复",
+  governor: "性能与资源",
+  system: "系统",
+};
 
 function serviceHost(endpoint?: string): string | undefined {
   if (!endpoint) return undefined;
@@ -49,16 +79,30 @@ export function App() {
     tombstones: MemoryTombstone[];
   }>({ nodes: [], edges: [], tombstones: [] });
   const [skills, setSkills] = useState<Skill[]>([]);
-  const [entitlements, setEntitlements] = useState<Entitlement[]>([]);
   const [sysData, setSysData] = useState<{
     profile: DeviceProfile | null;
     benchmarks: DeviceBenchmark[];
     mcpTools: MCPToolSummary[];
     evalCases: EvalCaseRecord[];
   }>({ profile: null, benchmarks: [], mcpTools: [], evalCases: [] });
+  const [report, setReport] = useState<SetupReport>();
+  useEffect(() => {
+    const openGuide = (event: Event) => {
+      setReport((event as CustomEvent<SetupReport>).detail ?? undefined);
+      setActiveDetail(null);
+      setGuide(0);
+      setTab("system");
+    };
+    window.addEventListener("linyan:setup-guide", openGuide);
+    return () => window.removeEventListener("linyan:setup-guide", openGuide);
+  }, []);
+  const [guide, setGuide] = useState<number | null>(null);
+  const [guideDismissed, setGuideDismissed] = useState(false);
   const [error, setError] = useState("");
   const [localSources, setLocalSources] = useState(readLocalSourcePreferences);
-  const [modelSettings, setModelSettings] = useState<ModelSettings | null>(null);
+  const [modelSettings, setModelSettings] = useState<ModelSettings | null>(
+    null,
+  );
 
   const loadOverview = useCallback(async () => {
     try {
@@ -76,10 +120,12 @@ export function App() {
         setMemoryData(await api.listMemory());
       } else if (t === "skills") {
         setSkills(await api.listSkills());
-      } else if (t === "sect") {
-        setEntitlements(await api.listSect());
       } else if (t === "system") {
-        const [dev, mcpTools, evalCases] = await Promise.all([api.getDevice(), api.listMCPTools(), api.listEvalCases()]);
+        const [dev, mcpTools, evalCases] = await Promise.all([
+          api.getDevice(),
+          api.listMCPTools(),
+          api.listEvalCases(),
+        ]);
         setSysData({
           profile: dev.profile,
           benchmarks: dev.benchmarks ?? [],
@@ -96,6 +142,7 @@ export function App() {
     void loadOverview();
     const es = new EventSource("/api/events");
     const refresh = () => void loadOverview();
+    es.addEventListener("ready", refresh);
     es.addEventListener("update", refresh);
     es.addEventListener("governor", refresh);
     return () => es.close();
@@ -106,50 +153,90 @@ export function App() {
   }, [tab, loadTabData]);
 
   useEffect(() => {
-    if (tab !== "home") return;
+    if (tab !== "home" && tab !== "system") return;
     let active = true;
-    void api.getModelSettings().then(
-      (settings) => { if (active) setModelSettings(settings); },
-      () => { if (active) setModelSettings(null); },
-    );
-    return () => { active = false; };
+    const refreshModels = () =>
+      void api.getModelSettings().then(
+        (settings) => {
+          if (active) setModelSettings(settings);
+        },
+        () => {
+          if (active) setModelSettings(null);
+        },
+      );
+    refreshModels();
+    window.addEventListener("linyan:model-changed", refreshModels);
+    return () => {
+      window.removeEventListener("linyan:model-changed", refreshModels);
+      active = false;
+    };
   }, [tab]);
 
-  const external = modelSettings?.mode === "external" && modelSettings.external?.key_configured && modelSettings.external.keychain_available
-    ? modelSettings.external : undefined;
+  const external =
+    modelSettings?.mode === "external" &&
+    modelSettings.external?.key_configured &&
+    modelSettings.external.keychain_available
+      ? modelSettings.external
+      : undefined;
   const externalHost = serviceHost(external?.endpoint);
-  const externalService = externalHost && external ? `${externalHost} · ${external.model}` : undefined;
+  const externalService =
+    externalHost && external
+      ? `${externalHost} · ${external.model}`
+      : undefined;
   const externalSettingsRevision = external?.settings_revision;
 
-  async function createTask(goal: string, scope: string, localOnly: boolean, sources: LocalSourceSelection[] = [], externalBudgetCents?: number) {
+  async function createTask(
+    goal: string,
+    scope: string,
+    localOnly: boolean,
+    sources: LocalSourceSelection[] = [],
+    externalBudgetCents?: number,
+  ) {
     if (externalBudgetCents !== undefined) {
-      if (localOnly || sources.length || !external || !externalService || !externalSettingsRevision ||
-        !Number.isSafeInteger(externalBudgetCents) || externalBudgetCents < external.cost_per_call_cents) {
+      if (
+        localOnly ||
+        sources.length ||
+        !external ||
+        !externalService ||
+        !externalSettingsRevision ||
+        !Number.isSafeInteger(externalBudgetCents) ||
+        externalBudgetCents < external.cost_per_call_cents
+      ) {
         throw new Error("请核对外部服务、付费上限和本机来源设置。");
       }
       const current = await api.getModelSettings();
-      if (current.mode !== "external" || !current.external.key_configured || !current.external.keychain_available ||
-        current.external.settings_revision !== externalSettingsRevision) {
+      if (
+        current.mode !== "external" ||
+        !current.external.key_configured ||
+        !current.external.keychain_available ||
+        current.external.settings_revision !== externalSettingsRevision
+      ) {
         setModelSettings(current);
         throw new Error("外部服务配置已变更，请核对后重新授权。");
       }
       const task = await api.createTask({
-        goal, scope, kind: "general", local_only: false, budget_cap_cents: externalBudgetCents, auto_run: false,
+        goal,
+        scope,
+        kind: "general",
+        local_only: false,
+        budget_cap_cents: externalBudgetCents,
+        auto_run: false,
       });
       if (!("id" in task) || !task.id) throw new Error("后台未返回任务编号。");
-      try {
-        await api.runExternalTask(task.id, externalBudgetCents, externalSettingsRevision);
-      } catch (cause) {
-        throw new Error(`任务已创建，调用未完成。${boundedError(cause, "请查看任务详情。")}`);
-      } finally {
-        await loadOverview();
-      }
+      await openTask(task.id);
+      await loadOverview();
       return;
     }
-    await api.createTask({
-      goal, scope, local_only: localOnly || sources.length > 0, budget_cap_cents: 0,
-      auto_run: true, has_template: true, local_sources: sources.length ? sources : undefined,
+    const result = await api.createTask({
+      goal,
+      scope,
+      local_only: localOnly || sources.length > 0,
+      budget_cap_cents: 0,
+      auto_run: true,
+      local_sources: sources.length ? sources : undefined,
     });
+    const taskId = "task" in result ? result.task.id : result.id;
+    if (taskId) await openTask(taskId);
     await loadOverview();
   }
 
@@ -160,53 +247,54 @@ export function App() {
   };
 
   const refreshDetailIfOpen = async (id: string) => {
-    if (activeDetail && activeDetail.task.id === id) {
-      setActiveDetail(await api.getTask(id));
-    }
+    const detail = await api.getTask(id);
+    setActiveDetail((current) => current?.task.id === id ? detail : current);
     await loadOverview();
   };
 
+  const guiding = tab === "system" && guide != null;
+  const saveSources = (sources: LocalSourceSelection[]) => {
+    saveLocalSourcePreferences(sources);
+    setLocalSources(sources);
+  };
   const handleGovernorUpdate = (next: GovernorStatus) => {
     setOverview((prev) => (prev ? { ...prev, governor: next } : prev));
   };
 
   return (
     <div className="shell">
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 36 36">
-              <g fill="none" stroke="#ceefa9" strokeWidth="2.4">
-                <path d="M7 18Q14 16 18 6Q21 15 29 18Q21 21 18 30Q15 21 7 18Z" />
-                <circle cx="18" cy="18" r="2.2" fill="#ceefa9" />
-              </g>
-            </svg>
-          </div>
-          <span>灵衍 · Linyan</span>
-        </div>
-
+      <div className="topbar">
         <nav className="nav-tabs" aria-label="主导航">
-          {[
-            ["home", "主工作台"],
-            ["memory", "记忆"],
-            ["skills", "功法"],
-            ["sect", "宗门"],
-            ["governor", "退让策略"],
-            ["legacy", "传承"],
-            ["system", "系统与评测"],
-          ].map(([id, label]) => (
+          {Object.entries(pages).map(([id, label]) => (
             <button
               key={id}
+              data-page={id}
               type="button"
               aria-pressed={tab === id}
               onClick={() => {
                 setTab(id as Tab);
-                if (id !== "home") setActiveDetail(null);
+                setActiveDetail(null);
+                setGuide(null);
               }}
             >
+              <span
+                aria-hidden="true"
+                dangerouslySetInnerHTML={{ __html: icons[id] }}
+              />
               {label}
             </button>
           ))}
+          <button
+            id="appearance"
+            type="button"
+            onClick={() => window.dispatchEvent(new Event("linyan:appearance"))}
+          >
+            <span
+              aria-hidden="true"
+              dangerouslySetInnerHTML={{ __html: Settings }}
+            />
+            设定
+          </button>
         </nav>
 
         {overview && (
@@ -217,12 +305,28 @@ export function App() {
             title={overview.governor.reason}
           >
             <span className="dot" />
-            {overview.governor.heavy_allowed ? "本机空闲可用" : "前台优先保护中"}
+            {overview.governor.heavy_allowed ? "本机可用" : "前台优先"}
           </button>
         )}
-      </header>
+      </div>
+      <div className="page-heading">
+        <span>
+          {guiding
+            ? "系统设定 · 新手引导"
+            : tab === "home" && activeDetail
+              ? "任务详情"
+              : pages[tab]}
+        </span>
+        <button
+          type="button"
+          aria-label="收起工作台"
+          onClick={() => window.dispatchEvent(new Event("linyan:collapse"))}
+        >
+          <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: X }} />
+        </button>
+      </div>
 
-      <main style={{ marginTop: 22 }}>
+      <main key={tab + (activeDetail?.task.id ?? "")} tabIndex={-1}>
         {error && (
           <div className="alert danger" style={{ marginBottom: 16 }}>
             连接后台失败：{error}（请确认 <code>linyan-daemon</code> 已启动）
@@ -230,11 +334,13 @@ export function App() {
         )}
 
         {!overview ? (
-          <div className="card empty-state">正在连接本机主脑后台…</div>
+          <div className="card empty-state">正在连接本机后台服务…</div>
         ) : tab === "home" && activeDetail ? (
           <TaskWorkbench
             detail={activeDetail}
             onBack={() => setActiveDetail(null)}
+            onRefresh={() => refreshDetailIfOpen(activeDetail.task.id)}
+            externalSettingsRevision={externalSettingsRevision}
             onRunLocalSources={async (id) => {
               await api.runLocalSourcesTask(id);
               await refreshDetailIfOpen(id);
@@ -247,8 +353,8 @@ export function App() {
               await api.cancelTask(id);
               await refreshDetailIfOpen(id);
             }}
-            onRevise={async (id, goal) => {
-              await api.reviseTask(id, goal);
+            onRevise={async (id, goal, localOnly) => {
+              await api.reviseTask(id, goal, localOnly);
               await refreshDetailIfOpen(id);
             }}
             onCorrection={async (id, payload) => {
@@ -256,34 +362,73 @@ export function App() {
               await refreshDetailIfOpen(id);
             }}
           />
-        ) : tab === "home" ? (
-          <HomeView
-            overview={overview}
-            localSources={localSources}
-            externalCostCents={externalService && externalSettingsRevision ? external?.cost_per_call_cents : undefined}
-            externalService={externalService}
-            externalSettingsRevision={externalSettingsRevision}
-            onCreateTask={createTask}
-            onOpenTask={(id) => void openTask(id)}
-            onPauseTask={async (id) => {
-              await api.pauseTask(id);
-              await loadOverview();
-            }}
-            onCancelTask={async (id) => {
-              await api.cancelTask(id);
-              await loadOverview();
-            }}
-            onResolveWaiting={async (id, resolution, promote) => {
-              await api.resolveWaiting(id, resolution, promote);
-              await loadOverview();
-            }}
-            onSeedDemo={async () => {
-              await api.seedDemo();
-              await loadOverview();
+        ) : guiding ? (
+          <Onboarding
+            report={report}
+            onModelSaved={setModelSettings}
+            step={guide}
+            setStep={setGuide}
+            sources={localSources}
+            onSave={saveSources}
+            mode={modelSettings?.mode}
+            onFinish={(page) => {
+              setGuide(null);
+              setGuideDismissed(true);
+              setTab(page);
+              if (page === "home")
+                requestAnimationFrame(() =>
+                  document
+                    .querySelector<HTMLTextAreaElement>(".hero-card textarea")
+                    ?.focus(),
+                );
             }}
           />
+        ) : tab === "home" ? (
+          <>
+            <div>
+              <HomeView
+                overview={overview}
+                localSources={localSources}
+                onSaveLocalSources={saveSources}
+                onCreateProject={async (title) => {
+                  const project = await api.createProject(title);
+                  await loadOverview();
+                  return project;
+                }}
+                showFirstSteps={!guideDismissed && initialGuide(overview) != null}
+                onRestoreBackup={() => setTab("legacy")}
+                onSkipGuide={() => {
+                  completeGuide();
+                  setGuideDismissed(true);
+                  document.querySelector<HTMLTextAreaElement>(".hero-card textarea")?.focus();
+                }}
+                externalCostCents={
+                  externalService && externalSettingsRevision
+                    ? external?.cost_per_call_cents
+                    : undefined
+                }
+                externalService={externalService}
+                externalSettingsRevision={externalSettingsRevision}
+                onCreateTask={createTask}
+                onOpenTask={(id) => void openTask(id)}
+                onPauseTask={async (id) => {
+                  await api.pauseTask(id);
+                  await loadOverview();
+                }}
+                onCancelTask={async (id) => {
+                  await api.cancelTask(id);
+                  await loadOverview();
+                }}
+                onResolveWaiting={async (id, resolution, promote) => {
+                  await api.resolveWaiting(id, resolution, promote);
+                  await loadOverview();
+                }}
+              />
+            </div>
+          </>
         ) : tab === "memory" ? (
           <MemoryView
+            projects={overview.projects}
             nodes={memoryData.nodes}
             edges={memoryData.edges}
             tombstones={memoryData.tombstones}
@@ -301,10 +446,11 @@ export function App() {
               await loadOverview();
             }}
           />
-        ) : tab === "sect" ? (
-          <SectView entitlements={entitlements} />
         ) : tab === "governor" ? (
-          <GovernorView status={overview.governor} onUpdate={handleGovernorUpdate} />
+          <GovernorView
+            status={overview.governor}
+            onUpdate={handleGovernorUpdate}
+          />
         ) : tab === "legacy" ? (
           <LegacyView onRestored={loadOverview} />
         ) : (
@@ -314,23 +460,33 @@ export function App() {
             mcpTools={sysData.mcpTools}
             evalCases={sysData.evalCases}
             localSources={localSources}
-            onSaveSources={(sources) => {
-              saveLocalSourcePreferences(sources);
-              setLocalSources(sources);
-            }}
+            onSaveSources={saveSources}
             onSaveModels={setModelSettings}
+            onDetect={() => window.dispatchEvent(new Event("linyan:detect"))}
             onRefresh={async () => {
               await loadTabData("system");
               await loadOverview();
             }}
           />
         )}
+        {!guiding && (
+          <footer className="footer">
+            <span>外发前会请你确认</span>
+            {tab === "home" && !activeDetail && (
+              <div className="row">
+                <button
+                  className="btn"
+                  onClick={() =>
+                    window.dispatchEvent(new Event("linyan:setup-guide"))
+                  }
+                >
+                  新手引导
+                </button>
+              </div>
+            )}
+          </footer>
+        )}
       </main>
-
-      <footer className="footer">
-        <span>本地优先 · 永久免费 · 无静默外发与扣费</span>
-        <span>灵衍 · Linyan Phase 1</span>
-      </footer>
     </div>
   );
 }

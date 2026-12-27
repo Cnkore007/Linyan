@@ -1,19 +1,24 @@
 import type {
+  Artifact,
+  ArtifactAdoption,
   BackupSettings,
   BaselineMatrix,
   ConsolidationReport,
   DeviceBenchmark,
   DeviceProfile,
-  Entitlement,
+  DraftEditPreview,
+  DraftEditRequest,
+  DraftHistory,
   EvalCaseRecord,
   EvalSuiteReport,
-  ExpiringQuotaReminder,
+  ExternalTaskPreview,
   GovernorStatus,
   LegacyAttachment,
   LegacyInspectReport,
   LocalLLMProbeResult,
   LocalLLMRuntime,
   LocalSourceSelection,
+  MCPServerSummary,
   MCPToolSummary,
   ModelSettings,
   ModelSettingsInput,
@@ -24,7 +29,7 @@ import type {
   Overview,
   PolicyHistoryEntry,
   PolicyRollbackResponse,
-  RouteDecision,
+  Project,
   Skill,
   SkillSelection,
   TaskDetail,
@@ -85,11 +90,11 @@ export function taskStatusLabel(status: string): string {
 }
 
 export const api = {
-  overview: async (): Promise<Overview> => {
-    const overview = await req<Overview>("/api/overview");
+  overview: async (signal?: AbortSignal): Promise<Overview> => {
+    const overview = await req<Overview>("/api/overview", { signal });
     return { ...overview, projects: overview.projects ?? [], tasks: overview.tasks ?? [], waiting: overview.waiting ?? [] };
   },
-  seedDemo: () => req<{ ok: boolean }>("/api/demo/seed", { method: "POST", body: "{}" }),
+  createProject: (title: string) => req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ title }) }),
   createTask: (payload: {
     title?: string;
     goal: string;
@@ -102,24 +107,53 @@ export const api = {
     local_sources?: LocalSourceSelection[];
   }) => req<{ id: string } | { task: { id: string } }>("/api/tasks", { method: "POST", body: JSON.stringify(payload) }),
   runLocalSourcesTask: (id: string) => req<unknown>(`/api/tasks/${encodeURIComponent(id)}/run`, { method: "POST", body: "{}" }),
-  runExternalTask: (id: string, budgetCapCents: number, settingsRevision: string) =>
+  previewExternalTask: (id: string, budgetCapCents: number) =>
+    req<ExternalTaskPreview>(`/api/tasks/${encodeURIComponent(id)}/external-preview`, {
+      method: "POST", body: JSON.stringify({ budget_cap_cents: budgetCapCents }),
+    }),
+  withdrawExternalPreview: (id: string, approvalToken: string) =>
+    req<void>(`/api/tasks/${encodeURIComponent(id)}/external-preview/${encodeURIComponent(approvalToken)}`, { method: "DELETE" }),
+  runExternalTask: (id: string, preview: ExternalTaskPreview) =>
     req<unknown>(`/api/tasks/${encodeURIComponent(id)}/run`, {
       method: "POST",
       body: JSON.stringify({
         PreferredEngineID: "configured-external",
         AllowUpload: true,
         AllowPaidCall: true,
-        BudgetCapCents: budgetCapCents,
-        ExpectedModelSettingsRevision: settingsRevision,
+        BudgetCapCents: preview.budget_cap_cents,
+        ExpectedModelSettingsRevision: preview.settings_revision,
+        ExternalApprovalToken: preview.approval_token,
       }),
     }),
-  getTask: (id: string) => req<TaskDetail>(`/api/tasks/${id}`),
+  getTask: (id: string) => req<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`),
+  previewDraftEdits: (id: string, payload: DraftEditRequest) =>
+    req<DraftEditPreview>(`/api/tasks/${encodeURIComponent(id)}/draft-edits/preview`, {
+      method: "POST", body: JSON.stringify(payload),
+    }),
+  applyDraftEdits: (id: string, payload: DraftEditRequest & { preview_token?: string }) =>
+    req<{ artifacts: Artifact[] }>(`/api/tasks/${encodeURIComponent(id)}/draft-edits/apply`, {
+      method: "POST", body: JSON.stringify(payload),
+    }),
+  undoDraftEdit: (id: string, payload: { task_revision: number; artifact_id: string; expected_version: number }) =>
+    req<{ artifact: Artifact }>(`/api/tasks/${encodeURIComponent(id)}/draft-edits/undo`, {
+      method: "POST", body: JSON.stringify(payload),
+    }),
+  getDraftHistory: (id: string, artifactId: string, signal?: AbortSignal) =>
+    req<DraftHistory>(`/api/tasks/${encodeURIComponent(id)}/draft-edits/${encodeURIComponent(artifactId)}/history`, { signal }),
+  adoptArtifact: (id: string, artifactId: string, taskRevision: number, version: number) =>
+    req<ArtifactAdoption>(`/api/tasks/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/adopt`, {
+      method: "POST", body: JSON.stringify({ task_revision: taskRevision, expected_version: version }),
+    }),
+  reconcileExternalAction: (id: string, actionId: string, outcome: "completed" | "not_completed", receipt: string) =>
+    req<unknown>(`/api/tasks/${encodeURIComponent(id)}/actions/${encodeURIComponent(actionId)}/reconcile`, {
+      method: "POST", body: JSON.stringify({ outcome, receipt }),
+    }),
   pauseTask: (id: string) => req<unknown>(`/api/tasks/${id}/pause`, { method: "POST", body: "{}" }),
   cancelTask: (id: string) => req<unknown>(`/api/tasks/${id}/cancel`, { method: "POST", body: "{}" }),
-  reviseTask: (id: string, goal: string) =>
+  reviseTask: (id: string, goal: string, localOnly: boolean) =>
     req<unknown>(`/api/tasks/${id}/revise`, {
       method: "POST",
-      body: JSON.stringify({ goal, local_only: true, forbidden_actions: ["send_email", "publish"] }),
+      body: JSON.stringify({ goal, local_only: localOnly, forbidden_actions: localOnly ? ["send_email", "publish"] : [] }),
     }),
   recordCorrection: (
     taskId: string,
@@ -147,12 +181,6 @@ export const api = {
     }),
   toggleSkill: (id: string, enabled: boolean) =>
     req<{ enabled: boolean }>(`/api/skills/${id}/toggle`, { method: "POST", body: JSON.stringify({ enabled }) }),
-  listSect: () => req<Entitlement[]>("/api/sect"),
-  evaluateSect: (payload: { billing_entity: string; allow_upload: boolean; budget_cap_cents: number }) =>
-    req<RouteDecision>("/api/sect/evaluate", {
-      method: "POST",
-      body: JSON.stringify({ ...payload, require_zero_spend: payload.budget_cap_cents === 0 }),
-    }),
   getGovernor: () => req<GovernorStatus>("/api/governor"),
   setGovernorActivity: (activities: string[], freeMemMiB?: number) =>
     req<GovernorStatus>("/api/governor/activity", {
@@ -175,10 +203,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ directory }),
     }),
-  exportLegacy: (passphrase: string, outputPath = "") =>
+  exportLegacy: (passphrase: string, outputPath = "", excludeAttachments = false) =>
     req<{ output_path: string; snapshot_id: string; encrypted: boolean; bytes: number; file_count: number; warnings?: string[] }>(
       "/api/legacy/export",
-      { method: "POST", body: JSON.stringify({ passphrase, output_path: outputPath }) }
+      { method: "POST", body: JSON.stringify({ passphrase, output_path: outputPath, exclude_attachments: excludeAttachments }) }
     ),
   inspectLegacy: (archivePath: string, passphrase: string) =>
     req<LegacyInspectReport>("/api/legacy/inspect", {
@@ -190,27 +218,39 @@ export const api = {
       "/api/legacy/restore",
       { method: "POST", body: JSON.stringify({ archive_path: archivePath, passphrase, preserve_conflicts: true }) }
     ),
-  getDevice: () => req<{ profile: DeviceProfile; benchmarks: DeviceBenchmark[] | null }>("/api/device"),
+  checkConnectivity: (signal: AbortSignal) =>
+    req<{ github: boolean; ollama: boolean }>("/api/device/connectivity", { method: "POST", signal, body: "{}" }),
+  getAgents: (signal: AbortSignal) => req<string[]>("/api/device/setup?phase=agents", { signal }),
+  getSetup: (signal: AbortSignal, dependenciesOnly=false) => req<{
+    network_available: boolean; agents: string[]; runtimes: string[]; skills: number;
+    model_state: "configured" | "available" | "absent" | "unreachable" | "missing" | "external";
+    ollama_ready: boolean; candidate?: ModelSettingsInput["local"];
+  }>(dependenciesOnly ? "/api/device/setup?phase=dependencies" : "/api/device/setup", { signal }),
+  enableLocal: (local: ModelSettingsInput["local"], download: boolean, signal: AbortSignal) =>
+    req<{enabled: boolean}>("/api/device/setup", { method: "POST", signal, body: JSON.stringify({ local, download, test_and_enable: true }) }),
+  getDevice: (signal?: AbortSignal) => req<{ profile: DeviceProfile; benchmarks: DeviceBenchmark[] | null }>("/api/device", { signal }),
   runDeviceBench: (taskKind = "weekly_report") =>
     req<DeviceBenchmark>("/api/device/bench", { method: "POST", body: JSON.stringify({ task_kind: taskKind }) }),
   listMCPTools: () => req<MCPToolSummary[]>("/api/mcp/tools"),
+  listMCPServers: (signal?: AbortSignal) => req<MCPServerSummary[]>("/api/mcp/servers", { signal }),
+  syncMCPServer: (input: { server_id: string; endpoint: string; allowed_scopes: string[]; trusted: boolean; headers?: Record<string, string> }, signal: AbortSignal) =>
+    req<{ server_id: string; count: number; tools: MCPToolSummary[] }>("/api/mcp/sync", { method: "POST", body: JSON.stringify(input), signal }),
+  revokeMCPServer: (id: string) => req<void>(`/api/mcp/servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listEvalCases: () => req<EvalCaseRecord[]>("/api/eval/cases"),
   runEval: (baselinePassRate = 1.0) =>
     req<EvalSuiteReport>("/api/eval/run", { method: "POST", body: JSON.stringify({ baseline_pass_rate: baselinePassRate }) }),
-  consolidateMemory: (scope = "project:qinghe", proposeProcedural = true) =>
+  consolidateMemory: (scope = "personal", proposeProcedural = true) =>
     req<ConsolidationReport>("/api/memory/consolidate", {
       method: "POST",
       body: JSON.stringify({ scope, propose_procedural: proposeProcedural }),
     }),
-  getPolicyHistory: (scope = "project:qinghe") =>
+  getPolicyHistory: (scope = "personal") =>
     reqOptional<PolicyHistoryEntry[]>(`/api/policy/history?scope=${encodeURIComponent(scope)}`, []),
   rollbackPolicy: (payload: { scope: string; target_version: number; reason: string }) =>
     req<PolicyRollbackResponse>("/api/policy/rollback", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  getExpiringQuotas: (withinHours = 168) =>
-    reqOptional<ExpiringQuotaReminder[]>(`/api/sect/expiring?within_hours=${encodeURIComponent(String(withinHours))}`, []),
   getNativeSignals: () => reqOptional<NativeSignals | null>("/api/governor/native", null),
   getDeviceBaseline: () => reqOptional<BaselineMatrix | null>("/api/device/baseline", null),
   getModelSettings: () => req<ModelSettings>("/api/settings/models"),

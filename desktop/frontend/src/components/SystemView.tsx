@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import { LocalSourceSettings } from "./LocalSourceSettings";
 import { ModelSettingsView } from "./ModelSettingsView";
+import { MCPSettings } from "./MCPSettings";
 import type {
   BaselineMatrix,
   ConsolidationReport,
@@ -9,7 +10,6 @@ import type {
   DeviceProfile,
   EvalCaseRecord,
   EvalSuiteReport,
-  ExpiringQuotaReminder,
   LocalLLMProbeResult,
   LocalLLMRuntime,
   LocalSourceSelection,
@@ -26,6 +26,7 @@ interface SystemViewProps {
   mcpTools: MCPToolSummary[];
   evalCases: EvalCaseRecord[];
   onRefresh: () => Promise<void>;
+  onDetect?: () => void;
   localSources?: LocalSourceSelection[];
   onSaveSources?: (sources: LocalSourceSelection[]) => void;
   onSaveModels?: (settings: ModelSettings) => void;
@@ -51,16 +52,6 @@ const PROBE_STATUS_LABEL: Record<string, string> = {
   failed: "探测失败",
 };
 
-function formatDurationFromNs(ns: number): string {
-  const totalMinutes = Math.max(0, Math.round(ns / 60_000_000_000));
-  const days = Math.floor(totalMinutes / 1440);
-  const hours = Math.floor((totalMinutes % 1440) / 60);
-  const mins = totalMinutes % 60;
-  if (days > 0) return `${days} 天 ${hours} 小时`;
-  if (hours > 0) return `${hours} 小时 ${mins} 分钟`;
-  return `${mins} 分钟`;
-}
-
 function formatTimestamp(raw?: string): string {
   if (!raw) return "—";
   const d = new Date(raw);
@@ -83,7 +74,7 @@ function renderMatrixMetric(metric: MatrixMetric) {
   );
 }
 
-export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh, localSources = [], onSaveSources, onSaveModels }: SystemViewProps) {
+export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh, onDetect, localSources = [], onSaveSources, onSaveModels }: SystemViewProps) {
   const [evalReport, setEvalReport] = useState<EvalSuiteReport | null>(null);
   const [consReport, setConsReport] = useState<ConsolidationReport | null>(null);
   const [notice, setNotice] = useState("");
@@ -91,9 +82,8 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
 
   const [nativeSignals, setNativeSignals] = useState<NativeSignals | null>(null);
   const [baseline, setBaseline] = useState<BaselineMatrix | null>(null);
-  const [expiringQuotas, setExpiringQuotas] = useState<ExpiringQuotaReminder[]>([]);
 
-  const [policyScope, setPolicyScope] = useState("project:qinghe");
+  const [policyScope, setPolicyScope] = useState("personal");
   const [policyHistory, setPolicyHistory] = useState<PolicyHistoryEntry[]>([]);
   const [rollbackTarget, setRollbackTarget] = useState<number | null>(null);
   const [rollbackReason, setRollbackReason] = useState("");
@@ -114,31 +104,27 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
   }, []);
 
   const loadM3Data = useCallback(async () => {
-    const [signals, matrix, expiring, history] = await Promise.all([
+    const [signals, matrix, history] = await Promise.all([
       api.getNativeSignals(),
       api.getDeviceBaseline(),
-      api.getExpiringQuotas(168),
       api.getPolicyHistory(policyScope),
     ]);
     setNativeSignals(signals);
     setBaseline(matrix);
-    setExpiringQuotas(Array.isArray(expiring) ? expiring : []);
     setPolicyHistory(Array.isArray(history) ? history : []);
   }, [policyScope]);
 
   useEffect(() => {
     let active = true;
     const init = async () => {
-      const [signals, matrix, expiring, history] = await Promise.all([
+      const [signals, matrix, history] = await Promise.all([
         api.getNativeSignals(),
         api.getDeviceBaseline(),
-        api.getExpiringQuotas(168),
-        api.getPolicyHistory("project:qinghe"),
+        api.getPolicyHistory("personal"),
       ]);
       if (!active) return;
       setNativeSignals(signals);
       setBaseline(matrix);
-      setExpiringQuotas(Array.isArray(expiring) ? expiring : []);
       setPolicyHistory(Array.isArray(history) ? history : []);
     };
     void init();
@@ -174,7 +160,7 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
     setBusy(true);
     setNotice("");
     try {
-      const rep = await api.consolidateMemory("project:qinghe", true);
+      const rep = await api.consolidateMemory("personal", true);
       setConsReport(rep);
       await onRefresh();
     } finally {
@@ -209,11 +195,11 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
     setRollbackTarget(null);
     setRollbackError("");
     setRollbackNotice("");
-    await loadPolicyHistory(policyScope.trim() || "project:qinghe");
+    await loadPolicyHistory(policyScope.trim() || "personal");
   };
 
   const handleConfirmRollback = async (targetVersion: number) => {
-    const scope = policyScope.trim() || "project:qinghe";
+    const scope = policyScope.trim() || "personal";
     const reason = rollbackReason.trim() || `恢复至 v${targetVersion}`;
     setRollbackBusy(true);
     setRollbackError("");
@@ -235,12 +221,13 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
 
   return (
     <div className="stack">
+      {onDetect && <div><button className="btn" type="button" onClick={onDetect}>重新检测本机</button></div>}
       <ModelSettingsView onSaved={onSaveModels} />
       {onSaveSources && <LocalSourceSettings sources={localSources} onSave={onSaveSources} />}
       <section className="card stack">
         <div className="row">
           <div>
-            <h2>本机能力画像与合成短测</h2>
+            <h2>设备与性能测试</h2>
             <p className="muted">仅采集粗粒度兼容性特征，不读取硬件序列号、MAC 地址或用户私有文档。</p>
           </div>
           <button type="button" className="btn btn-primary" disabled={busy} onClick={runBench}>
@@ -276,7 +263,7 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
         <section className="card stack">
           <div className="row">
             <div>
-              <h3>原生信号快照</h3>
+              <h3>设备状态</h3>
               <p className="muted">仅采集粗粒度状态，不读硬件序列号、不做录屏或窗口标题抓取。</p>
             </div>
             <button type="button" className="btn" onClick={() => void api.getNativeSignals().then(setNativeSignals)}>
@@ -323,8 +310,8 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
 
         <section className="card stack">
           <div>
-            <h3>本地推理探测</h3>
-            <p className="muted">显式探测本机回环端点；非回环地址与 `:cloud` / 代理模型会被立即拒绝。</p>
+            <h3>检查本机模型</h3>
+            <p className="muted">只检查本机回环地址，拒绝云端和代理模型。</p>
           </div>
           <div className="row-left">
             <select
@@ -388,306 +375,243 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
         </section>
       </div>
 
-      <section className="card stack">
-        <div className="row">
-          <div>
-            <h3>档位基准对照矩阵</h3>
-            <p className="muted">对照 8GB / 16GB / 24GB+ 资源保护目标；未在真机完成实测的指标一律标为「待真机实测」。</p>
-          </div>
-          {baseline && (
-            <span className="chip">
-              当前档位：{baseline.device_tier} · {baseline.contains_fabricated_metrics ? "含模拟值" : "零虚构指标"}
-            </span>
-          )}
-        </div>
-        {baseline && baseline.rows.length > 0 ? (
-          <table>
-            <thead>
-              <tr>
-                <th>内存档位</th>
-                <th>建议前台预留</th>
-                <th>重任务并发上限</th>
-                <th>合成短测</th>
-                <th>掉帧率</th>
-                <th>P95 输入延迟</th>
-              </tr>
-            </thead>
-            <tbody>
-              {baseline.rows.map((row) => (
-                <tr key={row.tier}>
-                  <td>
-                    <strong>{row.tier}</strong>{" "}
-                    {row.target_device && <span className="chip">本机</span>}
-                  </td>
-                  <td>{row.recommended_reserve_mib} MiB</td>
-                  <td>{row.max_heavy_concurrency}</td>
-                  <td>
-                    {row.synthetic_bench_status === "measured" ? (
-                      <span>
-                        通过 {row.passed_bench_count}/{row.measured_bench_count}
-                        {row.best_latency_ms != null ? ` · 最快 ${row.best_latency_ms} ms` : ""}
-                        {row.peak_mem_mib != null ? ` · 峰值 ${row.peak_mem_mib} MiB` : ""}
-                      </span>
-                    ) : (
-                      <span className="chip warn">待真机实测</span>
-                    )}
-                  </td>
-                  <td>{renderMatrixMetric(row.frame_drop_rate)}</td>
-                  <td>{renderMatrixMetric(row.input_latency_p95_ms)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p className="muted">暂无基准对照矩阵数据（待后台提供 <code>/api/device/baseline</code>）。</p>
-        )}
-      </section>
-
-      <div className="grid-2">
+      <details className="advanced">
+        <summary>查看各档设备的性能基准</summary>
         <section className="card stack">
           <div className="row">
             <div>
-              <h3>策略变更历史与回滚</h3>
-              <p className="muted">追加式不可篡改审计链；回滚只会新增更高版本，绝不抹除历史记录。</p>
+              <h3>不同内存配置的性能对比</h3>
+              <p className="muted">对照 8GB / 16GB / 24GB+ 资源保护目标；未在真机完成实测的指标一律标为「待真机实测」。</p>
             </div>
+            {baseline && (
+              <span className="chip">
+                当前档位：{baseline.device_tier} · {baseline.contains_fabricated_metrics ? "含模拟值" : "零虚构指标"}
+              </span>
+            )}
           </div>
-          <div className="row-left">
-            <input
-              type="text"
-              className="field-input"
-              aria-label="策略作用域"
-              value={policyScope}
-              onChange={(e) => setPolicyScope(e.target.value)}
-              placeholder="project:qinghe"
-            />
-            <button type="button" className="btn" onClick={() => void handleLoadHistory()}>
-              查看历史
-            </button>
-          </div>
-          {rollbackNotice && <div className="alert">{rollbackNotice}</div>}
-          {rollbackError && <div className="alert danger">{rollbackError}</div>}
-          {policyHistory.length === 0 ? (
-            <p className="muted">该作用域暂无已记录的策略版本。</p>
-          ) : (
+          {baseline && baseline.rows.length > 0 ? (
             <table>
               <thead>
                 <tr>
-                  <th>版本</th>
-                  <th>操作者 / 原因</th>
-                  <th>约束摘要</th>
-                  <th>操作</th>
+                  <th>内存档位</th>
+                  <th>建议前台预留</th>
+                  <th>重任务并发上限</th>
+                  <th>合成短测</th>
+                  <th>掉帧率</th>
+                  <th>P95 输入延迟</th>
                 </tr>
               </thead>
               <tbody>
-                {policyHistory.map((entry) => {
-                  const isCurrent = entry.version === latestVersion;
-                  const isConfirming = rollbackTarget === entry.version;
-                  return (
-                    <tr key={entry.id}>
-                      <td>
-                        <strong>v{entry.version}</strong>{" "}
-                        {isCurrent && <span className="chip">当前</span>}
-                        {entry.rollback_from_version != null && (
-                          <div className="muted" style={{ fontSize: 12 }}>
-                            回滚自 v{entry.rollback_from_version}
-                          </div>
-                        )}
-                      </td>
-                      <td>
-                        <div>{entry.actor || "—"}</div>
-                        <div className="muted" style={{ fontSize: 12.5 }}>
-                          {entry.reason || "—"}
-                        </div>
-                        <div className="muted" style={{ fontSize: 11.5 }}>
-                          <code>{entry.snapshot_sha256.slice(0, 12)}</code> · {formatTimestamp(entry.created_at)}
-                        </div>
-                      </td>
-                      <td style={{ fontSize: 12.5 }}>
-                        <div>{entry.policy.local_only ? "仅本地" : "允许评估云端"}</div>
-                        <div className="muted">
-                          上传 {entry.policy.allow_upload ? "开" : "关"} · 付费 {entry.policy.allow_paid_call ? "开" : "关"}
-                        </div>
-                      </td>
-                      <td>
-                        {isCurrent ? (
-                          <span className="muted">—</span>
-                        ) : isConfirming ? (
-                          <div className="stack" style={{ gap: 6 }}>
-                            <input
-                              type="text"
-                              className="field-input"
-                              aria-label="回滚原因"
-                              placeholder={`恢复至 v${entry.version}`}
-                              value={rollbackReason}
-                              onChange={(e) => setRollbackReason(e.target.value)}
-                              style={{ fontSize: 12.5, padding: "5px 8px" }}
-                            />
-                            <div className="row-left" style={{ gap: 6 }}>
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                disabled={rollbackBusy}
-                                onClick={() => void handleConfirmRollback(entry.version)}
-                              >
-                                确认回滚
-                              </button>
-                              <button
-                                type="button"
-                                className="btn"
-                                disabled={rollbackBusy}
-                                onClick={() => {
-                                  setRollbackTarget(null);
-                                  setRollbackReason("");
-                                }}
-                              >
-                                取消
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => {
-                              setRollbackTarget(entry.version);
-                              setRollbackReason(`恢复至 v${entry.version}`);
-                              setRollbackError("");
-                              setRollbackNotice("");
-                            }}
-                          >
-                            回滚至 v{entry.version}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {baseline.rows.map((row) => (
+                  <tr key={row.tier}>
+                    <td>
+                      <strong>{row.tier}</strong>{" "}
+                      {row.target_device && <span className="chip">本机</span>}
+                    </td>
+                    <td>{row.recommended_reserve_mib} MiB</td>
+                    <td>{row.max_heavy_concurrency}</td>
+                    <td>
+                      {row.synthetic_bench_status === "measured" ? (
+                        <span>
+                          通过 {row.passed_bench_count}/{row.measured_bench_count}
+                          {row.best_latency_ms != null ? ` · 最快 ${row.best_latency_ms} ms` : ""}
+                          {row.peak_mem_mib != null ? ` · 峰值 ${row.peak_mem_mib} MiB` : ""}
+                        </span>
+                      ) : (
+                        <span className="chip warn">待真机实测</span>
+                      )}
+                    </td>
+                    <td>{renderMatrixMetric(row.frame_drop_rate)}</td>
+                    <td>{renderMatrixMetric(row.input_latency_p95_ms)}</td>
+                  </tr>
+                ))}
               </tbody>
             </table>
-          )}
-        </section>
-
-        <section className="card stack">
-          <div className="row">
-            <div>
-              <h3>快过期额度提醒</h3>
-              <p className="muted">仅作只读到期提示，绝不自动消耗任何额度或触发计费调用。</p>
-            </div>
-            <span className="chip warn">绝不自动消耗</span>
-          </div>
-          {expiringQuotas.length === 0 ? (
-            <div className="alert">未来 7 天内暂无快过期的额度池（绝不自动消耗）。</div>
           ) : (
-            <div className="stack" style={{ gap: 10 }}>
-              {expiringQuotas.map((item) => (
-                <div key={`${item.entitlement_id}:${item.quota_pool_id}`} className="alert warn stack" style={{ gap: 4 }}>
-                  <div className="row">
-                    <strong>
-                      {item.provider} / {item.product}（{item.quota_pool_id}）
-                    </strong>
-                    <span className="chip warn">{item.never_auto_consume ? "绝不自动消耗" : "需人工确认"}</span>
-                  </div>
-                  <div>
-                    剩余：
-                    {item.remaining_units === null
-                      ? "未知（不虚构余额）"
-                      : `${item.remaining_units} ${item.unit_name || "units"}`}
-                    {" · "}
-                    距过期：{formatDurationFromNs(item.remaining_time)}（{formatTimestamp(item.expires_at)}）
-                  </div>
-                  <div style={{ fontSize: 12.5 }}>{item.message}</div>
-                </div>
-              ))}
-            </div>
+            <p className="muted">暂无基准对照矩阵数据（待后台提供 <code>/api/device/baseline</code>）。</p>
           )}
         </section>
-      </div>
-
-      <div className="grid-2">
-        <section className="card stack">
-          <div className="row">
-            <div>
-              <h3>离线回放评测（Eval Harness）</h3>
-              <p className="muted">使用安全替身运行 {evalCases.length} 条回归样例（零外发、零扣费）。</p>
-            </div>
-            <button type="button" className="btn btn-primary" disabled={busy} onClick={runEval}>
-              运行回归评测
-            </button>
-          </div>
-          {evalReport ? (
-            <div className={`alert ${evalReport.rollback_recommended ? "danger" : ""}`}>
-              <strong>
-                通过 {evalReport.passed}/{evalReport.total}（{Math.round(evalReport.pass_rate * 100)}%）
-              </strong>
-              <div>
-                上下文合计 {evalReport.total_context_bytes} B ·{" "}
-                {evalReport.rollback_recommended ? "检测到回归，建议回滚" : "未出现回归"}
-              </div>
-            </div>
-          ) : (
-            <ul style={{ margin: 0, paddingLeft: 18, color: "var(--muted)", fontSize: 13.5 }}>
-              {evalCases.map((c) => (
-                <li key={c.id}>
-                  <code>{c.id}</code>：{c.input}
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-
-        <section className="card stack">
-          <div className="row">
-            <div>
-              <h3>FluxMem 离线整理</h3>
-              <p className="muted">仅同范围去重与计算收敛度，新规则必须经你确认后才会启用。</p>
-            </div>
-            <button type="button" className="btn" disabled={busy} onClick={runConsolidate}>
-              整理青禾记忆
-            </button>
-          </div>
-          {consReport && (
-            <div className="alert warn">
-              去重 {consReport.deduplicated_count} 条 · 经历 {consReport.episode_count} 条（反例 {consReport.counterexample_count} 条）·
-              稳定性 {Math.round(consReport.stability_score * 100)}%
-              <div style={{ fontSize: 12.5, marginTop: 4 }}>{consReport.effectiveness_note}</div>
-            </div>
-          )}
-        </section>
-      </div>
+      </details>
 
       <section className="card stack">
-        <h3>MCP 可信工具目录（按步骤加载）</h3>
-        {mcpTools.length === 0 ? (
-          <p className="muted">暂无已索引的 MCP 工具摘要。</p>
+        <div className="row">
+          <div>
+            <h3>策略历史与恢复</h3>
+            <p className="muted">追加式不可篡改审计链；回滚只会新增更高版本，绝不抹除历史记录。</p>
+          </div>
+        </div>
+        <div className="row-left">
+          <input
+            type="text"
+            className="field-input"
+            aria-label="策略作用域"
+            value={policyScope}
+            onChange={(e) => setPolicyScope(e.target.value)}
+            placeholder="personal"
+          />
+          <button type="button" className="btn" onClick={() => void handleLoadHistory()}>
+            查看历史
+          </button>
+        </div>
+        {rollbackNotice && <div className="alert">{rollbackNotice}</div>}
+        {rollbackError && <div className="alert danger">{rollbackError}</div>}
+        {policyHistory.length === 0 ? (
+          <p className="muted">该作用域暂无已记录的策略版本。</p>
         ) : (
           <table>
             <thead>
               <tr>
-                <th>工具名</th>
-                <th>来源</th>
-                <th>说明</th>
-                <th>读写属性</th>
-                <th>所需授权</th>
+                <th>版本</th>
+                <th>操作者 / 原因</th>
+                <th>约束摘要</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
-              {mcpTools.map((t) => (
-                <tr key={`${t.server_id}:${t.name}`}>
-                  <td>
-                    <code>{t.name}</code>
-                  </td>
-                  <td>{t.server_id}</td>
-                  <td>{t.description}</td>
-                  <td>
-                    <span className={`chip ${t.read_only ? "" : "warn"}`}>{t.read_only ? "只读" : "有外部影响"}</span>
-                  </td>
-                  <td>{t.required_grants?.join(", ") || "无"}</td>
-                </tr>
-              ))}
+              {policyHistory.map((entry) => {
+                const isCurrent = entry.version === latestVersion;
+                const isConfirming = rollbackTarget === entry.version;
+                return (
+                  <tr key={entry.id}>
+                    <td>
+                      <strong>v{entry.version}</strong>{" "}
+                      {isCurrent && <span className="chip">当前</span>}
+                      {entry.rollback_from_version != null && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          回滚自 v{entry.rollback_from_version}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <div>{entry.actor || "—"}</div>
+                      <div className="muted" style={{ fontSize: 12.5 }}>
+                        {entry.reason || "—"}
+                      </div>
+                      <div className="muted" style={{ fontSize: 11.5 }}>
+                        <code>{entry.snapshot_sha256.slice(0, 12)}</code> · {formatTimestamp(entry.created_at)}
+                      </div>
+                    </td>
+                    <td style={{ fontSize: 12.5 }}>
+                      <div>{entry.policy.local_only ? "仅本地" : "允许评估云端"}</div>
+                      <div className="muted">
+                        上传 {entry.policy.allow_upload ? "开" : "关"} · 付费 {entry.policy.allow_paid_call ? "开" : "关"}
+                      </div>
+                    </td>
+                    <td>
+                      {isCurrent ? (
+                        <span className="muted">—</span>
+                      ) : isConfirming ? (
+                        <div className="stack" style={{ gap: 6 }}>
+                          <input
+                            type="text"
+                            className="field-input"
+                            aria-label="回滚原因"
+                            placeholder={`恢复至 v${entry.version}`}
+                            value={rollbackReason}
+                            onChange={(e) => setRollbackReason(e.target.value)}
+                            style={{ fontSize: 12.5, padding: "5px 8px" }}
+                          />
+                          <div className="row-left" style={{ gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={rollbackBusy}
+                              onClick={() => void handleConfirmRollback(entry.version)}
+                            >
+                              确认回滚
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={rollbackBusy}
+                              onClick={() => {
+                                setRollbackTarget(null);
+                                setRollbackReason("");
+                              }}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setRollbackTarget(entry.version);
+                            setRollbackReason(`恢复至 v${entry.version}`);
+                            setRollbackError("");
+                            setRollbackNotice("");
+                          }}
+                        >
+                          回滚至 v{entry.version}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
       </section>
+
+      <details className="advanced">
+        <summary>离线评测与记忆整理</summary>
+        <div className="grid-2">
+          <section className="card stack">
+            <div className="row">
+              <div>
+                <h3>离线评测</h3>
+                <p className="muted">{evalCases.length ? `本机有 ${evalCases.length} 条评测用例。` : "暂无评测用例。"}</p>
+              </div>
+              <button type="button" className="btn btn-primary" disabled={busy || !evalCases.length} onClick={runEval}>
+                运行回归评测
+              </button>
+            </div>
+            {evalReport ? (
+              <div className={`alert ${evalReport.rollback_recommended ? "danger" : ""}`}>
+                <strong>
+                  通过 {evalReport.passed}/{evalReport.total}（{Math.round(evalReport.pass_rate * 100)}%）
+                </strong>
+                <div>
+                  上下文合计 {evalReport.total_context_bytes} B ·{" "}
+                  {evalReport.rollback_recommended ? "检测到回归，建议回滚" : "未出现回归"}
+                </div>
+              </div>
+            ) : (
+              <ul style={{ margin: 0, paddingLeft: 18, color: "var(--muted)", fontSize: 13.5 }}>
+                {evalCases.map((c) => (
+                  <li key={c.id}>
+                    <code>{c.id}</code>：{c.input}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="card stack">
+            <div className="row">
+              <div>
+                <h3>整理本机记忆</h3>
+                <p className="muted">仅同范围去重与计算收敛度，新规则必须经你确认后才会启用。</p>
+              </div>
+              <button type="button" className="btn" disabled={busy} onClick={runConsolidate}>
+                整理个人记忆
+              </button>
+            </div>
+            {consReport && (
+              <div className="alert warn">
+                去重 {consReport.deduplicated_count} 条 · 经历 {consReport.episode_count} 条（反例 {consReport.counterexample_count} 条）·
+                稳定性 {Math.round(consReport.stability_score * 100)}%
+                <div style={{ fontSize: 12.5, marginTop: 4 }}>{consReport.effectiveness_note}</div>
+              </div>
+            )}
+          </section>
+        </div>
+      </details>
+
+      <MCPSettings tools={mcpTools} onRefresh={onRefresh} />
     </div>
   );
 }

@@ -1,11 +1,17 @@
 import { useState } from "react";
 import { formatCents, taskStatusLabel } from "../api/client";
-import type { LocalSourceSelection, Overview, Task } from "../types/linyan";
+import type { LocalSourceSelection, Overview, Project, Task } from "../types/linyan";
+import { LocalSourceSettings } from "./LocalSourceSettings";
 import { boundedError } from "./PathField";
 
 interface HomeViewProps {
   overview: Overview;
   localSources?: LocalSourceSelection[];
+  onCreateProject?: (title: string) => Promise<Project>;
+  onSaveLocalSources?: (sources: LocalSourceSelection[]) => void;
+  showFirstSteps?: boolean;
+  onRestoreBackup?: () => void;
+  onSkipGuide?: () => void;
   externalCostCents?: number;
   externalService?: string;
   externalSettingsRevision?: string;
@@ -20,30 +26,16 @@ interface HomeViewProps {
   onPauseTask: (taskId: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
   onResolveWaiting: (id: string, resolution: string, promote: boolean) => Promise<void>;
-  onSeedDemo: () => Promise<void>;
 }
-
-const STARTERS = [
-  {
-    label: "客户周报（不发）",
-    goal: "把本周的改动整理成客户周报，跟上周一样，不要出现内部代号，先别发。",
-    scope: "project:qinghe",
-  },
-  {
-    label: "报销精确核算",
-    goal: "核对本月差旅报销并按分精确汇总，标记重复和缺票据异常项。",
-    scope: "project:qinghe",
-  },
-  {
-    label: "15 秒短片准备",
-    goal: "在已有订阅内准备一条 15 秒产品短片，不额外花钱，也不要发布。",
-    scope: "project:qinghe",
-  },
-];
 
 export function HomeView({
   overview,
   localSources = [],
+  onCreateProject,
+  onSaveLocalSources,
+  showFirstSteps,
+  onRestoreBackup,
+  onSkipGuide,
   externalCostCents,
   externalService,
   externalSettingsRevision,
@@ -52,30 +44,29 @@ export function HomeView({
   onPauseTask,
   onCancelTask,
   onResolveWaiting,
-  onSeedDemo,
 }: HomeViewProps) {
+  const [projectTitle, setProjectTitle] = useState("");
+  const [projectBusy, setProjectBusy] = useState(false);
+  const [projectError, setProjectError] = useState("");
   const [goal, setGoal] = useState("");
-  const [scope, setScope] = useState("project:qinghe");
+  const [scope, setScope] = useState("personal");
   const [localOnly, setLocalOnly] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
-  const [externalApproval, setExternalApproval] = useState("");
   const [submitError, setSubmitError] = useState("");
   const sourceKey = ({ kind, path }: LocalSourceSelection) => `${kind}:${path}`;
   const activeSources = localSources.filter((source) => selectedSources.includes(sourceKey(source)));
   const staysLocal = localOnly || activeSources.length > 0;
   const externalEligible = !staysLocal && externalCostCents !== undefined && externalCostCents > 0 &&
     Boolean(externalSettingsRevision) && goal.trim() !== "" && !/周报|report|报销|核算|发票|短片|视频|分镜/.test(goal);
-  const approvalKey = JSON.stringify([goal, scope, externalCostCents, externalService, externalSettingsRevision]);
-  const approvedBudget = externalEligible && externalApproval === approvalKey ? externalCostCents : undefined;
+  const externalBudget = externalEligible ? externalCostCents : undefined;
 
-  const submit = async (text = goal, sc = scope, approveExternal = false) => {
-    if (!text.trim()) return;
+  const submit = async () => {
+    if (!goal.trim()) return;
     setSubmitting(true);
     setSubmitError("");
-    setExternalApproval("");
     try {
-      await onCreateTask(text.trim(), sc, staysLocal, activeSources, approveExternal ? approvedBudget : undefined);
+      await onCreateTask(goal.trim(), scope, staysLocal, activeSources, externalBudget);
       setGoal("");
       setSelectedSources([]);
     } catch (cause) {
@@ -85,27 +76,37 @@ export function HomeView({
     }
   };
 
+  async function createProject() {
+    if (!onCreateProject || projectBusy || !projectTitle.trim()) return;
+    setProjectBusy(true);
+    setProjectError("");
+    try {
+      const project = await onCreateProject(projectTitle.trim());
+      setScope(project.scope);
+      setProjectTitle("");
+    } catch (cause) {
+      setProjectError(boundedError(cause, "无法创建项目。"));
+    } finally {
+      setProjectBusy(false);
+    }
+  }
+
   return (
     <div className="stack">
       <section className="hero-card">
         <div className="row">
-          <span className="mono">主脑 · 唯一入口</span>
-          <div className="row-left">
-            <span className="chip dark">永久免费 · 无会员门槛</span>
-            <span className="chip dark">本次调用费用上限 {formatCents(approvedBudget ?? 0)}</span>
-          </div>
+          <span className="mono">助手</span>
+          <span className="chip dark">{externalEligible ? "外部调用待确认" : staysLocal ? "本机处理" : "未授权外发"}</span>
         </div>
-        <h2 style={{ marginTop: 8, fontSize: 22, fontWeight: 560 }}>
-          {overview.persona ? `${overview.persona.name}随时待命` : "想把什么事做完？"}
+        <h2 style={{ marginTop: 12 }}>
+          {overview.persona ? `想让${overview.persona.name}帮你做什么？` : "想把什么事做完？"}
         </h2>
         <textarea
           aria-label="主对话输入框"
-          placeholder="例如：把本周的改动整理成客户周报，跟上周一样，不要出现内部代号，先别发。"
+          placeholder="描述你想完成的事"
           value={goal}
-          onChange={(e) => {
-            setGoal(e.target.value);
-            setExternalApproval("");
-          }}
+          disabled={submitting}
+          onChange={(event) => setGoal(event.target.value)}
         />
         {localSources.length > 0 && (
           <fieldset className="stack" style={{ marginTop: 12 }}>
@@ -122,7 +123,6 @@ export function HomeView({
                     onChange={(event) => {
                       setSelectedSources((current) => event.target.checked
                         ? [...current, key] : current.filter((item) => item !== key));
-                      setExternalApproval("");
                     }}
                   />
                   {source.kind === "git" ? "Git" : "文件夹"} · {source.path}
@@ -131,27 +131,16 @@ export function HomeView({
             })}
           </fieldset>
         )}
-        {externalEligible && (
-          <label className="toggle" style={{ marginTop: 12 }}>
-            <input
-              type="checkbox"
-              checked={externalApproval === approvalKey}
-              disabled={submitting}
-              onChange={(event) => setExternalApproval(event.target.checked ? approvalKey : "")}
-            />
-            允许将此任务目标上传至 {externalService || "所配置的外部服务"} 并付费调用一次（预计 {formatCents(externalCostCents ?? 0)}，按此金额设定任务上限）
-          </label>
-        )}
+        {externalEligible && <p className="muted">{externalService} · 预计 {formatCents(externalBudget ?? 0)}，可在执行前核对内容与授权。</p>}
         <div className="row" style={{ marginTop: 12 }}>
           <div className="row-left">
-            <label className="toggle" style={{ color: "#d9efdf" }}>
+            <label className="toggle">
               <input
                 type="checkbox"
                 checked={staysLocal}
                 disabled={submitting || activeSources.length > 0}
                 onChange={(event) => {
                   setLocalOnly(event.target.checked);
-                  setExternalApproval("");
                 }}
               />
               仅本机处理
@@ -159,36 +148,48 @@ export function HomeView({
             <select
               className="field-select"
               value={scope}
-              onChange={(e) => {
-                setScope(e.target.value);
-                setExternalApproval("");
-              }}
+              aria-label="当前空间"
+              disabled={submitting}
+              onChange={(event) => setScope(event.target.value)}
               style={{ padding: "4px 10px", fontSize: 13 }}
             >
-              <option value="project:qinghe">青禾（project:qinghe）</option>
-              <option value="project:xinglan">星岚（隔离示例）</option>
               <option value="personal">个人空间</option>
+              {overview.projects.map((project) => <option key={project.id} value={project.scope}>{project.title}</option>)}
             </select>
           </div>
           <div className="row-left">
-            {STARTERS.map((s) => (
-              <button
-                key={s.label}
-                type="button"
-                className="btn btn-ghost"
-                disabled={submitting}
-                onClick={() => submit(s.goal, s.scope)}
-              >
-                {s.label}
-              </button>
-            ))}
-            <button type="button" className="btn btn-brand" disabled={submitting || !goal.trim()} onClick={() => submit(goal, scope, true)}>
-              {submitting ? "执行中…" : "开始处理"}
+            <button type="button" className="btn btn-brand" disabled={submitting || !goal.trim()} onClick={() => submit()}>
+              {submitting ? "处理中…" : externalEligible ? "查看外部调用" : "开始处理"}
             </button>
           </div>
         </div>
         {submitError && <p className="alert danger" role="alert">{submitError}</p>}
       </section>
+
+      {onSaveLocalSources && (
+        <div className="stack">
+          <details className="card">
+            <summary>添加本机来源</summary>
+            <LocalSourceSettings sources={localSources} onSave={onSaveLocalSources} embedded />
+          </details>
+          {onCreateProject && (
+            <details className="card">
+              <summary>新建项目</summary>
+              <form className="row-left local-source-form" onSubmit={(event) => { event.preventDefault(); void createProject(); }}>
+                <label className="stack">项目名称<input className="field-input" value={projectTitle} disabled={projectBusy} onChange={(event) => setProjectTitle(event.target.value)} /></label>
+                <button className="btn btn-primary" disabled={projectBusy || !projectTitle.trim()}>创建项目</button>
+              </form>
+              {projectError && <p className="alert danger" role="alert">{projectError}</p>}
+            </details>
+          )}
+          {showFirstSteps && (
+            <div className="row-left">
+              <button type="button" className="btn" onClick={onRestoreBackup}>从备份恢复</button>
+              <button type="button" className="btn" onClick={onSkipGuide}>跳过引导</button>
+            </div>
+          )}
+        </div>
+      )}
 
       {overview.waiting.length > 0 && (
         <section className="card">
@@ -241,19 +242,15 @@ export function HomeView({
       <section className="card">
         <div className="row" style={{ marginBottom: 14 }}>
           <div>
-            <h3>正在进行与近期任务</h3>
-            <p className="muted">展开任一任务才进入多窗格工作台；暂停与取消始终可响应。</p>
+            <h3>最近任务</h3>
+            <p className="muted">打开任务查看进度、结果和核验记录。</p>
           </div>
-          {overview.tasks.length === 0 && (
-            <button type="button" className="btn" onClick={onSeedDemo}>
-              加载虚构演示数据
-            </button>
-          )}
+
         </div>
 
         {overview.tasks.length === 0 ? (
           <div className="empty-state">
-            暂无任务。可点击上方快捷体验，或加载虚构演示场景（青禾周报 / 报销核算 / 产品短片）。
+            暂无任务。输入你的目标，开始第一次对话。
           </div>
         ) : (
           <div className="stack" style={{ gap: 12 }}>
@@ -261,9 +258,8 @@ export function HomeView({
               <article
                 key={t.id}
                 style={{
-                  border: "1px solid var(--line)",
-                  borderRadius: 14,
-                  padding: "14px 18px",
+                  borderTop: "1px solid var(--line)",
+                  padding: "14px 0",
                   display: "grid",
                   gap: 8,
                 }}
@@ -275,7 +271,7 @@ export function HomeView({
                       {taskStatusLabel(t.status)}
                     </span>
                     <span className="muted" style={{ fontSize: 12 }}>
-                      {t.scope} · 修订 v{t.revision} · 预算上限 {formatCents(t.budget_cap_cents)}
+                      {t.scope} · 修订 v{t.revision}
                     </span>
                   </div>
                   <div className="row-left">
@@ -290,7 +286,7 @@ export function HomeView({
                       </button>
                     )}
                     <button type="button" className="btn btn-primary" onClick={() => onOpenTask(t.id)}>
-                      展开工作台
+                      查看详情
                     </button>
                   </div>
                 </div>

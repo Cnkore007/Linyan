@@ -65,8 +65,8 @@ func (r *Router) AdapterByID(id string) runtime.ExecutorAdapter {
 	return nil
 }
 
-// Plan filters adapters by operation, locality, upload/paid/budget policy, and governor headroom,
-// ALWAYS prioritizing deterministic local programs for deterministic operations.
+// Plan filters adapters by operation, determinism, authorization, and governor headroom
+// before ranking eligible candidates.
 func (r *Router) Plan(ctx context.Context, req core.CapabilityRequest) (core.ExecutionPlan, runtime.ExecutorAdapter) {
 	now := time.Now().UTC()
 	var excluded []core.CandidateExclusion
@@ -105,7 +105,7 @@ func (r *Router) Plan(ctx context.Context, req core.CapabilityRequest) (core.Exe
 				continue
 			}
 		}
-		if isConfigured && req.Deterministic {
+		if req.Deterministic && !a.Deterministic() {
 			excluded = append(excluded, core.CandidateExclusion{Candidate: a.ID(), Reason: "此任务需要确定性执行"})
 			continue
 		}
@@ -131,20 +131,15 @@ func (r *Router) Plan(ctx context.Context, req core.CapabilityRequest) (core.Exe
 			excluded = append(excluded, core.CandidateExclusion{Candidate: a.ID(), Reason: "超出本次费用上限"})
 			continue
 		}
-		if r.gov != nil && a.EstimatedMemMiB() >= 512 && (!govStatus.HeavyAllowed || govStatus.AvailableNewMiB < a.EstimatedMemMiB()) {
+		if r.gov != nil && a.EstimatedMemMiB() >= governor.HeavyMemoryMinMiB && (!govStatus.HeavyAllowed || govStatus.AvailableNewMiB < a.EstimatedMemMiB()) {
 			excluded = append(excluded, core.CandidateExclusion{Candidate: a.ID(), Reason: "本机资源紧张或前台保护生效"})
 			continue
 		}
 
+		// An estimate can restrict authorization, but must not outweigh quality feedback.
 		score := 0.0
-		if req.Deterministic && a.Deterministic() {
-			score += 100.0
-		}
 		if isLocal {
 			score += 20.0
-		}
-		if cost == 0 {
-			score += 10.0
 		}
 		if req.PreferredEngineID != "" && a.ID() == req.PreferredEngineID {
 			score += 50.0

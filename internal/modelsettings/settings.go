@@ -110,6 +110,13 @@ func Open(dataDir string, keys keychain.Store, router *routing.Router) (*Service
 	return s, nil
 }
 
+// LocalSnapshot returns only the mode and local settings without accessing Keychain.
+func (s *Service) LocalSnapshot() (string, Local) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.Mode, s.state.Local
+}
+
 func (s *Service) Get() Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()

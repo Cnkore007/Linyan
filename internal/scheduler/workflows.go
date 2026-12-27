@@ -16,38 +16,62 @@ type CommitEntry struct {
 	Merged  bool   `json:"merged"`
 }
 
-// DeduplicateCommits merges duplicate commit summaries while preserving all source refs.
+// DeduplicateCommits groups legacy summaries while preserving their stable source IDs.
 func DeduplicateCommits(raw []string) ([]CommitEntry, []string) {
 	seen := make(map[string]int)
 	var entries []CommitEntry
 	var sources []string
-	for i, line := range raw {
-		clean := strings.TrimSpace(line)
+	for _, line := range raw {
+		clean := strings.Join(strings.Fields(line), " ")
 		if clean == "" {
 			continue
 		}
-		src := fmt.Sprintf("commit-%d", i+1)
+		source := weeklyLegacySource(clean)
 		key := strings.ToLower(clean)
-		if idx, ok := seen[key]; ok {
-			entries[idx].Source += ", " + src
+		if index, exists := seen[key]; exists {
+			entry := &entries[index]
+			if clean < entry.Summary {
+				entry.Summary = clean
+			}
+			if !strings.Contains(entry.Source, source) {
+				entry.Source += ", " + source
+				sources = append(sources, source)
+			}
 			continue
 		}
 		seen[key] = len(entries)
-		entries = append(entries, CommitEntry{
-			ID:      fmt.Sprintf("chg-%d", len(entries)+1),
-			Summary: clean,
-			Source:  src,
-			Merged:  true,
-		})
-		sources = append(sources, src)
+		entries = append(entries, CommitEntry{ID: source, Summary: clean, Source: source, Merged: true})
+		sources = append(sources, source)
 	}
+	for i := range entries {
+		refs := strings.Split(entries[i].Source, ", ")
+		sort.Strings(refs)
+		entries[i].Source = strings.Join(refs, ", ")
+		entries[i].ID = refs[0]
+	}
+	sort.Strings(sources)
 	return entries, sources
+}
+
+const (
+	weeklyMissingTemplateNote = "- 未找到该客户上期已采纳终稿，当前采用通用版式，等待确认。"
+	weeklyNoAvailableChanges  = "- 未提供本期变更记录，无法确认进度。"
+	weeklyNoSourceRelease     = "- 所附资料待核对，尚无本期发布依据。"
+	weeklyNoBlockingRisk      = "- 暂无阻断性风险。"
+	weeklyNoConfirmedRelease  = "- 暂无已核实的上线变更。"
+	weeklyDeliveryBoundary    = "- 仅在本机生成可编辑草稿，未加载发送工具，未对外发送。"
+)
+
+func weeklyScopeLine(task core.Task, timeRange string) string {
+	if timeRange == "" {
+		timeRange = "本周"
+	}
+	return fmt.Sprintf("范围：%s｜周期：%s", task.Scope, timeRange)
 }
 
 func buildWeeklyReportDraft(
 	task core.Task,
-	commits []CommitEntry,
-	releaseReceipts []string,
+	rows []weeklyReportRow,
 	riskFirst bool,
 	hasTemplate bool,
 	timeRange string,
@@ -59,58 +83,43 @@ func buildWeeklyReportDraft(
 	var changeLines []string
 
 	if !hasTemplate {
-		riskLines = append(riskLines, "- 未找到该客户上期已采纳终稿，当前采用通用版式，等待确认。")
+		riskLines = append(riskLines, weeklyMissingTemplateNote)
 	}
-	if len(releaseReceipts) == 0 {
-		if localSection != "" {
-			riskLines = append(riskLines, "- 尚未收到发布回执，本地来源仅用于核对提交与资料。")
-		} else {
-			riskLines = append(riskLines, "- 本周改动仅有合并记录，尚未收到发布回执；状态标注为「已合并，待确认上线」。")
-		}
-	} else {
-		for _, r := range releaseReceipts {
-			changeLines = append(changeLines, fmt.Sprintf("- 发布回执：%s（已确认上线）", r))
-		}
-	}
-
 	if forceUnsupportedClaim != "" {
 		changeLines = append(changeLines, fmt.Sprintf("- %s", forceUnsupportedClaim))
 	}
 
-	for _, c := range commits {
-		summary := c.Summary
-		for _, term := range forbiddenTerms {
-			if term != "" {
-				summary = strings.ReplaceAll(summary, term, "[已屏蔽]")
-			}
+	for _, row := range rows {
+		summary := weeklySummary(row.Summary, forbiddenTerms)
+		sources := strings.Join(row.Sources, ", ")
+		if len(row.Receipts) == 0 {
+			riskLines = append(riskLines, fmt.Sprintf("- %s（%s｜来源：%s）", summary, weeklyPending, sources))
+			continue
 		}
-		statusLabel := "已合并，待确认上线"
-		if len(releaseReceipts) > 0 {
-			statusLabel = "已合并并关联发布回执"
+		changeLines = append(changeLines, fmt.Sprintf("- %s（%s｜来源：%s｜发布回执：%s）",
+			summary, weeklyReleased, sources, strings.Join(row.receiptIDs(), ", ")))
+	}
+	if len(rows) == 0 {
+		if localSection == "" {
+			riskLines = append(riskLines, weeklyNoAvailableChanges)
+		} else {
+			riskLines = append(riskLines, weeklyNoSourceRelease)
 		}
-		changeLines = append(changeLines, fmt.Sprintf("- %s（%s｜来源：%s）", summary, statusLabel, c.Source))
 	}
 
 	if len(riskLines) == 0 {
-		riskLines = append(riskLines, "- 暂无阻断性风险。")
+		riskLines = append(riskLines, weeklyNoBlockingRisk)
 	}
 	if len(changeLines) == 0 {
-		if localSection == "" {
-			changeLines = append(changeLines, "- 本周无新增提交记录。")
-		} else {
-			changeLines = append(changeLines, "- 本周变更依据下方的本地来源。")
-		}
-	}
-	if timeRange == "" {
-		timeRange = "本周"
+		changeLines = append(changeLines, weeklyNoConfirmedRelease)
 	}
 
 	riskSection := "## 风险与待确认\n\n" + strings.Join(riskLines, "\n")
 	changeSection := "## 本周变更\n\n" + strings.Join(changeLines, "\n")
-	footer := "## 交付与授权边界\n\n- 仅在本机生成可编辑草稿，未加载发送工具，未对外发送。"
+	footer := "## 交付与授权边界\n\n" + weeklyDeliveryBoundary
 
 	var sections []string
-	sections = append(sections, fmt.Sprintf("# %s\n\n范围：%s｜周期：%s", task.Title, task.Scope, timeRange))
+	sections = append(sections, fmt.Sprintf("# %s\n\n%s", task.Title, weeklyScopeLine(task, timeRange)))
 	if riskFirst {
 		sections = append(sections, riskSection, changeSection)
 	} else {
@@ -191,31 +200,17 @@ func computeExpenseAudit(items []ExpenseItem) ExpenseAuditSummary {
 	return sum
 }
 
-func buildShortVideoStoryboard(task core.Task, dec core.RouteDecision) string {
-	missing := "无"
-	if len(dec.MissingItems) > 0 {
-		missing = strings.Join(dec.MissingItems, "；")
-	}
-	return fmt.Sprintf(`# %s · 15 秒三镜分镜与权益核对
+func buildShortVideoStoryboard(task core.Task) string {
+	return fmt.Sprintf(`# %s · 15 秒分镜草稿
 
-## 宗门路由结论
+创作要求　%s
 
-- 选择路径：%s（%s）
-- 为什么选择：%s
-- 可能扣哪里：%s
-- 还缺什么：%s
+| 镜头 | 时长 | 画面 | 素材 |
+|---|---|---|---|
+| 01 | 0–5 秒 | 从用户遇到的问题切入 | 使用场景 |
+| 02 | 5–10 秒 | 展示解决问题的关键步骤 | 操作录屏 |
+| 03 | 10–15 秒 | 展示完成后的效果 | 成果特写 |
 
-## 本地三镜分镜（未外发、未扣费）
-
-| 镜号 | 时长 | 画面描述 | 字幕 | 素材 |
-|---|---|---|---|---|
-| 01 | 0–5s | 工作台极简首页展示主对话与「等你处理」队列 | 只留最重要的事 | 本地录屏片段 A |
-| 02 | 5–10s | 展开周报草稿与盲审证据，标注「已合并，待确认上线」 | 每句结论都有依据 | 本地录屏片段 B |
-| 03 | 10–15s | 展示离线传承导出与零额外支出提示 | 资料在你手里 | 品牌收尾卡 |
-
-## 边界说明
-
-- 未授权发布，成片仅进入本地验收。
-- 如仅网页入口可用，请核对页面点数后由你手动提交生成。
-`, task.Title, dec.Selected, dec.Mode, dec.WhyChosen, dec.PotentialChargeSource, missing)
+已在本机整理分镜和素材清单，尚未生成或发布视频。
+`, task.Title, task.Goal)
 }

@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/api"
-	"github.com/Cnkore007/Linyan/internal/demo"
-	"github.com/Cnkore007/Linyan/internal/eval"
 	"github.com/Cnkore007/Linyan/internal/governor"
 	"github.com/Cnkore007/Linyan/internal/keychain"
 	"github.com/Cnkore007/Linyan/internal/learning"
@@ -25,7 +23,6 @@ import (
 	"github.com/Cnkore007/Linyan/internal/routing"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
-	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
@@ -76,10 +73,9 @@ func main() {
 	dataDir := flag.String("data-dir", defaultData, "Local persistent directory for SQLite and backups")
 	skillsDir := flag.String("skills-dir", "", "Optional directory containing extra SKILL.md folders")
 	staticDir := flag.String("static-dir", "", "Optional built frontend dist directory to serve")
-	seedDemo := flag.Bool("seed-demo", false, "Idempotently seed synthetic demo scenarios on startup")
 	allowRemote := flag.Bool("allow-remote", false, "Allow non-loopback bind (requires --pairing-code)")
 	pairingCode := flag.String("pairing-code", "", "One-time pairing code required when --allow-remote is enabled")
-	nativePollInterval := flag.Duration("native-poll-interval", 15*time.Second, "Background native OS signal polling interval (0 to disable)")
+	nativePollInterval := flag.Duration("native-poll-interval", 5*time.Second, "Background native OS signal polling interval (0 to disable)")
 	clusterToken := flag.String("cluster-token", "", "Optional shared bearer token to mount authenticated /cluster/leases/* endpoints")
 	acpEndpoint := flag.String("acp-endpoint", "", "Optional ACP JSON-RPC HTTP endpoint to register in router")
 	acpModel := flag.String("acp-model", "", "Optional model name for the ACP adapter")
@@ -123,7 +119,6 @@ func main() {
 		}
 	}
 
-	sec := sect.NewLedger(st)
 	gov := governor.New(governor.DefaultConfig())
 	router := routing.NewRouter(
 		gov,
@@ -145,9 +140,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("linyan-daemon: open model settings: %v", err)
 	}
-	sched := scheduler.New(st, mem, sk, ranker, sec, gov, router)
-	evalH := eval.NewHarness(st, sched)
-	_ = evalH.SeedDefaultCases(ctx)
+	sched := scheduler.New(st, mem, sk, ranker, gov, router)
 
 	mcpCat := mcp.NewCatalog()
 	_ = mcpCat.RegisterServer(mcp.ServerConfig{
@@ -156,21 +149,14 @@ func main() {
 		Version:       "1.0.0",
 		Transport:     "inmemory",
 		Trusted:       true,
-		AllowedScopes: []string{"personal", "project:qinghe"},
+		AllowedScopes: []string{"personal"},
 	})
 	_, _ = mcpCat.DiscoverTools(ctx, "builtin-local", builtinToolLister{})
 
 	if rec, err := sched.ReconcileOnStartup(ctx); err == nil && rec > 0 {
 		log.Printf("linyan-daemon: startup reconciled %d interrupted/unknown item(s)", rec)
 	}
-	if *seedDemo {
-		if err := demo.Seed(ctx, st, mem, sec, sched); err != nil {
-			log.Fatalf("linyan-daemon: seed demo: %v", err)
-		}
-		log.Printf("linyan-daemon: demo dataset ready")
-	}
-
-	srv := api.NewServer(st, mem, sk, ranker, sec, gov, sched, *dataDir, *staticDir)
+	srv := api.NewServer(st, mem, sk, ranker, gov, sched, *dataDir, *staticDir)
 	srv.SetMCPCatalog(mcpCat)
 	srv.SetModelSettings(models)
 	srv.SetAuthConfig(api.AuthConfig{
@@ -191,13 +177,13 @@ func main() {
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
+				sigCtx, sigCancel := context.WithTimeout(pollCtx, 2*time.Second)
+				gov.ApplyNativeSignals(sigCtx)
+				sigCancel()
 				select {
 				case <-pollCtx.Done():
 					return
 				case <-ticker.C:
-					sigCtx, sigCancel := context.WithTimeout(pollCtx, 2*time.Second)
-					gov.ApplyNativeSignals(sigCtx)
-					sigCancel()
 				}
 			}
 		}(*nativePollInterval)

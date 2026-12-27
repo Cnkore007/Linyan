@@ -14,7 +14,6 @@ import (
 	"github.com/Cnkore007/Linyan/internal/routing"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
-	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
@@ -42,12 +41,11 @@ func TestRemotePairingAuthAndRevocation(t *testing.T) {
 	ranker := learning.New(st)
 	sk := skills.NewRegistry(st, ranker)
 	_ = sk.SeedBuiltins(context.Background())
-	sec := sect.NewLedger(st)
 	gov := governor.New(governor.DefaultConfig())
 	router := routing.NewRouter(gov, ranker, runtime.NewLocalDeterministicAdapter("local-deterministic"))
-	sched := scheduler.New(st, mem, sk, ranker, sec, gov, router)
+	sched := scheduler.New(st, mem, sk, ranker, gov, router)
 
-	srv := NewServer(st, mem, sk, ranker, sec, gov, sched, t.TempDir(), "")
+	srv := NewServer(st, mem, sk, ranker, gov, sched, t.TempDir(), "")
 	srv.SetAuthConfig(AuthConfig{AllowRemote: true, PairingCode: "pair-once-99"})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()

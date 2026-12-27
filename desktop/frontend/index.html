@@ -6,7 +6,34 @@
     <title>灵衍 · Linyan</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="lake">
+      <div id="backdrop"></div>
+      <canvas></canvas
+      ><button id="orb" aria-label="拖动粒子团，点击展开或收起灵衍"></button>
+      <section id="adapt" hidden>
+        <header><strong></strong><small role="status"></small></header>
+        <div hidden><button hidden>重试</button><button>检测完成</button></div>
+      </section>
+      <section id="preferences" hidden inert>
+        <aside>
+          <button id="return" type="button">返回</button>
+          <nav aria-label="设定分类"></nav>
+          <div id="status" role="status">本机保存</div>
+        </aside>
+        <header>
+          <div id="name"></div>
+          <label id="search"
+            ><input
+              id="find"
+              placeholder="查找设定"
+              aria-label="查找设定"
+              autocomplete="off" /></label
+          ><button id="close" aria-label="收起">×</button>
+        </header>
+        <section id="pane" tabindex="-1"></section>
+      </section>
+      <div id="root" inert></div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -63,19 +63,19 @@ func Open(path string) (*Store, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("store: pragma journal_mode: %w", err)
 		}
-		if _, err := db.Exec(`PRAGMA synchronous = NORMAL;`); err != nil {
+		if _, err := db.Exec(`PRAGMA synchronous = FULL;`); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("store: pragma synchronous: %w", err)
 		}
 	}
 
-	if _, err := db.Exec(schemaSQL); err != nil {
+	if _, err := db.Exec(schemaSQL + draftEditSchema + externalRecoverySchema + localModelSchema + weeklyReviewSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate schema: %w", err)
 	}
-	if err := ensureEntitlementColumns(db); err != nil {
+	if err := migrateEvidenceVersions(context.Background(), db); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("store: migrate entitlements: %w", err)
+		return nil, fmt.Errorf("store: migrate evidence versions: %w", err)
 	}
 	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', '1')`); err != nil {
 		_ = db.Close()
@@ -85,50 +85,7 @@ func Open(path string) (*Store, error) {
 	return &Store{db: db, path: path, memory: isMem}, nil
 }
 
-// ensureEntitlementColumns upgrades pre-M3 SQLite databases idempotently by adding
-// provenance columns (source, fetched_at, effective_at, evidence_meta_json) if missing.
-func ensureEntitlementColumns(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(entitlements)`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	existing := make(map[string]bool)
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notNull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
-			return err
-		}
-		existing[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	additions := []struct {
-		name string
-		ddl  string
-	}{
-		{"source", `ALTER TABLE entitlements ADD COLUMN source TEXT NOT NULL DEFAULT ''`},
-		{"fetched_at", `ALTER TABLE entitlements ADD COLUMN fetched_at TEXT`},
-		{"effective_at", `ALTER TABLE entitlements ADD COLUMN effective_at TEXT`},
-		{"evidence_meta_json", `ALTER TABLE entitlements ADD COLUMN evidence_meta_json TEXT NOT NULL DEFAULT '{}'`},
-	}
-	for _, col := range additions {
-		if !existing[col.name] {
-			if _, err := db.Exec(col.ddl); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// DB exposes the underlying *sql.DB for specialized package queries (e.g., atomic reservations).
+// DB exposes the underlying *sql.DB for specialized package queries.
 func (s *Store) DB() *sql.DB { return s.db.(*sql.DB) }
 
 // SQLQueries is the query surface shared by a store and its transactional view.
@@ -636,10 +593,10 @@ func (s *Store) InsertEvidence(ctx context.Context, e core.Evidence) error {
 		e.CreatedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT OR REPLACE INTO evidences(id, task_id, run_id, artifact_id, check_method, input_digest,
+		INSERT OR REPLACE INTO evidences(id, task_id, run_id, artifact_id, artifact_version, artifact_content_sha256, check_method, input_digest,
 			observations_json, unverified_items_json, findings_json, verdict, independent_review, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ID, e.TaskID, e.RunID, e.ArtifactID, e.CheckMethod, e.InputDigest,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ID, e.TaskID, e.RunID, e.ArtifactID, e.ArtifactVersion, e.ArtifactContentSHA256, e.CheckMethod, e.InputDigest,
 		mustJSON(e.Observations, "[]"), mustJSON(e.UnverifiedItems, "[]"),
 		mustJSON(e.Findings, "[]"), e.Verdict, boolInt(e.IndependentReview), formatTime(e.CreatedAt),
 	)
@@ -648,7 +605,7 @@ func (s *Store) InsertEvidence(ctx context.Context, e core.Evidence) error {
 
 func (s *Store) ListEvidencesByTask(ctx context.Context, taskID string) ([]core.Evidence, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, task_id, run_id, artifact_id, check_method, input_digest,
+		SELECT id, task_id, run_id, artifact_id, artifact_version, artifact_content_sha256, check_method, input_digest,
 			observations_json, unverified_items_json, findings_json, verdict, independent_review, created_at
 		FROM evidences WHERE task_id = ? ORDER BY created_at DESC`, taskID)
 	if err != nil {
@@ -660,7 +617,7 @@ func (s *Store) ListEvidencesByTask(ctx context.Context, taskID string) ([]core.
 		var e core.Evidence
 		var obs, unv, fin, created string
 		var ind int
-		if err := rows.Scan(&e.ID, &e.TaskID, &e.RunID, &e.ArtifactID, &e.CheckMethod, &e.InputDigest,
+		if err := rows.Scan(&e.ID, &e.TaskID, &e.RunID, &e.ArtifactID, &e.ArtifactVersion, &e.ArtifactContentSHA256, &e.CheckMethod, &e.InputDigest,
 			&obs, &unv, &fin, &e.Verdict, &ind, &created); err != nil {
 			return nil, err
 		}
@@ -951,6 +908,11 @@ func (s *Store) ListMemoryNodes(ctx context.Context, scope string) ([]core.Memor
 }
 
 func (s *Store) SearchMemoryFTS(ctx context.Context, allowedScopes []string, query string, limit int) ([]string, error) {
+	return s.SearchMemoryFTSFiltered(ctx, allowedScopes, query, limit, nil)
+}
+
+// SearchMemoryFTSFiltered applies accept to ranked IDs before counting them toward limit.
+func (s *Store) SearchMemoryFTSFiltered(ctx context.Context, allowedScopes []string, query string, limit int, accept func(string) bool) ([]string, error) {
 	ftsExpr := BuildFTSQuery(query)
 	if ftsExpr == "" || len(allowedScopes) == 0 {
 		return nil, nil
@@ -965,9 +927,12 @@ func (s *Store) SearchMemoryFTS(ctx context.Context, allowedScopes []string, que
 		placeholders[i] = "?"
 		args = append(args, sc)
 	}
-	args = append(args, limit)
 	sqlQ := `SELECT node_id FROM memory_fts WHERE memory_fts MATCH ? AND scope IN (` +
-		strings.Join(placeholders, ",") + `) ORDER BY bm25(memory_fts) LIMIT ?`
+		strings.Join(placeholders, ",") + `) ORDER BY bm25(memory_fts), node_id`
+	if accept == nil {
+		sqlQ += ` LIMIT ?`
+		args = append(args, limit)
+	}
 	rows, err := s.db.QueryContext(ctx, sqlQ, args...)
 	if err != nil {
 		return nil, err
@@ -979,7 +944,12 @@ func (s *Store) SearchMemoryFTS(ctx context.Context, allowedScopes []string, que
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		if accept == nil || accept(id) {
+			ids = append(ids, id)
+			if len(ids) == limit {
+				break
+			}
+		}
 	}
 	return ids, rows.Err()
 }
@@ -1026,45 +996,85 @@ func (s *Store) ListMemoryEdges(ctx context.Context) ([]core.MemoryEdge, error) 
 	return out, rows.Err()
 }
 
-// ForgetMemoryNode atomically removes a memory node, all touching edges, its FTS5
-// entry, and derived routing_feedback rows, then records a tombstone so backup
-// merges never silently resurrect the forgotten memory.
+// ForgetMemoryNode removes a memory and its derived data atomically.
 func (s *Store) ForgetMemoryNode(ctx context.Context, nodeID, reason string) error {
-	tx, err := s.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	if _, inTransaction := s.db.(*sql.Tx); !inTransaction {
+		return s.Transaction(ctx, func(tx *Store) error { return tx.ForgetMemoryNode(ctx, nodeID, reason) })
 	}
-	defer tx.Rollback()
-
 	var scope string
-	err = tx.QueryRowContext(ctx, `SELECT scope FROM memory_nodes WHERE id = ?`, nodeID).Scan(&scope)
+	err := s.db.QueryRowContext(ctx, `SELECT scope FROM memory_nodes WHERE id = ?`, nodeID).Scan(&scope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	return s.ApplyMemoryTombstone(ctx, core.MemoryTombstone{NodeID: nodeID, Scope: scope, Reason: reason})
+}
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE node_id = ?`, nodeID); err != nil {
+// ApplyMemoryTombstone merges a deletion record, including when the node has
+// yet to be imported. A colliding identifier in another scope is left alone.
+func (s *Store) ApplyMemoryTombstone(ctx context.Context, tomb core.MemoryTombstone) error {
+	if _, inTransaction := s.db.(*sql.Tx); !inTransaction {
+		return s.Transaction(ctx, func(tx *Store) error { return tx.ApplyMemoryTombstone(ctx, tomb) })
+	}
+	if tomb.NodeID == "" || tomb.Scope == "" {
+		return errors.New("store: tombstone requires a memory ID and scope")
+	}
+	var scope string
+	err := s.db.QueryRowContext(ctx, `SELECT scope FROM memory_nodes WHERE id = ?`, tomb.NodeID).Scan(&scope)
+	if err == nil && scope != tomb.Scope {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_edges WHERE from_id = ? OR to_id = ?`, nodeID, nodeID); err != nil {
+	if tomb.DeletedAt.IsZero() {
+		tomb.DeletedAt = time.Now().UTC()
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		WITH RECURSIVE derived(id) AS (
+			VALUES (?)
+			UNION
+			SELECT n.id FROM memory_nodes n JOIN derived d
+			ON json_extract(n.metadata_json, '$.correction_episode_id') = d.id
+			WHERE n.scope = ? AND n.result = 'confirmed_rule'
+		)
+		SELECT id FROM derived`, tomb.NodeID, tomb.Scope)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM routing_feedback WHERE source_memory_id = ?`, nodeID); err != nil {
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_nodes WHERE id = ?`, nodeID); err != nil {
-		return err
+	for _, id := range ids {
+		for _, stmt := range []string{
+			`DELETE FROM memory_fts WHERE node_id = ?1`,
+			`DELETE FROM memory_edges WHERE from_id = ?1 OR to_id = ?1`,
+			`DELETE FROM routing_feedback WHERE source_memory_id = ?1`,
+			`DELETE FROM memory_nodes WHERE id = ?1`,
+		} {
+			if _, err := s.db.ExecContext(ctx, stmt, id); err != nil {
+				return err
+			}
+		}
+		derived := tomb
+		derived.NodeID = id
+		if err := s.InsertTombstone(ctx, derived); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT OR REPLACE INTO memory_tombstones(node_id, scope, reason, deleted_at)
-		VALUES (?, ?, ?, ?)`, nodeID, scope, reason, formatTime(time.Now().UTC()),
-	); err != nil {
-		return err
-	}
-
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) ListTombstones(ctx context.Context) ([]core.MemoryTombstone, error) {

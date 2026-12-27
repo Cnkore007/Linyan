@@ -2,6 +2,9 @@ package memory
 
 import (
 	"context"
+	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,12 +18,14 @@ type RecallQuery struct {
 	Query            string
 	IncludePersonal  bool
 	IncludeUnconfirm bool
+	SkipRules        bool
 	Limit            int
 	Now              time.Time
 }
 
 // RecallResult separates semantic facts, episodic experiences, and distilled procedures.
 type RecallResult struct {
+	Rules      []core.MemoryNode `json:"rules,omitempty"`
 	Semantic   []core.MemoryNode `json:"semantic"`
 	Episodic   []core.MemoryNode `json:"episodic"`
 	Procedural []core.MemoryNode `json:"procedural"`
@@ -94,61 +99,43 @@ func (s *Service) RecordUserCorrection(
 	explicitUserConfirm bool,
 	ruleText string,
 ) (episode core.MemoryNode, promoted *core.MemoryNode, suggestion *core.WaitingItem, err error) {
-	ep, err := s.AddNode(ctx, core.MemoryNode{
-		Kind:       core.MemoryEpisodic,
-		Scope:      scope,
-		Title:      "用户修正记录",
-		Text:       episodeText,
-		Source:     sourceRef,
-		ArtifactID: artifactID,
-		Confirmed:  true,
-		Result:     "user_corrected",
-		Confidence: 1.0,
-	})
-	if err != nil {
-		return core.MemoryNode{}, nil, nil, err
+	episodeText = strings.TrimSpace(episodeText)
+	if episodeText == "" {
+		return core.MemoryNode{}, nil, nil, errors.New("修正内容不能为空")
 	}
-
+	if scope == "" {
+		scope = string(core.ScopePersonal)
+	}
 	ruleBody := strings.TrimSpace(ruleText)
 	if ruleBody == "" {
 		ruleBody = episodeText
 	}
-
-	if explicitUserConfirm {
-		rule, err := s.AddNode(ctx, core.MemoryNode{
-			Kind:       core.MemorySemantic,
-			Scope:      scope,
-			Title:      "已确认规则",
-			Text:       ruleBody,
-			Source:     sourceRef,
-			ArtifactID: artifactID,
-			Confirmed:  true,
-			Confidence: 1.0,
+	err = s.store.Transaction(ctx, func(tx *store.Store) error {
+		svc := New(tx)
+		var err error
+		episode, err = svc.AddNode(ctx, core.MemoryNode{
+			Kind: core.MemoryEpisodic, Scope: scope, Title: "用户修正记录", Text: episodeText,
+			Source: sourceRef, ArtifactID: artifactID, Confirmed: true, Result: "user_corrected",
 		})
 		if err != nil {
-			return ep, nil, nil, err
+			return err
 		}
-		_, _ = s.AddEdge(ctx, core.MemoryEdge{
-			FromID: rule.ID,
-			ToID:   ep.ID,
-			Type:   core.EdgeGround,
-		})
-		return ep, &rule, nil, nil
+		if explicitUserConfirm {
+			rule, err := svc.addConfirmedRule(ctx, scope, ruleBody, sourceRef, &episode)
+			promoted = &rule
+			return err
+		}
+		suggestion = &core.WaitingItem{
+			ID: correctionWaitingPrefix + episode.ID, TaskID: taskID, Scope: scope,
+			Kind: "confirm_preference", Title: "是否记住这次修正为该范围的长期规则？",
+			Detail: ruleBody, CreatedAt: time.Now().UTC(),
+		}
+		return tx.UpsertWaitingItem(ctx, *suggestion)
+	})
+	if err != nil {
+		return core.MemoryNode{}, nil, nil, err
 	}
-
-	item := core.WaitingItem{
-		ID:        store.NewID("wait"),
-		TaskID:    taskID,
-		Scope:     scope,
-		Kind:      "confirm_preference",
-		Title:     "是否记住这次修正为该范围的长期规则？",
-		Detail:    ruleBody,
-		CreatedAt: time.Now().UTC(),
-	}
-	if err := s.store.UpsertWaitingItem(ctx, item); err != nil {
-		return ep, nil, nil, err
-	}
-	return ep, nil, &item, nil
+	return episode, promoted, suggestion, nil
 }
 
 // Forget removes a memory node, its edges, FTS5 index entries, and derived feedback.
@@ -218,29 +205,36 @@ func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, erro
 			if !q.IncludeUnconfirm && !n.Confirmed {
 				continue
 			}
+			if q.SkipRules && isExplicitRule(n) {
+				continue
+			}
 			nodeByID[n.ID] = n
 		}
 	}
 
 	selectedIDs := make(map[string]struct{})
-	if strings.TrimSpace(q.Query) == "" {
-		count := 0
-		for id := range nodeByID {
+	var selectedOrder []string
+	selectID := func(id string) {
+		if _, exists := selectedIDs[id]; !exists {
 			selectedIDs[id] = struct{}{}
-			count++
-			if count >= limit {
-				break
-			}
+			selectedOrder = append(selectedOrder, id)
+		}
+	}
+	if strings.TrimSpace(q.Query) == "" {
+		ids := slices.Sorted(maps.Keys(nodeByID))
+		for _, id := range ids[:min(len(ids), limit)] {
+			selectID(id)
 		}
 	} else {
-		hits, err := s.store.SearchMemoryFTS(ctx, allowedScopes, q.Query, limit)
+		hits, err := s.store.SearchMemoryFTSFiltered(ctx, allowedScopes, q.Query, limit, func(id string) bool {
+			_, eligible := nodeByID[id]
+			return eligible
+		})
 		if err != nil {
 			return RecallResult{}, err
 		}
 		for _, id := range hits {
-			if _, ok := nodeByID[id]; ok {
-				selectedIDs[id] = struct{}{}
-			}
+			selectID(id)
 		}
 	}
 
@@ -265,15 +259,15 @@ func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, erro
 			_, fromSel := selectedIDs[e.FromID]
 			_, toSel := selectedIDs[e.ToID]
 			if fromSel || toSel {
-				selectedIDs[e.FromID] = struct{}{}
-				selectedIDs[e.ToID] = struct{}{}
+				selectID(e.FromID)
+				selectID(e.ToID)
 				usedEdges = appendUniqueEdge(usedEdges, e)
 			}
 		}
 	}
 
 	var res RecallResult
-	for id := range selectedIDs {
+	for _, id := range selectedOrder {
 		n := nodeByID[id]
 		res.AllNodes = append(res.AllNodes, n)
 		switch n.Kind {

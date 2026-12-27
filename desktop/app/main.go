@@ -122,17 +122,19 @@ func main() {
 	defer stopMenuActions()
 	err = wails.Run(&options.App{
 		Title:             "灵衍 · Linyan",
-		Width:             1220,
-		Height:            820,
-		MinWidth:          900,
-		MinHeight:         620,
+		Width:             1452,
+		Height:            900,
+		MinWidth:          302,
+		MinHeight:         302,
+		Frameless:         true,
 		HideWindowOnClose: menu != nil,
 		Bind:              []interface{}{dialogs},
-		BackgroundColour:  &options.RGBA{R: 245, G: 246, B: 241, A: 255},
+		BackgroundColour:  &options.RGBA{},
 		AssetServer: &assetserver.Options{
 			Assets:  webFS,
 			Handler: makeAPIProxy(shellApp.DaemonURL(), cfg.DesktopToken),
 		},
+		OnDomReady: configureSurface,
 		OnStartup: func(ctx context.Context) {
 			dialogs.setContext(ctx)
 			if menu != nil {
@@ -157,10 +159,11 @@ func main() {
 			}
 		},
 		Mac: &mac.Options{
-			TitleBar: mac.TitleBarDefault(),
+			WebviewIsTransparent: true,
+
 			About: &mac.AboutInfo{
 				Title:   "灵衍 · Linyan",
-				Message: "本地优先 · 永久免费 · 前台体验保护",
+				Message: "灵衍桌面工作台",
 			},
 		},
 	})

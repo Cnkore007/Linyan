@@ -18,7 +18,6 @@ import (
 	"github.com/Cnkore007/Linyan/internal/routing"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
-	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
@@ -32,11 +31,10 @@ func TestLocalSourceTaskRoutesUsePersistedEvidence(t *testing.T) {
 	mem := memory.New(st)
 	ranker := learning.New(st)
 	sk := skills.NewRegistry(st, ranker)
-	sec := sect.NewLedger(st)
 	gov := governor.New(governor.DefaultConfig())
 	router := routing.NewRouter(gov, ranker, runtime.NewLocalDeterministicAdapter("local-deterministic"))
-	sched := scheduler.New(st, mem, sk, ranker, sec, gov, router)
-	srv := NewServer(st, mem, sk, ranker, sec, gov, sched, t.TempDir(), "")
+	sched := scheduler.New(st, mem, sk, ranker, gov, router)
+	srv := NewServer(st, mem, sk, ranker, gov, sched, t.TempDir(), "")
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
