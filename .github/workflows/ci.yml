@@ -74,7 +74,7 @@ jobs:
             echo "has_go=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_go=false" >> "$GITHUB_OUTPUT"
-            echo "No go.mod found yet (Phase 0 baseline); skipping Go checks."
+            echo "No go.mod found yet; skipping Go checks."
           fi
 
       - name: Set up Go
@@ -123,7 +123,7 @@ jobs:
             echo "has_fe=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_fe=false" >> "$GITHUB_OUTPUT"
-            echo "No frontend package.json found yet (Phase 0 baseline); skipping frontend checks."
+            echo "No frontend package.json found yet; skipping frontend checks."
           fi
 
       - name: Set up Node.js
@@ -166,7 +166,7 @@ jobs:
             echo "has_go=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_go=false" >> "$GITHUB_OUTPUT"
-            echo "No go.mod found yet (Phase 0 baseline); skipping cross-platform build."
+            echo "No go.mod found yet; skipping cross-platform build."
           fi
 
       - name: Set up Go

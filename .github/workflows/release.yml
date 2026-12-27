@@ -183,11 +183,11 @@ jobs:
           version: ${VERSION}
           target: ${TARGET_LABEL}
           commit: ${COMMIT_SHA}
-          note: go.mod not yet added (Phase 0 governance baseline)
+          note: go.mod not yet added
           EOF
           fi
 
-          for doc in README.md ROADMAP.md CHANGELOG.md SECURITY.md LICENSE; do
+          for doc in README.md LICENSE; do
             if [[ -f "$doc" ]]; then
               cp "$doc" "$STAGE_DIR/"
             fi
@@ -254,11 +254,11 @@ jobs:
               "version: $version"
               "target: $env:TARGET_LABEL"
               "commit: $env:COMMIT_SHA"
-              "note: go.mod not yet added (Phase 0 governance baseline)"
+              "note: go.mod not yet added"
             ) | Set-Content -Path (Join-Path $stageDir "DRY_RUN.txt") -Encoding utf8
           }
 
-          foreach ($doc in @("README.md", "ROADMAP.md", "CHANGELOG.md", "SECURITY.md", "LICENSE")) {
+          foreach ($doc in @("README.md", "LICENSE")) {
             if (Test-Path $doc) {
               Copy-Item $doc $stageDir
             }
