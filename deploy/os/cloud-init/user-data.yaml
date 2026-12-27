@@ -1,0 +1,59 @@
+#cloud-config
+# Declarative first-boot template for 灵衍 · Linyan standalone appliance (SP-09 / M4).
+#
+# Security guarantees:
+#   - NO hardcoded passwords, tokens, API keys, or pairing codes.
+#   - Creates a dedicated non-root `linyan` system user (UID/GID 10001).
+#   - Firewall keeps admin port 41930 private to loopback and RFC1918 LAN pairing only.
+#   - Permanent free software across personal, home appliance, and self-hosted modes.
+#
+# Customize SSH public keys via your hypervisor/installer metadata before provisioning.
+
+hostname: linyan-appliance
+manage_etc_hosts: true
+ssh_pwauth: false
+
+groups:
+  - linyan: [linyan]
+
+users:
+  - name: linyan
+    uid: 10001
+    primary_group: linyan
+    system: true
+    no_create_home: true
+    shell: /usr/sbin/nologin
+    lock_passwd: true
+    sudo: false
+
+write_files:
+  - path: /etc/linyan/README.txt
+    owner: root:root
+    permissions: "0644"
+    content: |
+      灵衍 · Linyan 独立主机已通过 cloud-init 完成声明式首启配置。
+      - 默认仅监听 127.0.0.1:41930，不向公网匿名开放管理端。
+      - 一次性局域网配对码位于 /var/lib/linyan/state/pairing.code（0600 权限）。
+      - 远程接入建议优先使用 Tailscale、WireGuard 或 TLS 反向代理。
+      - 灵衍软件本体在所有部署形态下永久免费。
+
+runcmd:
+  - [mkdir, -p, /var/lib/linyan/data, /var/lib/linyan/slots/slot-a, /var/lib/linyan/slots/slot-b, /var/lib/linyan/backups, /var/lib/linyan/state]
+  - [chmod, "0700", /var/lib/linyan/data, /var/lib/linyan/backups, /var/lib/linyan/state]
+  - [chown, -R, "linyan:linyan", /var/lib/linyan]
+  # Firewall: default deny incoming; allow loopback and LAN-only access to paired port 41930.
+  # Do NOT open 41930 to the public internet (0.0.0.0/0).
+  - |
+    if command -v ufw >/dev/null 2>&1; then
+      ufw default deny incoming
+      ufw default allow outgoing
+      ufw allow in on lo
+      ufw allow in from 10.0.0.0/8 to any port 41930 proto tcp comment 'Linyan LAN pairing (RFC1918)'
+      ufw allow in from 172.16.0.0/12 to any port 41930 proto tcp comment 'Linyan LAN pairing (RFC1918)'
+      ufw allow in from 192.168.0.0/16 to any port 41930 proto tcp comment 'Linyan LAN pairing (RFC1918)'
+      ufw --force enable
+    fi
+  # Run idempotent first-boot helper as non-root linyan user.
+  - [su, -s, /bin/bash, linyan, -c, "/usr/local/bin/first-boot.sh --root /var/lib/linyan --seed-binary /opt/linyan/seed/linyan-daemon"]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, linyan-appliance.service]

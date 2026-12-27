@@ -1,0 +1,45 @@
+[Unit]
+Description=Linyan Standalone Appliance Daemon (灵衍 · Linyan)
+Documentation=https://github.com/Cnkore007/Linyan
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=linyan
+Group=linyan
+UMask=0077
+
+# Ensure directories, pairing code (0600), and appliance state exist idempotently.
+ExecStartPre=/usr/local/bin/first-boot.sh --root /var/lib/linyan --seed-binary /opt/linyan/seed/linyan-daemon
+
+# Default loopback-only single-writer SQLite instance.
+# To enable paired LAN access, add a systemd drop-in override passing:
+#   --addr <LAN-IP>:41930 --allow-remote --pairing-code <code-from-state/pairing.code>
+# Never open anonymous public access.
+ExecStart=/var/lib/linyan/current/linyan-daemon --addr 127.0.0.1:41930 --data-dir /var/lib/linyan/data --static-dir /opt/linyan/web
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# cgroup v2 resource limits
+MemoryHigh=768M
+MemoryMax=1G
+CPUQuota=100%
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/linyan
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
