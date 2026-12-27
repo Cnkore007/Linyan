@@ -35,10 +35,13 @@ FORBIDDEN_PREFIXES = (
     ".gemini/",
     ".antigravity/",
     ".mirasim/",
-    "docs/reference/",
-    "docs/internal/",
-    "docs/drafts/",
-    "docs/design/",
+    "docs/",
+    "handbook/",
+    "manuals/",
+    "specs/",
+    "plans/",
+    "rfc/",
+    "rfcs/",
     "design/",
     "designs/",
     "prototypes/",
@@ -184,8 +187,10 @@ def check_path_rules(rel_path: str) -> list[str]:
     if "cnkore" in lower_name:
         issues.append(f"{rel_path}: forbidden legacy codename in filename")
 
-    if fnmatch.fnmatch(lower_name, "*design*.md"):
-        issues.append(f"{rel_path}: forbidden design document filename")
+    for pattern in ("*design*.md", "*handbook*.md", "*manual*.md", "*spec*.md"):
+        if fnmatch.fnmatch(lower_name, pattern):
+            issues.append(f"{rel_path}: forbidden internal documentation filename ({pattern})")
+            break
 
     suffix = pure.suffix.lower()
     if suffix in FORBIDDEN_EXTENSIONS:
