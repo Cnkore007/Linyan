@@ -2,7 +2,7 @@
 
 # 灵衍 · Linyan
 
-**面向个人的本地优先智能工作台与独立后台主脑**
+**在自己的电脑上整理资料、生成草稿、核对依据**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Cnkore007/Linyan/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Cnkore007/Linyan/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Cnkore007/Linyan?style=flat-square&color=2ea44f&label=Release)](https://github.com/Cnkore007/Linyan/releases)
@@ -12,33 +12,28 @@
 
 </div>
 
-> [!IMPORTANT]
-> **永久免费与费用边界**：灵衍软件本身永久免费，无会员、付费版本或功能锁。任何第三方 API、云端算力或付费调用都必须由用户显式授权服务商、结算主体与费用上限，默认仅在本机执行。
-
----
-
 ## 这是什么
 
-灵衍（Linyan）是一套把「长期记忆、工具调用、模型路由、后台调度与离线备份」收拢在用户自己设备里的个人智能工作台。核心由一个无界面的独立 Go 后台进程驱动，既可以随桌面应用本机运行，也可以部署在家庭常驻主机或自托管环境中，并通过浏览器、桌面壳或命令行接入。
+灵衍是一款本地优先的桌面工作台。选定项目和资料来源后，可以整理本周变更、核对报销明细或准备短片分镜。打开任务就能查看草稿、资料来源、核验结果和待确认项。
 
-## 核心理念与能力
+例如，给客户写周报时，你可以指定一个 Git 仓库，让灵衍整理近期变更。只有合并记录时，草稿会保留待确认状态。你可以把修改限定在本次任务，或明确记为这个项目的偏好。
 
-- **本地优先工作台与独立主脑**：核心后台（`linyan-daemon`）与界面解耦，默认仅监听本机回环地址 `127.0.0.1:41930`，无需云端账号即可完成全部本地任务。
-- **分层记忆与彻底遗忘**：基于纯 Go SQLite 与 FTS5（含中文二元切词）组织语义、情景与程序记忆，严格按作用域隔离；支持随时撤销偏好并彻底清理关联索引与派生缓存。
-- **按需加载功法与受控工具**：兼容 `SKILL.md` 与 `MCP`（`stdio` / Streamable HTTP），仅在需要时加载说明与工具参数，默认禁用外部脚本自动执行与隐式提权。
-- **灵活模型路由与权益账本**：支持离线规则、本机 Ollama / MLX 或显式授权的外部兼容 API；外部 API 密钥仅存入系统钥匙串，涉及付费或外发前显式展示服务商、数据范围与费用上限，并区分已实测、已确认与未知额度。
-- **前台体验保护**：实时感知观影、音频输出、快速浏览、会议与系统内存/热压力，在后台任务与前台流畅度之间自动退让；暂停与取消等控制指令始终优先可用。
-- **离线加密「传承」备份**：导出可校验、可加密的 `.linyan` 归档（含所选本机附件），支持定期备份、离线预览与幂等恢复；换机或切换引擎时不携带明文凭据，也不会重放已提交的外部动作。
-- **独立主机部署**：提供精简 Linux 容器与 `systemd`（cgroup v2 限额）原型、首启一次性配对码与 A/B 槽位自动回滚升级能力。
+## 核心能力
+
+- **本机处理**　桌面应用与同机 Go 后台协作。后台默认仅监听 `127.0.0.1:41930`，离线整理无需登录。
+- **记忆与技能**　按项目保存确认过的偏好和经验，支持中文检索、修改和遗忘。根据任务加载技能与工具说明，外部脚本默认不自动运行。
+- **模型选择**　可使用本机 Ollama、MLX 或自行配置的兼容 API。上传和付费调用需要本人授权，第三方服务可能收费。外部 API 密钥由系统钥匙串管理。
+- **前台优先**　根据系统提供的播放、交互和资源压力信号限制新后台重任务。任务可暂停、取消或继续，已保存的结果可直接恢复。
+- **离线备份**　通过 `.linyan` 归档预览、加密备份和恢复资料及所选附件。恢复不会携带服务凭据或自动重放外部动作。
 
 ## 项目结构
 
 | 目录 | 内容 |
 | --- | --- |
 | `cmd/` | `linyan-daemon` 后台主脑服务与 `linyan` 离线 CLI 入口 |
-| `internal/` | 核心领域逻辑：策略、存储、记忆、功法、路由、调度与盲审、权益账本、前台退让、运行时、传承备份与独立主机生命周期 |
+| `internal/` | 本机存储、记忆、工具、任务调度、核验、前台保护和离线备份 |
 | `desktop/` | React + TypeScript 前端工作台、Wails v2 桌面壳契约与打包工程 |
-| `deploy/` | 独立主机部署配置、`systemd` 单元、精简 Linux 镜像原型与运维脚本 |
+| `deploy/` | 后台开发与兼容性测试用的 Docker 和 systemd 配置 |
 | `research/` | 与主产品完全隔离的纯标准库离线评估脚本与实验协议 |
 | `scripts/` | 仓库卫生守卫、Git 钩子安装与桌面打包辅助脚本 |
 
@@ -48,33 +43,34 @@
 
 ```bash
 cd desktop/frontend && npm ci && npm run build && cd ../..
-go run ./cmd/linyan-daemon --seed-demo --static-dir desktop/frontend/dist
+go run ./cmd/linyan-daemon --static-dir desktop/frontend/dist
 ```
 
-启动后在浏览器访问 `http://127.0.0.1:41930`。
+启动后在浏览器访问 `http://127.0.0.1:41930`。首次打开空工作区时，可跟随引导调整外观、选择本机来源或恢复备份。跳过后可在「对话」底部重新打开「新手引导」。
+
+工作区仅展示真实数据。开发和验收使用空库，测试样例仅限隔离测试，禁止向用户工作区写入演示任务、记忆、账号或评测记录。
 
 ### 在工作台配置本机能力
 
-- **本机任务来源**：在「系统与评测」添加 Git 仓库或文件夹，并在「主工作台」按任务绑定来源，用于周报与其他本机任务。
-- **推理模型**：在「系统与评测」选择离线、本机 Ollama / MLX 或外部 API。外部 API 密钥保存于系统钥匙串，每次调用仍需在任务内确认服务、上传范围与费用上限。
-- **传承备份**：在「传承附件」添加需要纳入备份的本机文件，在「传承」预览并恢复 `.linyan` 归档；启用定期加密备份时需指定目录、间隔与口令（由系统钥匙串保存）。
+- **本机任务来源**　在「系统」添加 Git 仓库或文件夹，并在「对话」按任务绑定来源，用于周报与其他本机任务。
+- **推理模型**　在「系统」选择离线、本机 Ollama / MLX 或外部 API。外部 API 密钥保存于系统钥匙串，每次使用外部服务前确认服务、上传范围及付费授权。
+- **备份与恢复**　在「备份附件」添加本机文件，在「离线备份与换机」预览并恢复 `.linyan` 归档。定期加密备份的口令保存在系统钥匙串。
 
 ### 命令行（CLI）
 
 ```bash
 go run ./cmd/linyan status
 go run ./cmd/linyan task list
-go run ./cmd/linyan memory search --scope project:qinghe --q 风险
+go run ./cmd/linyan memory search --scope personal --q 风险
 
 # 离线传承导出与预览（无需启动后台）
 go run ./cmd/linyan --data-dir ~/.linyan legacy export --out ~/backup.linyan --passphrase "your-passphrase"
 go run ./cmd/linyan legacy inspect --file ~/backup.linyan --passphrase "your-passphrase"
 ```
 
-### 桌面打包与独立主机
+### 桌面打包
 
-- **原生桌面打包**：安装 Wails v2 CLI 后运行 `bash scripts/build-desktop.sh /tmp/linyan-desktop-out`，或通过 [desktop-package.yml](.github/workflows/desktop-package.yml) 在云端构建 `macos-arm64` / `windows-amd64` 发行包。
-- **精简 Linux 独立主机**：详见 [deploy/os/README.md](deploy/os/README.md)。
+- **原生桌面打包**　安装 Wails v2 CLI 后运行 `bash scripts/build-desktop.sh /tmp/linyan-desktop-out`，或通过 [desktop-package.yml](.github/workflows/desktop-package.yml) 在云端构建 `macos-arm64` / `windows-amd64` 发行包。
 
 ## 开发与验证
 

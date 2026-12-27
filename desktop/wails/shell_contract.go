@@ -194,7 +194,7 @@ func BuildTrayMenu(govStatus GovernorSnapshot) TrayStatus {
 func BuildOfflineTrayMenu(reason string) TrayStatus {
 	msg := strings.TrimSpace(reason)
 	if msg == "" {
-		msg = "本机主脑后台尚未连接"
+		msg = "本机后台服务尚未连接"
 	}
 	return TrayStatus{
 		State:       TrayStateOffline,

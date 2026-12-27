@@ -9,11 +9,11 @@ interface SkillsViewProps {
 }
 
 export function SkillsView({ skills, learning, onRefresh }: SkillsViewProps) {
-  const [query, setQuery] = useState("把本周改动整理成客户周报");
+  const [query, setQuery] = useState("");
   const [selection, setSelection] = useState<SkillSelection | null>(null);
 
-  const handleSimulate = async () => {
-    const res = await api.selectSkill("project:qinghe", query);
+  const handleSelect = async () => {
+    const res = await api.selectSkill("personal", query);
     setSelection(res);
   };
 
@@ -32,8 +32,8 @@ export function SkillsView({ skills, learning, onRefresh }: SkillsViewProps) {
       <section className="card stack">
         <div className="row">
           <div>
-            <h2>功法（SKILL.md 按步骤加载）</h2>
-            <p className="muted">当前步骤先过滤范围与授权，只注入候选摘要；选中后才加载正文。脚本默认禁用。</p>
+            <h2>可用技能</h2>
+            <p className="muted">每一步只显示已授权的技能摘要，选中后才读取全文。脚本默认关闭。</p>
           </div>
           <div className="row-left">
             <span className="chip">
@@ -51,17 +51,16 @@ export function SkillsView({ skills, learning, onRefresh }: SkillsViewProps) {
             style={{ flex: 1, minWidth: 260 }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="测试任务意图，观察按需加载节省的上下文体积"
+            placeholder="描述要完成的任务"
           />
-          <button type="button" className="btn btn-primary" onClick={handleSimulate}>
-            模拟渐进选技
+          <button type="button" className="btn btn-primary" disabled={!query.trim()} onClick={handleSelect}>
+            查找技能
           </button>
         </div>
 
         {selection && (
           <div className="alert">
-            选中：<strong>{selection.selected_name || "无须技能（none）"}</strong> · 全量注入 {selection.full_injection_bytes} B →
-            摘要 {selection.meta_bytes} B + 正文 {selection.body_bytes} B（节省 <strong>{selection.saved_bytes} B</strong>）
+            {selection.selected_name ? <>推荐技能 <strong>{selection.selected_name}</strong></> : "这项任务无需额外技能"}
           </div>
         )}
       </section>
@@ -70,7 +69,7 @@ export function SkillsView({ skills, learning, onRefresh }: SkillsViewProps) {
         <table>
           <thead>
             <tr>
-              <th>功法</th>
+              <th>技能</th>
               <th>说明</th>
               <th>离线</th>
               <th>脚本边界</th>

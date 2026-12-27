@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,8 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os/exec"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,7 +36,6 @@ const (
 	DefaultMaxResponseBytes int64 = 4 << 20 // 4 MiB
 
 	maxListToolPages = 20
-	maxStderrBytes   = 4096
 )
 
 var (
@@ -54,7 +52,9 @@ var (
 	// ErrNonRetryableSideEffect indicates a dispatched non-idempotent call failed with an unknown outcome and must not be retried.
 	ErrNonRetryableSideEffect = errors.New("mcp: side-effecting or unknown outcome cannot be retried")
 	// ErrStartNotAllowed indicates starting a stdio subprocess was refused without ExplicitStartAllowed.
-	ErrStartNotAllowed = errors.New("mcp: subprocess start refused without explicit permission")
+	ErrStartNotAllowed = errors.New("mcp: subprocess start requires explicit permission")
+	// ErrIsolationUnavailable indicates that the local host cannot enforce third-party containment.
+	ErrIsolationUnavailable = errors.New("mcp: local third-party execution isolation is unavailable")
 	// ErrClientClosed indicates the client has been closed.
 	ErrClientClosed = errors.New("mcp: client is closed")
 	// ErrInvalidConfig indicates invalid or incomplete client configuration.
@@ -162,7 +162,7 @@ func ClassifyError(err error) ErrorKind {
 		return ErrorKindTimeout
 	case errors.Is(err, ErrProtocol):
 		return ErrorKindProtocol
-	case errors.Is(err, ErrInvalidConfig), errors.Is(err, ErrStartNotAllowed):
+	case errors.Is(err, ErrInvalidConfig), errors.Is(err, ErrStartNotAllowed), errors.Is(err, ErrIsolationUnavailable):
 		return ErrorKindConfig
 	case errors.Is(err, ErrTransport), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return ErrorKindTransport
@@ -188,17 +188,8 @@ type ToolCallRequest struct {
 	IdempotentReadOnly bool              `json:"idempotent_read_only"`
 	RequireReview      bool              `json:"require_review"`
 	Metadata           map[string]string `json:"metadata,omitempty"`
-}
-
-func (r ToolCallRequest) clone() ToolCallRequest {
-	out := r
-	if r.Arguments != nil {
-		out.Arguments = maps.Clone(r.Arguments)
-	}
-	if r.Metadata != nil {
-		out.Metadata = maps.Clone(r.Metadata)
-	}
-	return out
+	DefinitionRevision string            `json:"definition_revision"`
+	Definition         ToolSummary       `json:"-"`
 }
 
 // ToolContent represents a single content item returned by an MCP tools/call result.
@@ -211,14 +202,15 @@ type ToolContent struct {
 
 // ToolCallResult captures the parsed outcome of an MCP tools/call request.
 type ToolCallResult struct {
-	Content           []ToolContent  `json:"content,omitempty"`
-	StructuredContent map[string]any `json:"structuredContent,omitempty"`
-	IsError           bool           `json:"isError,omitempty"`
-	Attempts          int            `json:"attempts"`
+	ResultType        string        `json:"resultType,omitempty"`
+	Content           []ToolContent `json:"content,omitempty"`
+	StructuredContent any           `json:"structuredContent,omitempty"`
+	IsError           bool          `json:"isError,omitempty"`
+	Attempts          int           `json:"attempts"`
 }
 
 // ClientConfig configures a controlled stdio or Streamable HTTP MCP client.
-// AutoStart is always coerced to false; stdio subprocesses require ExplicitStartAllowed: true.
+// Stdio is disabled unless the application can verify the mandatory containment capabilities.
 type ClientConfig struct {
 	ServerID  string
 	Transport string // "stdio", "http", "https"
@@ -243,14 +235,15 @@ type ClientConfig struct {
 	RetryBackoff     time.Duration
 	MaxResponseBytes int64
 
-	// ReviewHook is invoked before every tools/call. If nil and req.RequireReview or !req.IdempotentReadOnly,
-	// the client fails closed with ErrReviewDenied.
+	// Catalog and ReviewHook are required for execution. The hook checks live authorization
+	// for the requested scope, exact fields and values, and approved catalog revision.
+	Catalog    *Catalog
 	ReviewHook ReviewFunc
 }
 
 type jsonRPCRequest struct {
 	JSONRPC string `json:"jsonrpc"`
-	ID      int64  `json:"id"`
+	ID      int64  `json:"id,omitempty"`
 	Method  string `json:"method"`
 	Params  any    `json:"params,omitempty"`
 }
@@ -269,61 +262,34 @@ func (e *jsonRPCError) Error() string {
 }
 
 type jsonRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *jsonRPCError   `json:"error,omitempty"`
+	JSONRPC   string          `json:"jsonrpc"`
+	ID        json.RawMessage `json:"id"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	Error     *jsonRPCError   `json:"error,omitempty"`
+	sessionID string
 }
 
 type listToolsResult struct {
+	Meta struct {
+		Server implementationInfo `json:"io.modelcontextprotocol/serverInfo"`
+	} `json:"_meta"`
+	ResultType string    `json:"resultType"`
 	Tools      []mcpTool `json:"tools"`
 	NextCursor string    `json:"nextCursor,omitempty"`
 }
 
 type mcpTool struct {
 	Name           string         `json:"name"`
+	Title          string         `json:"title,omitempty"`
+	OutputSchema   map[string]any `json:"outputSchema,omitempty"`
+	Metadata       map[string]any `json:"_meta,omitempty"`
+	Execution      map[string]any `json:"execution,omitempty"`
 	Description    string         `json:"description"`
 	InputSchema    map[string]any `json:"inputSchema,omitempty"`
 	AltInputSchema map[string]any `json:"input_schema,omitempty"`
 	RequiredGrants []string       `json:"required_grants,omitempty"`
 	ReadOnly       bool           `json:"read_only,omitempty"`
-	Annotations    *struct {
-		ReadOnlyHint bool `json:"readOnlyHint"`
-	} `json:"annotations,omitempty"`
-}
-
-type boundedBuffer struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n := len(p)
-	if len(p) >= b.max {
-		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
-		return n, nil
-	}
-	if len(b.buf)+len(p) > b.max {
-		drop := len(b.buf) + len(p) - b.max
-		b.buf = append(b.buf[drop:], p...)
-		return n, nil
-	}
-	b.buf = append(b.buf, p...)
-	return n, nil
-}
-
-func (b *boundedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return strings.TrimSpace(string(b.buf))
-}
-
-type rpcOutcome struct {
-	resp jsonRPCResponse
-	err  error
+	Annotations    map[string]any `json:"annotations,omitempty"`
 }
 
 // Client is a controlled MCP JSON-RPC 2.0 transport client supporting stdio and Streamable HTTP.
@@ -337,23 +303,11 @@ type Client struct {
 
 	nextID atomic.Int64
 
-	sessionMu sync.RWMutex
-	sessionID string
-
-	stateMu sync.Mutex
-	closed  bool
-
-	// Stdio subprocess state guarded by stateMu / writeMu / pendingMu.
-	procCancel context.CancelFunc
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	stderrBuf  *boundedBuffer
-	procDone   chan struct{}
-	readerDone chan struct{}
-	started    bool
-	writeMu    sync.Mutex
-	pendingMu  sync.Mutex
-	pending    map[int64]chan rpcOutcome
+	protocolMu  sync.Mutex
+	protocol    wireProtocol
+	negotiating chan struct{}
+	closed      atomic.Bool
+	credentials [32]byte
 }
 
 // NewClient constructs a validated MCP client without starting any subprocess or making network calls.
@@ -361,19 +315,23 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	cfg.AutoStart = false // Never auto-start on client construction.
 	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
 
-	if cfg.Headers != nil {
-		cfg.Headers = maps.Clone(cfg.Headers)
+	// Canonicalize header keys before binding this client to catalog credentials.
+	headers := make(map[string]string, len(cfg.Headers))
+	for k, v := range cfg.Headers {
+		key := http.CanonicalHeaderKey(k)
+		if strings.HasPrefix(key, "Mcp-Param-") {
+			return nil, &ClientError{Kind: ErrorKindConfig, Message: "reserved MCP header " + key, Cause: ErrInvalidConfig}
+		}
+		switch key {
+		case "Mcp-Protocol-Version", "Mcp-Session-Id", "Mcp-Method", "Mcp-Name", "Content-Type", "Accept", "Idempotency-Key", "X-Idempotency-Key", "Host":
+			return nil, &ClientError{Kind: ErrorKindConfig, Message: "reserved MCP header " + key, Cause: ErrInvalidConfig}
+		}
+		if _, duplicate := headers[key]; duplicate {
+			return nil, &ClientError{Kind: ErrorKindConfig, Message: "duplicate MCP header " + key, Cause: ErrInvalidConfig}
+		}
+		headers[key] = v
 	}
-	if cfg.Args != nil {
-		args := make([]string, len(cfg.Args))
-		copy(args, cfg.Args)
-		cfg.Args = args
-	}
-	if cfg.Env != nil {
-		env := make([]string, len(cfg.Env))
-		copy(env, cfg.Env)
-		cfg.Env = env
-	}
+	cfg.Headers = headers
 
 	switch cfg.Transport {
 	case TransportStdio:
@@ -382,7 +340,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		}
 	case TransportHTTP, TransportHTTPS:
 		u, err := url.Parse(strings.TrimSpace(cfg.Endpoint))
-		if err != nil || u.Host == "" {
+		if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
 			return nil, &ClientError{Kind: ErrorKindConfig, Message: "http transport requires a valid Endpoint URL", Cause: ErrInvalidConfig}
 		}
 		scheme := strings.ToLower(u.Scheme)
@@ -391,6 +349,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		}
 		if cfg.Transport == TransportHTTPS && scheme != "https" {
 			return nil, &ClientError{Kind: ErrorKindConfig, Message: "https transport requires an https endpoint", Cause: ErrInvalidConfig}
+		}
+		if scheme == "http" {
+			host := u.Hostname()
+			ip := net.ParseIP(host)
+			if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+				return nil, &ClientError{Kind: ErrorKindConfig, Message: "cleartext MCP requires a loopback endpoint", Cause: ErrInvalidConfig}
+			}
 		}
 		cfg.Endpoint = u.String()
 	default:
@@ -410,222 +375,66 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		cfg.MaxResponseBytes = DefaultMaxResponseBytes
 	}
 
-	httpClient := cfg.HTTPClient
-	ownsHTTP := false
-	if httpClient == nil && (cfg.Transport == TransportHTTP || cfg.Transport == TransportHTTPS) {
-		httpClient = &http.Client{}
-		ownsHTTP = true
+	httpClient := &http.Client{}
+	ownsHTTP := cfg.HTTPClient == nil
+	if cfg.HTTPClient != nil {
+		// Use the caller's transport and limits without inheriting redirects or ambient cookies.
+		httpClient.Transport = cfg.HTTPClient.Transport
+		httpClient.Timeout = cfg.HTTPClient.Timeout
 	}
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
+	encodedCredentials, _ := json.Marshal(struct {
+		Headers map[string]string
+		Token   string
+	}{cfg.Headers, cfg.BearerToken})
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Client{
-		cfg:            cfg,
-		httpClient:     httpClient,
-		ownsHTTPClient: ownsHTTP,
-		baseCtx:        baseCtx,
-		baseCancel:     baseCancel,
-		pending:        make(map[int64]chan rpcOutcome),
+		cfg: cfg, httpClient: httpClient, ownsHTTPClient: ownsHTTP,
+		baseCtx: baseCtx, baseCancel: baseCancel,
+		credentials: sha256.Sum256(encodedCredentials),
 	}, nil
 }
 
-// Start explicitly starts the stdio subprocess when ExplicitStartAllowed is true.
-// For HTTP transports, Start is a no-op unless the client is already closed.
-func (c *Client) Start(ctx context.Context) error {
-	if err := c.checkOpen(); err != nil {
-		return err
-	}
-	if c.cfg.Transport != TransportStdio {
-		return nil
-	}
-	return c.ensureStdioStarted(ctx)
-}
+// Start verifies transport availability without launching local third-party code.
+func (c *Client) Start(context.Context) error { return c.checkOpen() }
 
 func (c *Client) checkOpen() error {
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	if c.closed {
-		return &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "client closed", Cause: ErrClientClosed}
+	if c.closed.Load() {
+		return &ClientError{Kind: ErrorKindTransport, Message: "client closed", Cause: ErrClientClosed}
+	}
+	if c.cfg.Transport == TransportStdio {
+		cause := ErrIsolationUnavailable
+		if !c.cfg.ExplicitStartAllowed {
+			cause = errors.Join(cause, ErrStartNotAllowed)
+		}
+		return &ClientError{Kind: ErrorKindConfig, Message: "local MCP requires verified filesystem, network, credential and process isolation", Cause: cause}
 	}
 	return nil
 }
 
-func (c *Client) ensureStdioStarted(ctx context.Context) error {
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-
-	if c.closed {
-		return &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "client closed", Cause: ErrClientClosed}
-	}
-	if !c.cfg.ExplicitStartAllowed {
-		return &ClientError{
-			Kind:      ErrorKindConfig,
-			Retryable: false,
-			Message:   "stdio subprocess start requires ExplicitStartAllowed: true",
-			Cause:     ErrStartNotAllowed,
-		}
-	}
-	if c.started {
-		select {
-		case <-c.procDone:
-			return &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "stdio subprocess has exited", Cause: ErrTransport}
-		default:
-			return nil
-		}
-	}
-	if ctx != nil && ctx.Err() != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return &ClientError{Kind: ErrorKindTimeout, Retryable: true, Message: "canceled before start", Cause: errors.Join(ErrTimeout, ctx.Err())}
-		}
-		return &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "canceled before start", Cause: errors.Join(ErrTransport, ctx.Err())}
-	}
-
-	procCtx, procCancel := context.WithCancel(c.baseCtx)
-	cmd := exec.CommandContext(procCtx, c.cfg.Command, c.cfg.Args...)
-	cmd.Dir = c.cfg.Dir
-	if len(c.cfg.Env) > 0 {
-		cmd.Env = c.cfg.Env
-	}
-	cmd.WaitDelay = 2 * time.Second
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		procCancel()
-		return &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "open stdin pipe", Cause: errors.Join(ErrTransport, err)}
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		procCancel()
-		return &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "open stdout pipe", Cause: errors.Join(ErrTransport, err)}
-	}
-	stderrBuf := &boundedBuffer{max: maxStderrBytes}
-	cmd.Stderr = stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		procCancel()
-		return &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "start stdio subprocess", Cause: errors.Join(ErrTransport, err)}
-	}
-
-	procDone := make(chan struct{})
-	readerDone := make(chan struct{})
-
-	c.procCancel = procCancel
-	c.cmd = cmd
-	c.stdin = stdin
-	c.stderrBuf = stderrBuf
-	c.procDone = procDone
-	c.readerDone = readerDone
-	c.started = true
-
-	go c.stdioReadLoop(stdout, stderrBuf, readerDone)
-	go func() {
-		_ = cmd.Wait()
-		close(procDone)
-		<-readerDone
-		msg := "stdio subprocess exited"
-		if s := stderrBuf.String(); s != "" {
-			msg = fmt.Sprintf("stdio subprocess exited: %s", s)
-		}
-		c.failAllPending(&ClientError{Kind: ErrorKindTransport, Retryable: false, Message: msg, Cause: ErrTransport})
-	}()
-
-	return nil
-}
-
-func (c *Client) stdioReadLoop(stdout io.Reader, stderrBuf *boundedBuffer, done chan struct{}) {
-	defer close(done)
-	reader := bufio.NewReader(stdout)
-	for {
-		line, err := readBoundedLine(reader, c.cfg.MaxResponseBytes)
-		if err != nil {
-			if errors.Is(err, ErrProtocol) {
-				c.failAllPending(&ClientError{Kind: ErrorKindProtocol, Retryable: false, Message: "stdio response exceeds maximum allowed bytes", Cause: err})
-				return
-			}
-			msg := "read stdio response"
-			if s := stderrBuf.String(); s != "" {
-				msg = fmt.Sprintf("read stdio response (%s)", s)
-			}
-			c.failAllPending(&ClientError{Kind: ErrorKindTransport, Retryable: false, Message: msg, Cause: errors.Join(ErrTransport, err)})
-			return
-		}
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 {
-			continue
-		}
-		var resp jsonRPCResponse
-		if err := json.Unmarshal(trimmed, &resp); err != nil {
-			// Skip unparseable lines only if we don't know which request they belong to;
-			// wait, fail pending? Better surface protocol error only when malformed JSON arrives.
-			c.failAllPending(&ClientError{Kind: ErrorKindProtocol, Retryable: false, Message: "invalid json-rpc line on stdio", Cause: errors.Join(ErrProtocol, err)})
-			return
-		}
-		id, ok := parseNumericID(resp.ID)
-		if !ok {
-			// Ignore JSON-RPC notifications (missing/null id).
-			continue
-		}
-		c.pendingMu.Lock()
-		ch, exists := c.pending[id]
-		if exists {
-			delete(c.pending, id)
-		}
-		c.pendingMu.Unlock()
-		if exists {
-			ch <- rpcOutcome{resp: resp}
-		}
-	}
-}
-
-func (c *Client) failAllPending(err error) {
-	c.pendingMu.Lock()
-	pending := c.pending
-	c.pending = make(map[int64]chan rpcOutcome)
-	c.pendingMu.Unlock()
-	for _, ch := range pending {
-		select {
-		case ch <- rpcOutcome{err: err}:
-		default:
-		}
-	}
-}
-
-// Close cleanly cancels active requests, terminates any started stdio subprocess, and releases resources.
 func (c *Client) Close() error {
-	c.stateMu.Lock()
-	if c.closed {
-		c.stateMu.Unlock()
+	if c.closed.Swap(true) {
 		return nil
 	}
-	c.closed = true
-	procCancel := c.procCancel
-	stdin := c.stdin
-	procDone := c.procDone
-	readerDone := c.readerDone
-	ownsHTTP := c.ownsHTTPClient
-	httpClient := c.httpClient
-	c.stateMu.Unlock()
-
 	c.baseCancel()
-	c.failAllPending(&ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "client closed", Cause: ErrClientClosed})
-
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if procCancel != nil {
-		procCancel()
-	}
-	if procDone != nil {
-		<-procDone
-	}
-	if readerDone != nil {
-		<-readerDone
-	}
-	if ownsHTTP && httpClient != nil {
-		httpClient.CloseIdleConnections()
+	if c.ownsHTTPClient {
+		c.httpClient.CloseIdleConnections()
 	}
 	return nil
+}
+
+// RegisterCatalogServer binds a registered server identity to this client's endpoint and credentials.
+func (c *Client) RegisterCatalogServer(cat *Catalog, cfg ServerConfig) error {
+	if cat == nil || cfg.ID != c.cfg.ServerID {
+		return ErrInvalidConfig
+	}
+	cfg.Endpoint, cfg.Transport, cfg.credentials = c.cfg.Endpoint, c.cfg.Transport, c.credentials
+	return cat.RegisterServer(cfg)
+}
+
+func (c *Client) matchesServer(cfg ServerConfig) bool {
+	return cfg.ID == c.cfg.ServerID && cfg.Endpoint == c.cfg.Endpoint && cfg.Transport == c.cfg.Transport && cfg.credentials == c.credentials
 }
 
 // ListTools calls MCP tools/list (handling optional cursor pagination) and returns full ToolDefinitions.
@@ -633,16 +442,20 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 	if err := c.checkOpen(); err != nil {
 		return nil, err
 	}
+	protocol, err := c.negotiate(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var all []ToolDefinition
 	cursor := ""
 	seenCursors := make(map[string]bool)
 
 	for page := 0; page < maxListToolPages; page++ {
-		var params any = map[string]any{}
+		params := map[string]any{}
 		if cursor != "" {
 			params = map[string]any{"cursor": cursor}
 		}
-		resp, err := c.callWithRetry(ctx, "tools/list", params, true)
+		resp, err := c.callWithRetry(ctx, protocol, "tools/list", params, true)
 		if err != nil {
 			return nil, err
 		}
@@ -655,7 +468,9 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 			}
 		}
 		var result listToolsResult
-		if err := json.Unmarshal(resp.Result, &result); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(resp.Result))
+		decoder.UseNumber()
+		if err := decoder.Decode(&result); err != nil || result.Tools == nil || !completeResult(protocol, result.ResultType) {
 			return nil, &ClientError{
 				Kind:      ErrorKindProtocol,
 				Retryable: false,
@@ -663,13 +478,24 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 				Cause:     errors.Join(ErrProtocol, err),
 			}
 		}
+		serverVersion := protocol.serverVersion
+		if reported := result.Meta.Server; reported.Name != "" && reported.Version != "" {
+			serverVersion = reported.Name + "/" + reported.Version
+		}
 		for _, t := range result.Tools {
 			schema := t.InputSchema
 			if schema == nil && t.AltInputSchema != nil {
 				schema = t.AltInputSchema
 			}
+			var headers []parameterHeader
+			if protocol.version == modernProtocol {
+				headers, err = schemaParameterHeaders(schema)
+				if err != nil {
+					continue
+				}
+			}
 			readOnly := t.ReadOnly
-			if t.Annotations != nil && t.Annotations.ReadOnlyHint {
+			if hint, _ := t.Annotations["readOnlyHint"].(bool); hint {
 				readOnly = true
 			}
 			all = append(all, ToolDefinition{
@@ -680,11 +506,13 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 					RequiredGrants: t.RequiredGrants,
 					ReadOnly:       readOnly,
 				},
-				InputSchema: schema,
+				InputSchema:      schema,
+				parameterHeaders: headers,
+				contract:         map[string]any{"protocol_version": protocol.version, "server_version": serverVersion, "annotations": t.Annotations, "title": t.Title, "output_schema": t.OutputSchema, "metadata": t.Metadata, "execution": t.Execution},
 			})
 		}
 		if result.NextCursor == "" {
-			break
+			return all, nil
 		}
 		if seenCursors[result.NextCursor] {
 			return nil, &ClientError{
@@ -697,7 +525,7 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 		seenCursors[result.NextCursor] = true
 		cursor = result.NextCursor
 	}
-	return all, nil
+	return nil, fmt.Errorf("%w: tools/list exceeded %d pages", ErrProtocol, maxListToolPages)
 }
 
 // SyncCatalog fetches tools/list from the server, indexes them into cat (respecting trust checks),
@@ -722,9 +550,6 @@ func (c *Client) SyncCatalog(ctx context.Context, cat *Catalog, serverID string)
 			out = append(out, s)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Name < out[j].Name
-	})
 	return out, nil
 }
 
@@ -738,41 +563,64 @@ func (c *Client) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		return ToolCallResult{}, &ClientError{Kind: ErrorKindConfig, Message: "tool name must not be empty", Cause: ErrInvalidConfig}
 	}
 
-	// Mandatory secondary permission review hook BEFORE every tools/call.
-	if c.cfg.ReviewHook == nil {
-		if req.RequireReview || !req.IdempotentReadOnly {
-			return ToolCallResult{}, &ClientError{
-				Kind:      ErrorKindReviewDenied,
-				Retryable: false,
-				Message:   "missing ReviewHook for review-required or non-idempotent tool call",
-				Cause:     ErrReviewDenied,
-			}
+	if c.cfg.ReviewHook == nil || c.cfg.Catalog == nil || req.DefinitionRevision == "" {
+		return ToolCallResult{}, reviewDenied("missing catalog revision or live approval", nil)
+	}
+	arguments, err := json.Marshal(req.Arguments)
+	if err != nil {
+		return ToolCallResult{}, &ClientError{Kind: ErrorKindConfig, Message: "invalid tool arguments", Cause: errors.Join(ErrInvalidConfig, err)}
+	}
+	if req.Arguments == nil {
+		arguments = []byte("{}")
+	}
+	metadata := maps.Clone(req.Metadata)
+	ctx, endCall, err := c.cfg.Catalog.beginCall(ctx, c, req)
+	if err != nil {
+		return ToolCallResult{}, err
+	}
+	defer endCall()
+	protocol, err := c.negotiate(ctx)
+	if err != nil {
+		return ToolCallResult{}, err
+	}
+	params := map[string]any{"name": req.Name, "arguments": json.RawMessage(arguments)}
+	before := func(ctx context.Context) (http.Header, error) {
+		// Reconfirm the live definition before every attempt. No approval survives a changed snapshot.
+		if _, err := c.cfg.Catalog.approvedDefinition(c, req); err != nil {
+			return nil, err
 		}
-	} else {
-		if err := c.cfg.ReviewHook(ctx, req.clone()); err != nil {
-			return ToolCallResult{}, &ClientError{
-				Kind:      ErrorKindReviewDenied,
-				Retryable: false,
-				Message:   fmt.Sprintf("tool %q denied by review hook", req.Name),
-				Cause:     errors.Join(ErrReviewDenied, err),
-			}
+		if current, err := c.negotiate(ctx); err != nil || current != protocol {
+			return nil, fmt.Errorf("%w: protocol changed before action", errors.Join(ErrProtocol, err))
 		}
+		if _, err := c.cfg.Catalog.DiscoverTools(ctx, c.cfg.ServerID, c); err != nil {
+			return nil, err
+		}
+		definition, err := c.cfg.Catalog.approvedDefinition(c, req)
+		if err != nil {
+			return nil, err
+		}
+		review := req
+		review.Definition = definition.ToolSummary
+		review.Arguments = nil
+		decoder := json.NewDecoder(bytes.NewReader(arguments))
+		decoder.UseNumber()
+		_ = decoder.Decode(&review.Arguments)
+		review.Metadata = maps.Clone(metadata)
+		headers, err := mirrorParameterHeaders(definition.parameterHeaders, review.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.cfg.ReviewHook(ctx, review); err != nil {
+			return nil, reviewDenied("tool rejected by live review", err)
+		}
+		_, err = c.cfg.Catalog.approvedDefinition(c, req)
+		return headers, err
 	}
-
-	params := map[string]any{
-		"name": req.Name,
-	}
-	if req.Arguments != nil {
-		params["arguments"] = req.Arguments
-	} else {
-		params["arguments"] = map[string]any{}
-	}
-
-	resp, attempts, dispatched, err := c.dispatchCall(ctx, "tools/call", params, req.IdempotentReadOnly)
+	resp, attempts, dispatched, err := c.dispatchCall(ctx, protocol, "tools/call", params, req.IdempotentReadOnly, before)
 	if err != nil {
 		if !req.IdempotentReadOnly && dispatched {
 			kind := ClassifyError(err)
-			if kind == ErrorKindTimeout || kind == ErrorKindTransport {
+			if kind == ErrorKindTimeout || kind == ErrorKindTransport || kind == ErrorKindProtocol {
 				return ToolCallResult{Attempts: attempts}, &ClientError{
 					Kind:      ErrorKindNonRetryableSideEffect,
 					Retryable: false,
@@ -794,7 +642,7 @@ func (c *Client) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	}
 
 	var result ToolCallResult
-	if err := json.Unmarshal(resp.Result, &result); err != nil {
+	if err := json.Unmarshal(resp.Result, &result); err != nil || !completeResult(protocol, result.ResultType) {
 		return ToolCallResult{Attempts: attempts}, &ClientError{
 			Kind:      ErrorKindProtocol,
 			Retryable: false,
@@ -827,12 +675,12 @@ func firstTextContent(items []ToolContent) string {
 	return ""
 }
 
-func (c *Client) callWithRetry(ctx context.Context, method string, params any, idempotent bool) (jsonRPCResponse, error) {
-	resp, _, _, err := c.dispatchCall(ctx, method, params, idempotent)
+func (c *Client) callWithRetry(ctx context.Context, protocol wireProtocol, method string, params map[string]any, idempotent bool) (jsonRPCResponse, error) {
+	resp, _, _, err := c.dispatchCall(ctx, protocol, method, params, idempotent, nil)
 	return resp, err
 }
 
-func (c *Client) dispatchCall(ctx context.Context, method string, params any, idempotent bool) (jsonRPCResponse, int, bool, error) {
+func (c *Client) dispatchCall(ctx context.Context, protocol wireProtocol, method string, params map[string]any, idempotent bool, before func(context.Context) (http.Header, error)) (jsonRPCResponse, int, bool, error) {
 	maxAttempts := 1
 	if idempotent && c.cfg.MaxRetries > 0 {
 		maxAttempts = 1 + c.cfg.MaxRetries
@@ -862,24 +710,22 @@ func (c *Client) dispatchCall(ctx context.Context, method string, params any, id
 		attemptCtx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
 		stopBase := context.AfterFunc(c.baseCtx, cancel)
 
-		var (
-			resp       jsonRPCResponse
-			dispatched bool
-			err        error
-		)
-		id := c.nextID.Add(1)
-		reqPayload := jsonRPCRequest{
-			JSONRPC: "2.0",
-			ID:      id,
-			Method:  method,
-			Params:  params,
+		var headers http.Header
+		if before != nil {
+			var err error
+			headers, err = before(attemptCtx)
+			if err != nil {
+				stopBase()
+				cancel()
+				return jsonRPCResponse{}, attempt, everDispatched, err
+			}
 		}
-		if c.cfg.Transport == TransportStdio {
-			resp, dispatched, err = c.doStdio(attemptCtx, reqPayload)
-		} else {
-			resp, dispatched, err = c.doHTTP(attemptCtx, reqPayload)
+		if err := attemptCtx.Err(); err != nil {
+			stopBase()
+			cancel()
+			return jsonRPCResponse{}, attempt, everDispatched, classifyContextErr(err)
 		}
-
+		resp, dispatched, err := c.doHTTP(attemptCtx, protocol, method, params, headers, false)
 		stopBase()
 		cancel()
 
@@ -915,61 +761,20 @@ func classifyContextErr(err error) error {
 	return &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "request canceled", Cause: errors.Join(ErrTransport, err)}
 }
 
-func (c *Client) doStdio(ctx context.Context, req jsonRPCRequest) (jsonRPCResponse, bool, error) {
-	if err := c.ensureStdioStarted(ctx); err != nil {
-		return jsonRPCResponse{}, false, err
+func (c *Client) doHTTP(ctx context.Context, protocol wireProtocol, method string, params map[string]any, headers http.Header, notification bool) (jsonRPCResponse, bool, error) {
+	req := jsonRPCRequest{JSONRPC: "2.0", Method: method, Params: params}
+	if !notification {
+		req.ID = c.nextID.Add(1)
 	}
-	data, err := json.Marshal(req)
-	if err != nil {
-		return jsonRPCResponse{}, false, &ClientError{Kind: ErrorKindProtocol, Retryable: false, Message: "marshal json-rpc request", Cause: errors.Join(ErrProtocol, err)}
-	}
-	data = append(data, '\n')
-
-	ch := make(chan rpcOutcome, 1)
-	c.pendingMu.Lock()
-	c.pending[req.ID] = ch
-	c.pendingMu.Unlock()
-
-	c.writeMu.Lock()
-	c.stateMu.Lock()
-	stdin := c.stdin
-	procDone := c.procDone
-	closed := c.closed
-	c.stateMu.Unlock()
-	if closed || stdin == nil {
-		c.writeMu.Unlock()
-		c.removePending(req.ID)
-		return jsonRPCResponse{}, false, &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "stdio stdin unavailable", Cause: ErrClientClosed}
-	}
-	_, writeErr := stdin.Write(data)
-	c.writeMu.Unlock()
-	if writeErr != nil {
-		c.removePending(req.ID)
-		return jsonRPCResponse{}, false, &ClientError{Kind: ErrorKindTransport, Retryable: true, Message: "write stdio request", Cause: errors.Join(ErrTransport, writeErr)}
-	}
-
-	select {
-	case outcome := <-ch:
-		if outcome.err != nil {
-			return jsonRPCResponse{}, true, outcome.err
+	if protocol.version == modernProtocol {
+		params = maps.Clone(params)
+		params["_meta"] = map[string]any{
+			"io.modelcontextprotocol/protocolVersion":    protocol.version,
+			"io.modelcontextprotocol/clientInfo":         clientInfo,
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{},
 		}
-		return outcome.resp, true, nil
-	case <-ctx.Done():
-		c.removePending(req.ID)
-		return jsonRPCResponse{}, true, classifyContextErr(ctx.Err())
-	case <-procDone:
-		c.removePending(req.ID)
-		return jsonRPCResponse{}, true, &ClientError{Kind: ErrorKindTransport, Retryable: false, Message: "stdio subprocess exited before reply", Cause: ErrTransport}
+		req.Params = params
 	}
-}
-
-func (c *Client) removePending(id int64) {
-	c.pendingMu.Lock()
-	delete(c.pending, id)
-	c.pendingMu.Unlock()
-}
-
-func (c *Client) doHTTP(ctx context.Context, req jsonRPCRequest) (jsonRPCResponse, bool, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return jsonRPCResponse{}, false, &ClientError{Kind: ErrorKindProtocol, Retryable: false, Message: "marshal json-rpc request", Cause: errors.Join(ErrProtocol, err)}
@@ -987,15 +792,30 @@ func (c *Client) doHTTP(ctx context.Context, req jsonRPCRequest) (jsonRPCRespons
 	if c.cfg.BearerToken != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.BearerToken)
 	}
-	c.sessionMu.RLock()
-	sid := c.sessionID
-	c.sessionMu.RUnlock()
-	if sid != "" {
-		httpReq.Header.Set("Mcp-Session-Id", sid)
+	if protocol.version != "" {
+		httpReq.Header.Set("Mcp-Protocol-Version", protocol.version)
 	}
+	if protocol.version == modernProtocol {
+		httpReq.Header.Set("Mcp-Method", method)
+		if name, _ := params["name"].(string); method == "tools/call" {
+			httpReq.Header.Set("Mcp-Name", encodeHeaderValue(name))
+			for key, values := range headers {
+				httpReq.Header[key] = values
+			}
+		}
+	}
+	if protocol.sessionID != "" {
+		httpReq.Header.Set("Mcp-Session-Id", protocol.sessionID)
+	}
+	// A POST must never be replayed by net/http because a body can be reconstructed.
+	httpReq.GetBody = nil
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
+		var endpointErr *url.Error
+		if errors.As(err, &endpointErr) {
+			err = endpointErr.Err
+		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return jsonRPCResponse{}, true, &ClientError{Kind: ErrorKindTimeout, Retryable: true, Message: "http request timed out", Cause: errors.Join(ErrTimeout, err)}
 		}
@@ -1009,12 +829,6 @@ func (c *Client) doHTTP(ctx context.Context, req jsonRPCRequest) (jsonRPCRespons
 		return jsonRPCResponse{}, true, &ClientError{Kind: ErrorKindTransport, Retryable: true, Message: "http request failed", Cause: errors.Join(ErrTransport, err)}
 	}
 	defer resp.Body.Close()
-
-	if newSID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); newSID != "" {
-		c.sessionMu.Lock()
-		c.sessionID = newSID
-		c.sessionMu.Unlock()
-	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1047,8 +861,16 @@ func (c *Client) doHTTP(ctx context.Context, req jsonRPCRequest) (jsonRPCRespons
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return jsonRPCResponse{}, true, &ClientError{
+		raw, _ := readBoundedAll(resp.Body, c.cfg.MaxResponseBytes)
+		var rpc jsonRPCResponse
+		_ = json.Unmarshal(raw, &rpc)
+		if validateResponse(rpc, req.ID) != nil {
+			rpc = jsonRPCResponse{}
+		}
+		if resp.StatusCode == http.StatusNotFound && protocol.sessionID != "" {
+			c.invalidateProtocol(protocol)
+		}
+		return rpc, true, &ClientError{
 			Kind:      ErrorKindProtocol,
 			Retryable: false,
 			Status:    resp.StatusCode,
@@ -1057,49 +879,52 @@ func (c *Client) doHTTP(ctx context.Context, req jsonRPCRequest) (jsonRPCRespons
 		}
 	}
 
-	rawBody, err := readBoundedAll(resp.Body, c.cfg.MaxResponseBytes)
+	if notification {
+		return jsonRPCResponse{}, true, nil
+	}
+	var rpcResp jsonRPCResponse
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		rpcResp, err = parseSSEResponse(resp.Body, c.cfg.MaxResponseBytes, req.ID)
+	} else {
+		var raw []byte
+		raw, err = readBoundedAll(resp.Body, c.cfg.MaxResponseBytes)
+		if err == nil {
+			if decodeErr := json.Unmarshal(raw, &rpcResp); decodeErr != nil {
+				err = errors.Join(ErrProtocol, decodeErr)
+			}
+		}
+	}
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return jsonRPCResponse{}, true, &ClientError{Kind: ErrorKindTimeout, Retryable: true, Message: "read http response timed out", Cause: errors.Join(ErrTimeout, err)}
+		if ctx.Err() != nil {
+			return jsonRPCResponse{}, true, classifyContextErr(ctx.Err())
 		}
 		if errors.Is(err, ErrProtocol) {
-			return jsonRPCResponse{}, true, &ClientError{Kind: ErrorKindProtocol, Retryable: false, Message: "http response too large", Cause: err}
+			return jsonRPCResponse{}, true, &ClientError{Kind: ErrorKindProtocol, Message: "invalid or oversized MCP response", Cause: err}
 		}
 		return jsonRPCResponse{}, true, &ClientError{Kind: ErrorKindTransport, Retryable: true, Message: "read http response", Cause: errors.Join(ErrTransport, err)}
 	}
-
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(ct, "text/event-stream") {
-		rpcResp, err := parseSSEResponse(rawBody, req.ID)
-		if err != nil {
-			return jsonRPCResponse{}, true, err
-		}
-		return rpcResp, true, nil
+	if err := validateResponse(rpcResp, req.ID); err != nil {
+		return jsonRPCResponse{}, true, err
 	}
-
-	var rpcResp jsonRPCResponse
-	if err := json.Unmarshal(rawBody, &rpcResp); err != nil {
-		return jsonRPCResponse{}, true, &ClientError{
-			Kind:      ErrorKindProtocol,
-			Retryable: false,
-			Message:   "decode json-rpc http response",
-			Cause:     errors.Join(ErrProtocol, err),
-		}
-	}
-	if id, ok := parseNumericID(rpcResp.ID); ok && id != req.ID {
-		return jsonRPCResponse{}, true, &ClientError{
-			Kind:      ErrorKindProtocol,
-			Retryable: false,
-			Message:   fmt.Sprintf("json-rpc response id mismatch: got %d want %d", id, req.ID),
-			Cause:     ErrProtocol,
-		}
+	if method == "initialize" {
+		rpcResp.sessionID = resp.Header.Get("Mcp-Session-Id")
 	}
 	return rpcResp, true, nil
 }
 
-func parseSSEResponse(raw []byte, expectedID int64) (jsonRPCResponse, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 16*1024), len(raw)+1024)
+func validateResponse(resp jsonRPCResponse, expectedID int64) error {
+	id, ok := parseNumericID(resp.ID)
+	if resp.JSONRPC != "2.0" || !ok || id != expectedID || (resp.Result == nil) == (resp.Error == nil) || bytes.Equal(resp.Result, []byte("null")) {
+		return fmt.Errorf("%w: malformed JSON-RPC response for request %d", ErrProtocol, expectedID)
+	}
+	return nil
+}
+
+func parseSSEResponse(reader io.Reader, maxBytes int64, expectedID int64) (jsonRPCResponse, error) {
+	limited := &io.LimitedReader{R: reader, N: maxBytes + 1}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 0, 4096), int(maxBytes)+1)
+	var consumed int64
 
 	var dataLines []string
 	flush := func() (jsonRPCResponse, bool, error) {
@@ -1132,6 +957,10 @@ func parseSSEResponse(raw []byte, expectedID int64) (jsonRPCResponse, error) {
 	}
 
 	for scanner.Scan() {
+		consumed += int64(len(scanner.Bytes())) + 1
+		if consumed > maxBytes {
+			return jsonRPCResponse{}, ErrProtocol
+		}
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if line == "" {
 			resp, matched, err := flush()
@@ -1150,25 +979,18 @@ func parseSSEResponse(raw []byte, expectedID int64) (jsonRPCResponse, error) {
 			dataLines = append(dataLines, strings.TrimPrefix(after, " "))
 		}
 	}
+	if limited.N == 0 {
+		return jsonRPCResponse{}, ErrProtocol
+	}
 	if err := scanner.Err(); err != nil {
-		return jsonRPCResponse{}, &ClientError{
-			Kind:      ErrorKindProtocol,
-			Retryable: false,
-			Message:   "scan sse response",
-			Cause:     errors.Join(ErrProtocol, err),
-		}
+		return jsonRPCResponse{}, err
 	}
 	if resp, matched, err := flush(); err != nil {
 		return jsonRPCResponse{}, err
 	} else if matched {
 		return resp, nil
 	}
-	return jsonRPCResponse{}, &ClientError{
-		Kind:      ErrorKindProtocol,
-		Retryable: false,
-		Message:   fmt.Sprintf("sse stream ended without matching json-rpc id %d", expectedID),
-		Cause:     ErrProtocol,
-	}
+	return jsonRPCResponse{}, io.ErrUnexpectedEOF
 }
 
 func parseNumericID(raw json.RawMessage) (int64, bool) {
@@ -1199,25 +1021,4 @@ func readBoundedAll(r io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, ErrProtocol
 	}
 	return data, nil
-}
-
-func readBoundedLine(r *bufio.Reader, maxBytes int64) ([]byte, error) {
-	var buf []byte
-	for {
-		chunk, err := r.ReadSlice('\n')
-		buf = append(buf, chunk...)
-		if int64(len(buf)) > maxBytes {
-			return nil, ErrProtocol
-		}
-		if err == nil {
-			return buf, nil
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if errors.Is(err, io.EOF) && len(buf) > 0 {
-			return buf, nil
-		}
-		return nil, err
-	}
 }

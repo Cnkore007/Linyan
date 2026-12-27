@@ -72,7 +72,7 @@ export function LegacyAttachments({ revision, archiveBusy }: { revision: number;
   return (
     <section className="card stack">
       <div>
-        <h2>传承附件</h2>
+        <h2>备份附件</h2>
         <p className="muted">添加文件的本机副本。以后导出的 .linyan 档案会包含这些附件。</p>
       </div>
       <form className="stack" onSubmit={(event) => { event.preventDefault(); void add(); }}>

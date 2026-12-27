@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"sync"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -45,4 +47,21 @@ func (d *DesktopDialogs) ChooseDirectory() (string, error) {
 		return "", err
 	}
 	return runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{Title: "选择本机文件夹"})
+}
+
+// ChooseReadableDirectory checks only the folder selected in this dialog.
+func (d *DesktopDialogs) ChooseReadableDirectory() (string, error) {
+	path, err := d.ChooseDirectory()
+	if err != nil || path == "" {
+		return path, err
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return "", errors.New("无法打开所选文件夹")
+	}
+	defer dir.Close()
+	if _, err = dir.Readdirnames(1); err != nil && !errors.Is(err, io.EOF) {
+		return "", errors.New("无法读取所选文件夹")
+	}
+	return path, nil
 }

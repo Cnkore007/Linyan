@@ -3,16 +3,13 @@ package api
 import (
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/device"
 	"github.com/Cnkore007/Linyan/internal/governor"
 	"github.com/Cnkore007/Linyan/internal/mcp"
 	"github.com/Cnkore007/Linyan/internal/policy"
-	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
 
@@ -62,7 +59,7 @@ func (s *Server) handleUpsertPolicy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePolicyHistory(w http.ResponseWriter, r *http.Request) {
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
 	if scope == "" {
-		scope = "project:qinghe"
+		scope = "personal"
 	}
 	if err := policy.EnsureHistorySchema(r.Context(), s.store.DB()); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -125,28 +122,6 @@ func (s *Server) handlePolicyRollback(w http.ResponseWriter, r *http.Request) {
 		"policy": entry.Policy,
 		"entry":  entry,
 	})
-}
-
-func (s *Server) handleSectExpiring(w http.ResponseWriter, r *http.Request) {
-	withinHours := 168
-	if raw := strings.TrimSpace(r.URL.Query().Get("within_hours")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
-			writeErr(w, http.StatusBadRequest, "within_hours 必须为正整数")
-			return
-		}
-		withinHours = v
-	}
-	ents, err := s.sect.ListEntitlements(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	reminders := sect.FindExpiringQuotas(ents, time.Now().UTC(), time.Duration(withinHours)*time.Hour)
-	if reminders == nil {
-		reminders = []sect.ExpiringQuotaReminder{}
-	}
-	writeJSON(w, http.StatusOK, reminders)
 }
 
 func (s *Server) handleGovernorNative(w http.ResponseWriter, _ *http.Request) {
@@ -239,49 +214,6 @@ func (s *Server) handleProbeLocalLLM(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, probe)
 }
 
-func (s *Server) handleSectSync(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ExplicitlyAuthorized bool              `json:"explicitly_authorized"`
-		SourceURL            string            `json:"source_url"`
-		SourceName           string            `json:"source_name"`
-		BearerToken          string            `json:"bearer_token"`
-		Headers              map[string]string `json:"headers"`
-	}
-	if err := readJSON(r, &body); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	conn := &sect.HTTPReadOnlyConnector{}
-	res, err := conn.FetchEntitlements(r.Context(), sect.ConnectorAuth{
-		ExplicitlyAuthorized: body.ExplicitlyAuthorized,
-		SourceURL:            strings.TrimSpace(body.SourceURL),
-		SourceName:           strings.TrimSpace(body.SourceName),
-		BearerToken:          body.BearerToken,
-		Headers:              body.Headers,
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, sect.ErrNotAuthorized):
-			writeErr(w, http.StatusForbidden, err.Error())
-		case errors.Is(err, sect.ErrMissingSourceURL), errors.Is(err, sect.ErrInvalidSourceURL), errors.Is(err, sect.ErrInsecureEndpoint):
-			writeErr(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, sect.ErrConnectorAuth):
-			writeErr(w, http.StatusUnauthorized, err.Error())
-		default:
-			writeErr(w, http.StatusBadGateway, err.Error())
-		}
-		return
-	}
-	for _, ent := range res.Entitlements {
-		if err := s.sect.UpsertEntitlement(r.Context(), ent); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	s.broadcast("update", `{"kind":"sect_synced"}`)
-	writeJSON(w, http.StatusOK, res)
-}
-
 func (s *Server) handleMCPSync(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ServerID      string            `json:"server_id"`
@@ -316,30 +248,23 @@ func (s *Server) handleMCPSync(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = body.ServerID
 	}
-	if err := s.mcpCat.RegisterServer(mcp.ServerConfig{
-		ID:            body.ServerID,
-		Name:          name,
-		Version:       "1.0.0",
-		Transport:     transport,
-		Endpoint:      body.Endpoint,
-		Trusted:       true,
-		AllowedScopes: body.AllowedScopes,
-		AutoStart:     false,
-	}); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
 	cli, err := mcp.NewClient(mcp.ClientConfig{
+		ServerID:  body.ServerID,
 		Transport: transport,
 		Endpoint:  body.Endpoint,
 		Headers:   body.Headers,
-		AutoStart: false,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	defer func() { _ = cli.Close() }()
+	defer cli.Close()
+	if err := cli.RegisterCatalogServer(s.mcpCat, mcp.ServerConfig{
+		ID: body.ServerID, Name: name, Trusted: true, AllowedScopes: body.AllowedScopes,
+	}); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	tools, err := cli.SyncCatalog(r.Context(), s.mcpCat, body.ServerID)
 	if err != nil {
@@ -352,4 +277,14 @@ func (s *Server) handleMCPSync(w http.ResponseWriter, r *http.Request) {
 		"count":     len(tools),
 		"tools":     tools,
 	})
+}
+
+func (s *Server) handleListMCPServers(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.mcpCat.ListServers())
+}
+
+func (s *Server) handleRevokeMCPServer(w http.ResponseWriter, r *http.Request) {
+	s.mcpCat.RevokeServer(r.PathValue("id"))
+	s.broadcast("update", `{"kind":"mcp_revoked"}`)
+	w.WriteHeader(http.StatusNoContent)
 }

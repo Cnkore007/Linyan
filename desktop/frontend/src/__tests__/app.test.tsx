@@ -58,7 +58,6 @@ const sampleOverview: Overview = {
   ],
   memory_count: 3,
   skill_count: 3,
-  sect_count: 2,
   governor: sampleGovernor,
   learning: { active_version: "baseline-v1", total_samples: 0, quality_samples: 0, ignored_infra: 0 },
 };
@@ -84,26 +83,37 @@ describe("Linyan workbench core UI", () => {
         onPauseTask={async () => {}}
         onCancelTask={async () => {}}
         onResolveWaiting={async () => {}}
-        onSeedDemo={async () => {}}
       />
     );
-    expect(screen.getByText(/永久免费/)).toBeInTheDocument();
+    expect(screen.queryByText(/永久免费|费用上限|预算上限/)).not.toBeInTheDocument();
     expect(screen.getByText(/等你处理（1）/)).toBeInTheDocument();
     expect(screen.getByText("历史同步请求状态未知")).toBeInTheDocument();
     expect(screen.getByText("青禾客户周报")).toBeInTheDocument();
-    expect(screen.getByText("展开工作台")).toBeInTheDocument();
+    expect(screen.getByText("查看详情")).toBeInTheDocument();
   });
 
   it("opens the workbench when an older daemon returns null for empty lists", async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) });
     vi.stubGlobal("EventSource", class {
       addEventListener() {}
       close() {}
     });
     vi.spyOn(globalThis, "fetch").mockImplementation(async (path) => {
-      const payload = path === "/api/overview" ? { ...sampleOverview, projects: null, tasks: null, waiting: null } : { mode: "offline" };
+      const payload = path === "/api/overview" ? { ...sampleOverview, projects: null, tasks: null, waiting: null, persona: null, memory_count: 0 } : { mode: "offline" };
       return new Response(JSON.stringify(payload), { status: 200 });
     });
     render(<App />);
+    expect(await screen.findByLabelText("主对话输入框")).toHaveValue("");
+    expect(screen.getByText("添加本机来源")).toBeVisible();
+    expect(screen.getByRole("button", { name: "从备份恢复" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "跳过引导" }));
+    expect(screen.queryByRole("button", { name: "跳过引导" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "新手引导" }));
+    expect(await screen.findByText("检测结果与权限")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "跳过引导" }));
+    expect(screen.getByLabelText("主对话输入框")).toHaveValue("");
+    expect(screen.queryByText("载入示例任务")).toBeNull();
     expect(await screen.findByText(/暂无任务/)).toBeInTheDocument();
     expect(screen.getByLabelText("主对话输入框")).toBeInTheDocument();
   });
@@ -121,20 +131,36 @@ describe("Linyan workbench core UI", () => {
           external: { endpoint: "https://model.example", model: "test-model", cost_per_call_cents: 5, key_configured: true, keychain_available: true, settings_revision: "rev-fixture" },
         },
         "/api/tasks": { id: "approval-task" },
+        "/api/tasks/approval-task": {
+          task: { ...sampleOverview.tasks[0], id: "approval-task", kind: "general", status: "pending", local_only: false, budget_cap_cents: 5 },
+          runs: [], artifacts: [], actions: [], evidences: [], grants: [], waiting: [],
+        },
+        "/api/tasks/approval-task/external-preview": {
+          approval_token: "approval-fixture", task_revision: 1, settings_revision: "rev-fixture", endpoint: "https://model.example",
+          model: "test-model", prompt: "帮我起草一段简介", budget_cap_cents: 5, estimated_cost_cents: 5,
+        },
         "/api/tasks/approval-task/run": {},
       };
       return new Response(JSON.stringify(replies[String(path)]), { status: 200 });
     });
     render(<App />);
     const goal = await screen.findByLabelText("主对话输入框");
+    expect(screen.queryByText(/账号与订阅|永久免费/)).not.toBeInTheDocument();
     fireEvent.change(goal, { target: { value: "帮我起草一段简介" } });
     fireEvent.click(screen.getByLabelText("仅本机处理"));
-    const consent = await screen.findByLabelText(/model\.example.*test-model/);
-    expect(consent).not.toBeChecked();
     expect(fetch.mock.calls.some(([url]) => url === "/api/tasks")).toBe(false);
-    fireEvent.click(consent);
-    fireEvent.click(screen.getByRole("button", { name: "开始处理" }));
-    await waitFor(() => expect(goal).toHaveValue(""));
+    fireEvent.click(await screen.findByRole("button", { name: "查看外部调用" }));
+    fireEvent.click(await screen.findByRole("button", { name: "预览上传内容与费用" }));
+    const upload = await screen.findByLabelText(/允许向以上服务上传/);
+    const paid = screen.getByLabelText(/允许调用一次/);
+    const confirm = screen.getByRole("button", { name: "确认并调用" });
+    expect(upload).not.toBeChecked();
+    expect(paid).not.toBeChecked();
+    fireEvent.click(upload);
+    expect(confirm).toBeDisabled();
+    fireEvent.click(paid);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => url === "/api/tasks/approval-task/run")).toBe(true));
     const create = fetch.mock.calls.find(([url]) => url === "/api/tasks");
     const run = fetch.mock.calls.find(([url]) => url === "/api/tasks/approval-task/run");
     expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ auto_run: false, budget_cap_cents: 5, local_only: false });
@@ -144,6 +170,7 @@ describe("Linyan workbench core UI", () => {
       AllowPaidCall: true,
       BudgetCapCents: 5,
       ExpectedModelSettingsRevision: "rev-fixture",
+      ExternalApprovalToken: "approval-fixture",
     });
   });
 
@@ -156,7 +183,7 @@ describe("Linyan workbench core UI", () => {
   it("renders SystemView with device privacy note, MCP catalog, and eval cases", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/api/policy/history") || url.includes("/api/sect/expiring")) {
+      if (url.includes("/api/policy/history")) {
         return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return new Response("{}", { status: 404, headers: { "Content-Type": "application/json" } });

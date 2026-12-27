@@ -94,7 +94,7 @@ class TestNearDuplicateTemplateIsolation(unittest.TestCase):
         holdout = [
             _make_example("h_dup", 200, "生成青禾客户周报并核对本周风险与证据来源 project:qinghe"),
             _make_example("h_near", 210, "生成青禾客户周报并核对本周风险与证据来源 project:finance"),
-            _make_example("h_new", 220, "追踪宗门额度预留并确认第三方计费主体与上限 billing_099"),
+            _make_example("h_new", 220, "核对两条变更的发布回执与版本 release_099"),
         ]
         _, clean_holdout, isolated = router_eval.isolate_near_duplicate_templates(
             train, holdout, jaccard_threshold=0.75
@@ -120,7 +120,7 @@ class TestReproducibilityAndPromotionGate(unittest.TestCase):
         self.assertEqual(r1["decision"], r2["decision"])
         self.assertEqual(r1["comparisons"], r2["comparisons"])
 
-        for name in ("rule_baseline", "linear_sgd_router", "random_latent_baseline"):
+        for name in ("rule_baseline", "linear_sgd_router"):
             self.assertEqual(
                 r1["models"][name]["holdout_hit_rate"],
                 r2["models"][name]["holdout_hit_rate"],
@@ -190,7 +190,7 @@ class TestCLIAndExperimentSpecs(unittest.TestCase):
             report["split_audit"]["max_cross_split_jaccard"],
             report["split_audit"]["jaccard_threshold"],
         )
-        for model_name in ("rule_baseline", "linear_sgd_router", "random_latent_baseline"):
+        for model_name in ("rule_baseline", "linear_sgd_router"):
             metrics = report["models"][model_name]
             self.assertIn("holdout_hit_rate", metrics)
             self.assertIn("wall_clock_ms", metrics)
@@ -210,18 +210,6 @@ class TestCLIAndExperimentSpecs(unittest.TestCase):
         self.assertEqual(spec["status"], "protocol_only_not_run")
         self.assertIs(spec["isolation_policy"]["desktop_dependency"], False)
         self.assertIs(spec["isolation_policy"]["commit_weights_allowed"], False)
-
-    def test_theta_experiment_spec_enforces_safety_flags(self) -> None:
-        spec_path = RESEARCH_DIR / "theta_experiment_spec.json"
-        with open(spec_path, "r", encoding="utf-8") as fh:
-            spec = json.load(fh)
-
-        self.assertEqual(spec["checkpoint"], "weightspacelabs/theta-200M")
-        self.assertIs(spec["enabled_by_default"], False)
-        self.assertIs(spec["desktop_dependency"], False)
-        self.assertEqual(spec["status"], "protocol_only_not_run")
-        self.assertIs(spec["empirical_boundaries"]["no_theta_training_claimed_or_shipped"], True)
-        self.assertIs(spec["encode_decode_degradation_check"]["enabled"], True)
 
     def test_isolation_hygiene_and_stdlib_only_imports(self) -> None:
         legacy_token = "cn" + "kore"

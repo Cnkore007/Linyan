@@ -226,39 +226,6 @@ CREATE TABLE IF NOT EXISTS skill_versions (
 	updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS entitlements (
-	id TEXT PRIMARY KEY,
-	provider TEXT NOT NULL,
-	product TEXT NOT NULL,
-	plan_name TEXT NOT NULL,
-	entry_type TEXT NOT NULL,
-	verification_state TEXT NOT NULL,
-	billing_entity TEXT NOT NULL,
-	payment_model TEXT NOT NULL,
-	prepaid_active INTEGER NOT NULL DEFAULT 0,
-	quota_pool_id TEXT NOT NULL,
-	remaining_units INTEGER,
-	unit_name TEXT NOT NULL DEFAULT '',
-	expires_at TEXT,
-	evidence_at TEXT NOT NULL,
-	source TEXT NOT NULL DEFAULT '',
-	fetched_at TEXT,
-	effective_at TEXT,
-	evidence_meta_json TEXT NOT NULL DEFAULT '{}',
-	notes TEXT NOT NULL DEFAULT '',
-	updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS entitlement_reservations (
-	action_id TEXT PRIMARY KEY,
-	pool_id TEXT NOT NULL,
-	amount INTEGER NOT NULL,
-	state TEXT NOT NULL,
-	created_at TEXT NOT NULL,
-	updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_ent_res_pool ON entitlement_reservations(pool_id);
-
 CREATE TABLE IF NOT EXISTS routing_feedback (
 	id TEXT PRIMARY KEY,
 	task_kind TEXT NOT NULL,

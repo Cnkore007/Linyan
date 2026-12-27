@@ -84,6 +84,41 @@ func TestConfiguredExternalRequiresTaskApproval(t *testing.T) {
 	}
 }
 
+func TestCompatibleModelPreservesLongAndIncompleteResults(t *testing.T) {
+	for _, test := range []struct {
+		finishReason string
+		wantStatus   string
+	}{
+		{finishReason: "stop", wantStatus: "completed"},
+		{finishReason: "length", wantStatus: "incomplete"},
+	} {
+		t.Run(test.finishReason, func(t *testing.T) {
+			text := strings.Repeat("逐条核对资料。\n", 1500) + "最后一项证据"
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				if _, capped := payload["max_tokens"]; capped {
+					t.Error("request used a fixed output token limit")
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{
+					"message": map[string]string{"content": text}, "finish_reason": test.finishReason,
+				}}})
+			}))
+			defer upstream.Close()
+			adapter := NewOpenAICompatibleAdapter(OpenAICompatConfig{Endpoint: upstream.URL, ClaimedLocal: true})
+			receipt, err := adapter.Execute(context.Background(), core.CapabilityRequest{LocalOnly: true}, core.ContextGrant{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if receipt.Status != test.wantStatus || receipt.ArtifactContent != text {
+				t.Fatalf("got status %q and %d bytes, want %q and %d bytes", receipt.Status, len(receipt.ArtifactContent), test.wantStatus, len(text))
+			}
+		})
+	}
+}
+
 func TestConfiguredExternalDoesNotFollowRedirect(t *testing.T) {
 	var forwarded atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { forwarded.Add(1) }))

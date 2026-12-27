@@ -68,10 +68,12 @@ export interface ContextGrant {
   denied_actions?: string[];
   hide_author_claims: boolean;
   task_revision: number;
+  run_id?: string;
 }
 
 export interface Artifact {
   id: string;
+  run_id?: string;
   version: number;
   scope: string;
   kind: string;
@@ -93,6 +95,10 @@ export interface EvidenceFinding {
 
 export interface Evidence {
   id: string;
+  artifact_id?: string;
+  artifact_version?: number;
+  artifact_content_sha256?: string;
+  run_id?: string;
   check_method: string;
   input_digest: string;
   observations?: string[];
@@ -126,10 +132,58 @@ export interface WaitingItem {
   created_at: string;
 }
 
+export interface DraftEdit {
+  artifact_id: string;
+  expected_version: number;
+  content: string;
+}
+
+export interface DraftEditRequest {
+  task_revision: number;
+  edits: DraftEdit[];
+}
+
+export interface DraftEditPreview {
+  preview_token: string;
+  task_revision: number;
+  changes: {
+    artifact_id: string;
+    expected_version: number;
+    title: string;
+    before: string;
+    after: string;
+  }[];
+}
+
+export interface DraftHistory {
+  can_undo: boolean;
+  versions: { version: number; content: string; created_at: string }[] | null;
+}
+
+export interface ExternalTaskPreview {
+  approval_token: string;
+  task_revision: number;
+  settings_revision: string;
+  endpoint: string;
+  model: string;
+  prompt: string;
+  budget_cap_cents: number;
+  estimated_cost_cents: number;
+}
+
+export interface ArtifactAdoption {
+  artifact_id: string;
+  version: number;
+  content_sha256: string;
+  locked: boolean;
+}
+
 export interface TaskDetail {
   task: Task;
   runs: Run[];
   artifacts: Artifact[];
+  adoptions?: ArtifactAdoption[];
+  unverified_artifact_ids?: string[];
   evidences: Evidence[];
   actions: Action[];
   grants: ContextGrant[];
@@ -194,33 +248,6 @@ export interface SkillSelection {
   saved_bytes: number;
 }
 
-export interface Entitlement {
-  id: string;
-  provider: string;
-  product: string;
-  plan_name: string;
-  entry_type: "web_only" | "api" | "local";
-  verification_state: string;
-  billing_entity: string;
-  payment_model: string;
-  prepaid_active: boolean;
-  quota_pool_id: string;
-  remaining_units: number | null;
-  unit_name: string;
-  notes?: string;
-  evidence_at: string;
-}
-
-export interface RouteDecision {
-  selected: string;
-  mode: string;
-  why_chosen: string;
-  potential_charge_source: string;
-  missing_items?: string[];
-  excluded_candidates?: Array<{ candidate: string; reason: string }>;
-  estimated_cost_cents: number;
-}
-
 export interface GovernorStatus {
   effective_activity: string;
   activities: string[];
@@ -254,7 +281,6 @@ export interface Overview {
   waiting: WaitingItem[];
   memory_count: number;
   skill_count: number;
-  sect_count: number;
   governor: GovernorStatus;
   learning: LearningStats;
 }
@@ -298,7 +324,10 @@ export interface LegacyInspectReport {
   task_count: number;
   receipt_count: number;
   artifact_count: number;
+  artifact_version_count?: number;
   attachment_count?: number;
+  payload_bytes?: number;
+  attachment_bytes?: number;
   eval_case_count?: number;
   reauth_items: string[];
   conflicts?: string[];
@@ -328,12 +357,20 @@ export interface DeviceBenchmark {
   recorded_at: string;
 }
 
+export interface MCPServerSummary {
+  id: string;
+  name: string;
+  allowed_scopes?: string[];
+}
+
 export interface MCPToolSummary {
   server_id: string;
   name: string;
   description: string;
   required_grants?: string[];
   read_only: boolean;
+  definition_digest?: string;
+  definition_revision?: string;
 }
 
 export interface EvalCaseRecord {
@@ -408,19 +445,6 @@ export interface PolicyHistoryEntry {
 export interface PolicyRollbackResponse {
   policy: Policy;
   entry: PolicyHistoryEntry;
-}
-
-export interface ExpiringQuotaReminder {
-  entitlement_id: string;
-  provider: string;
-  product: string;
-  quota_pool_id: string;
-  remaining_units: number | null;
-  unit_name?: string;
-  expires_at: string;
-  remaining_time: number;
-  never_auto_consume: boolean;
-  message: string;
 }
 
 export interface NativeSignals {

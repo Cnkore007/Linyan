@@ -84,6 +84,7 @@ describe("local desktop settings", () => {
         if (init?.method === "POST") { attachments = [added]; return json(added); }
         return json(attachments);
       }
+      if (path === "/api/legacy/inspect") return json({ snapshot_id: "fixture", encrypted: true, attachment_count: 1 });
       if (path === "/api/legacy/restore") {
         attachments = [added, restored];
         return json({ snapshot_id: "fixture", restored_nodes: 0, paused_items: 0, pending_actions: 0, restored_attachments: 1 });
@@ -100,6 +101,9 @@ describe("local desktop settings", () => {
     const post = fetch.mock.calls.find(([path, init]) => path === "/api/legacy/attachments" && init?.method === "POST");
     expect(requestBody(post?.[1])).toEqual({ path: "/local/ledger.bin" });
     fireEvent.change(screen.getByLabelText("档案路径（.linyan）"), { target: { value: "/local/old.linyan" } });
+    expect(screen.getByRole("button", { name: /恢复档案/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "离线预览与校验" }));
+    expect(await screen.findByText("快照 fixture")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /恢复档案/ }));
     expect(await screen.findByText("restored.bin")).toBeInTheDocument();
     expect(screen.getByText(/1 个附件/)).toBeInTheDocument();

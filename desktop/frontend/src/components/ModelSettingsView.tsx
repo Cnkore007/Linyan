@@ -100,7 +100,7 @@ export function ModelSettingsView({ onSaved }: ModelSettingsViewProps) {
   return (
     <section className="card stack">
       <div>
-        <h2>任务模型设置</h2>
+        <h2>任务模型</h2>
         {settings && <p className="muted">当前模式 · {modeLabels[settings.mode]}</p>}
       </div>
       {settings ? (
@@ -160,7 +160,7 @@ export function ModelSettingsView({ onSaved }: ModelSettingsViewProps) {
           )}
           {mode === "external" && (
             <div className="stack">
-              <p className="muted">使用兼容 OpenAI 的 HTTPS 服务。提交任务时须单独确认服务、上传和任务预算。服务方按实际用量结算。</p>
+              <p className="muted">使用兼容 OpenAI 的 HTTPS 服务。调用前请确认服务、上传内容和付费授权。单次预估仅用于授权校验，实际费用由服务商结算。</p>
               <div className="grid-2">
                 <label className="stack settings-field muted">
                   服务地址（HTTPS）

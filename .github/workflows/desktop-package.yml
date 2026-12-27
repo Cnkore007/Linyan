@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional label for desktop package artifacts (e.g. v0.1.0-m3)"
+        description: "Label for desktop package artifacts (e.g. v0.6.0)"
         required: false
-        default: "m3-dev"
+        default: "desktop-dev"
         type: string
 
 permissions:

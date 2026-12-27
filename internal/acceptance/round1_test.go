@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	"github.com/Cnkore007/Linyan/internal/routing"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
-	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
@@ -27,7 +25,6 @@ type stack struct {
 	mem    *memory.Service
 	ranker *learning.Ranker
 	skills *skills.Registry
-	sect   *sect.Ledger
 	gov    *governor.Governor
 	router *routing.Router
 	sched  *scheduler.Scheduler
@@ -45,7 +42,6 @@ func newStack(t *testing.T, dbPath string) *stack {
 	if err := sk.SeedBuiltins(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	sec := sect.NewLedger(st)
 	gov := governor.New(governor.Config{
 		TotalMemMiB:          16384,
 		ForegroundReserveMiB: 4096,
@@ -59,8 +55,8 @@ func newStack(t *testing.T, dbPath string) *stack {
 		runtime.NewLocalDeterministicAdapter("local-deterministic"),
 		runtime.NewAltLocalAdapter(),
 	)
-	sched := scheduler.New(st, mem, sk, ranker, sec, gov, router)
-	return &stack{st: st, mem: mem, ranker: ranker, skills: sk, sect: sec, gov: gov, router: router, sched: sched}
+	sched := scheduler.New(st, mem, sk, ranker, gov, router)
+	return &stack{st: st, mem: mem, ranker: ranker, skills: sk, gov: gov, router: router, sched: sched}
 }
 
 // Gate 1: Weekly report grounded in evidence, no send tool, survives restart.
@@ -185,21 +181,21 @@ func TestGate2a_OfflineLegacyEncryptedExportRestoreIdempotentAndTamper(t *testin
 	}
 }
 
-// Gate 3: Compare full injection vs retrieval-only vs retrieval + adaptive ranker.
-func TestGate3_ProgressiveSkillSelectionTokenOverheadBenchmark(t *testing.T) {
+// Gate 3: Both selection modes must preserve the weekly report instructions.
+func TestGate3_WeeklySkillKeepsEvidenceRequirements(t *testing.T) {
 	ctx := context.Background()
 	s := newStack(t, ":memory:")
 	defer s.st.Close()
 
-	// Retrieval-only saves substantial context bytes over full injection.
+	// The selected skill must include the evidence check and the delivery restriction.
 	selNoAdapt, err := s.skills.Select(ctx, skills.SelectRequest{
 		Scope: "project:qinghe", TaskKind: "weekly_report", Query: "整理本周客户周报", AllowNoSkill: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selNoAdapt.SelectedID != "weekly-report" || selNoAdapt.SavedBytes <= 0 {
-		t.Fatalf("expected progressive savings, got %+v", selNoAdapt)
+	if selNoAdapt.SelectedID != "weekly-report" || !strings.Contains(selNoAdapt.Body, "逐条核验发布证据") || !strings.Contains(selNoAdapt.Body, "不加载发送工具") {
+		t.Fatalf("expected complete weekly report instructions, got %+v", selNoAdapt)
 	}
 
 	// Adaptive ranker uses recorded quality feedback cleanly.
@@ -213,7 +209,7 @@ func TestGate3_ProgressiveSkillSelectionTokenOverheadBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selAdapt.SelectedID != "weekly-report" || selAdapt.AdaptiveBoostSource == "" {
+	if selAdapt.SelectedID != "weekly-report" || selAdapt.AdaptiveBoostSource == "" || selNoAdapt.Body != selAdapt.Body {
 		t.Fatalf("expected adaptive ranker selection, got %+v", selAdapt)
 	}
 }
@@ -245,45 +241,22 @@ func TestGate4_BlindIndependentReviewerCatchesUnsupportedClaim(t *testing.T) {
 	}
 }
 
-// Gate 5: Sect web-only degradation, concurrent atomic reservation, and timeout no-replay.
-func TestGate5_SectDegradationConcurrentReservationAndTimeoutReconcile(t *testing.T) {
+// Gate 5: Planning a storyboard finishes locally without account setup.
+func TestGate5_LocalStoryboard(t *testing.T) {
 	ctx := context.Background()
 	s := newStack(t, ":memory:")
 	defer s.st.Close()
-
-	rem := int64(100)
-	_ = s.sect.UpsertEntitlement(ctx, sect.Entitlement{
-		ID: "flow-w", Provider: "Google", Product: "Flow", PlanName: "AI Pro",
-		EntryType: sect.EntryWebOnly, VerificationState: sect.VerifyUserConfirmed,
-		BillingEntity: "personal", PaymentModel: "included", QuotaPoolID: "pool-flow-g5",
-		EvidenceAt: time.Now().UTC(),
-	})
-	_ = s.sect.UpsertEntitlement(ctx, sect.Entitlement{
-		ID: "api-g5", Provider: "Cloud", Product: "Video API", PlanName: "Credit",
-		EntryType: sect.EntryAPI, VerificationState: sect.VerifyVerifiedLive,
-		BillingEntity: "personal", PaymentModel: "included", QuotaPoolID: "pool-api-g5",
-		RemainingUnits: &rem, UnitName: "credits", EvidenceAt: time.Now().UTC(),
-	})
-
-	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	for _, id := range []string{"g5-a", "g5-b"} {
-		wg.Add(1)
-		go func(aid string) {
-			defer wg.Done()
-			errs <- s.sect.ReserveQuota(ctx, "pool-api-g5", aid, 60)
-		}(id)
+	task, err := s.sched.CreateTask(ctx, core.Task{Kind: core.TaskKindShortVideo, Title: "本地分镜", Goal: "做一份产品演示短片分镜", Scope: "personal", LocalOnly: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
-	close(errs)
-	okCount := 0
-	for e := range errs {
-		if e == nil {
-			okCount++
-		}
+	out, err := s.sched.RunTask(ctx, task.ID, scheduler.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if okCount != 1 {
-		t.Fatalf("expected exactly 1 concurrent reservation success, got %d", okCount)
+	if out.Task.Status != core.TaskStatusCompleted || out.Waiting != nil || out.Artifact.Kind != "storyboard" ||
+		!strings.Contains(out.Artifact.Content, task.Goal) || len(out.Artifact.Sources) != 1 || out.Artifact.Sources[0] != "user-request" {
+		t.Fatalf("expected a local draft, got %+v", out)
 	}
 }
 

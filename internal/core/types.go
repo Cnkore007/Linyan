@@ -198,18 +198,20 @@ type EvidenceFinding struct {
 
 // Evidence records verification method, digest, observations, and verdict.
 type Evidence struct {
-	ID                string            `json:"id"`
-	TaskID            string            `json:"task_id"`
-	RunID             string            `json:"run_id"`
-	ArtifactID        string            `json:"artifact_id"`
-	CheckMethod       string            `json:"check_method"`
-	InputDigest       string            `json:"input_digest"`
-	Observations      []string          `json:"observations,omitempty"`
-	UnverifiedItems   []string          `json:"unverified_items,omitempty"`
-	Findings          []EvidenceFinding `json:"findings,omitempty"`
-	Verdict           string            `json:"verdict"` // "pass", "warn", "fail"
-	IndependentReview bool              `json:"independent_review"`
-	CreatedAt         time.Time         `json:"created_at"`
+	ID                    string            `json:"id"`
+	TaskID                string            `json:"task_id"`
+	RunID                 string            `json:"run_id"`
+	ArtifactID            string            `json:"artifact_id"`
+	ArtifactVersion       int               `json:"artifact_version,omitempty"`
+	ArtifactContentSHA256 string            `json:"artifact_content_sha256,omitempty"`
+	CheckMethod           string            `json:"check_method"`
+	InputDigest           string            `json:"input_digest"`
+	Observations          []string          `json:"observations,omitempty"`
+	UnverifiedItems       []string          `json:"unverified_items,omitempty"`
+	Findings              []EvidenceFinding `json:"findings,omitempty"`
+	Verdict               string            `json:"verdict"` // "pass", "warn", "fail"
+	IndependentReview     bool              `json:"independent_review"`
+	CreatedAt             time.Time         `json:"created_at"`
 }
 
 // ActionState tracks external/committed side-effect execution state.
@@ -247,7 +249,7 @@ type WaitingItem struct {
 	ID         string     `json:"id"`
 	TaskID     string     `json:"task_id,omitempty"`
 	Scope      string     `json:"scope"`
-	Kind       string     `json:"kind"` // "approval", "missing_evidence", "reconcile_receipt", "reauthorize_service", "confirm_preference"
+	Kind       string     `json:"kind"` // "approval", "missing_evidence", "reconcile_receipt", "confirm_preference"
 	Title      string     `json:"title"`
 	Detail     string     `json:"detail"`
 	Resolved   bool       `json:"resolved"`

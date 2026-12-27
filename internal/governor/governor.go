@@ -48,6 +48,9 @@ const (
 	ThermalCritical ThermalState = "critical"
 )
 
+// HeavyMemoryMinMiB is the estimated memory threshold for foreground-protected work.
+const HeavyMemoryMinMiB = 512
+
 // Config tunes foreground reserve and hysteresis timers.
 type Config struct {
 	TotalMemMiB          int           `json:"total_mem_mib"`
@@ -111,16 +114,19 @@ type AdmissionDecision struct {
 // Governor enforces foreground-first resource reservation, atomic memory budgets,
 // fast shrink, slow step-up, and always-responsive control operations.
 type Governor struct {
-	mu              sync.Mutex
-	cfg             Config
-	signals         Signals
-	manualMode      ManualMode
-	manualUntil     *time.Time
-	reservations    map[string]int
-	concurrencyTier int
-	lastStepUpAt    time.Time
-	lastThroughput  float64
-	nowFn           func() time.Time
+	mu                 sync.Mutex
+	cfg                Config
+	signals            Signals
+	explicitActivities bool
+	nativeAudio        bool
+	nativeQuietSince   time.Time
+	manualMode         ManualMode
+	manualUntil        *time.Time
+	reservations       map[string]int
+	concurrencyTier    int
+	lastStepUpAt       time.Time
+	lastThroughput     float64
+	nowFn              func() time.Time
 }
 
 func New(cfg Config) *Governor {
@@ -221,6 +227,11 @@ func containsAct(acts []Activity, target Activity) bool {
 func (g *Governor) UpdateSignals(s Signals) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.explicitActivities = len(s.Activities) > 0
+	g.updateSignalsLocked(s)
+}
+
+func (g *Governor) updateSignalsLocked(s Signals) {
 	now := g.nowFn()
 	if s.ObservedAt.IsZero() {
 		s.ObservedAt = now
@@ -228,10 +239,10 @@ func (g *Governor) UpdateSignals(s Signals) {
 	if len(s.Activities) == 0 {
 		s.Activities = []Activity{ActivityActiveWork}
 	}
+	s.Activities = append([]Activity(nil), s.Activities...)
 	g.signals = s
 
-	eff := strictestActivity(s.Activities)
-	if eff != ActivityIdleStable || s.MemoryPressure || s.Thermal == ThermalSerious || s.Thermal == ThermalCritical {
+	if !g.statusLocked(now).HeavyAllowed {
 		// Fast shrink: immediately drop heavy concurrency tier.
 		g.concurrencyTier = 0
 	}
@@ -378,11 +389,18 @@ func (g *Governor) statusLocked(now time.Time) Status {
 		inFlight += v
 	}
 	avail := maxInt(0, g.signals.FreeMemMiB-inFlight-g.cfg.ForegroundReserveMiB)
-	eff := strictestActivity(g.signals.Activities)
+	activities := append([]Activity(nil), g.signals.Activities...)
+	if g.nativeAudio && !hasAnyActivity(activities, ActivityMeeting, ActivityMovie, ActivityMusic) {
+		activities = append(activities, ActivityMusic)
+	}
+	if !g.nativeAudio && !g.nativeQuietSince.IsZero() && now.Sub(g.nativeQuietSince) < g.cfg.ResourceStableWindow {
+		activities = append(activities, ActivityNewlyStopped)
+	}
+	eff := strictestActivity(activities)
 
 	st := Status{
 		EffectiveActivity:    eff,
-		Activities:           append([]Activity(nil), g.signals.Activities...),
+		Activities:           activities,
 		ManualMode:           g.manualMode,
 		ManualUntil:          g.manualUntil,
 		TotalMemMiB:          g.cfg.TotalMemMiB,
@@ -421,10 +439,10 @@ func (g *Governor) statusLocked(now time.Time) Status {
 	}
 
 	// Multi-signal strictest protection check.
-	hasFeed := containsAct(g.signals.Activities, ActivityFeed)
-	hasMusic := containsAct(g.signals.Activities, ActivityMusic)
-	hasMovie := containsAct(g.signals.Activities, ActivityMovie)
-	hasMeeting := containsAct(g.signals.Activities, ActivityMeeting)
+	hasFeed := containsAct(activities, ActivityFeed)
+	hasMusic := containsAct(activities, ActivityMusic)
+	hasMovie := containsAct(activities, ActivityMovie)
+	hasMeeting := containsAct(activities, ActivityMeeting)
 
 	if hasMeeting {
 		st.LightAllowed = false
@@ -457,7 +475,7 @@ func (g *Governor) statusLocked(now time.Time) Status {
 	if hasMusic {
 		st.LightAllowed = true
 		st.HeavyAllowed = false
-		st.BurstDownloadAllowed = true
+		st.BurstDownloadAllowed = false
 		st.Reason = "音频保护：仅允许低优先级轻量整理"
 		return st
 	}
@@ -468,7 +486,7 @@ func (g *Governor) statusLocked(now time.Time) Status {
 		st.Reason = "刚停止播放，处于恢复观察期，暂不开新重批次"
 		return st
 	}
-	if eff == ActivityActiveWork {
+	if eff == ActivityActiveWork && !(g.manualMode == ManualAway && !g.explicitActivities) {
 		st.LightAllowed = true
 		st.HeavyAllowed = false
 		st.BurstDownloadAllowed = true

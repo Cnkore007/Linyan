@@ -76,7 +76,7 @@ export function BackupSettingsView({ onArchive }: { onArchive: (path: string) =>
     <section className="card stack">
       <div>
         <h2>定期本机备份</h2>
-        <p className="muted">开启后，主脑会定期将加密的 .linyan 快照写入指定文件夹。请另行妥善保管恢复口令。</p>
+        <p className="muted">开启后，系统会定期将加密的 .linyan 快照写入指定文件夹。请另行妥善保管恢复口令。</p>
       </div>
       {settings ? (
         <>

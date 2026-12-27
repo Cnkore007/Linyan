@@ -2,11 +2,13 @@ package skills
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -102,6 +104,25 @@ func (r *Registry) SeedBuiltins(ctx context.Context) error {
 			return err
 		}
 		if existing != nil {
+			// Only upgrade the two unmodified bundled texts. Retain local edits and toggles.
+			if sk.ID == "short-video-plan" && existing.SourcePath == sk.SourcePath && existing.Version == "1.0.0" {
+				digest := fmt.Sprintf("%x", sha256.Sum256([]byte(existing.Description+"\n"+existing.Body)))
+				switch digest {
+				case "bfc057865e9568061c81c52e2fa1de2cfac72d6ae5afba5aaacec2678a15e518",
+					"a01b54bf96236e787e886cd45233e6aab855c2631406769bf96cfc3c6ee63a10":
+					existing.Version, existing.Description, existing.Body = sk.Version, sk.Description, sk.Body
+					if strings.Join(existing.Triggers, ",") == "短片,视频,分镜,15秒,产品演示,video,flow,storyboard" {
+						existing.Triggers = sk.Triggers
+					}
+					existing.RequiredCapabilities = slices.DeleteFunc(existing.RequiredCapabilities, func(cap string) bool {
+						return cap == "sect_entitlement_check"
+					})
+					existing.UpdatedAt = time.Now().UTC()
+					if err := r.Upsert(ctx, *existing); err != nil {
+						return err
+					}
+				}
+			}
 			continue
 		}
 		if err := r.Upsert(ctx, sk); err != nil {

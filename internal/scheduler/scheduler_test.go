@@ -12,7 +12,6 @@ import (
 	"github.com/Cnkore007/Linyan/internal/memory"
 	"github.com/Cnkore007/Linyan/internal/routing"
 	"github.com/Cnkore007/Linyan/internal/runtime"
-	"github.com/Cnkore007/Linyan/internal/sect"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
@@ -27,10 +26,40 @@ func newTestScheduler(t *testing.T) (*Scheduler, *store.Store, *memory.Service) 
 	ranker := learning.New(st)
 	sk := skills.NewRegistry(st, ranker)
 	_ = sk.SeedBuiltins(context.Background())
-	sec := sect.NewLedger(st)
 	gov := governor.New(governor.DefaultConfig())
 	router := routing.NewRouter(gov, ranker, runtime.NewLocalDeterministicAdapter("local-deterministic"), runtime.NewAltLocalAdapter())
-	return New(st, mem, sk, ranker, sec, gov, router), st, mem
+	return New(st, mem, sk, ranker, gov, router), st, mem
+}
+
+func TestIncompleteModelOutputRemainsAReviewableDraft(t *testing.T) {
+	sc, st, _ := newTestScheduler(t)
+	defer st.Close()
+	ctx := context.Background()
+	sc.router.SetConfiguredModel(incompleteModel{runtime.NewLocalDeterministicAdapter(runtime.ConfiguredMLXID)})
+	task, err := sc.CreateTask(ctx, core.Task{
+		Kind: core.TaskKindGeneral, Title: "核对本周资料", Goal: "逐条列出全部证据", LocalOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := sc.RunTask(ctx, task.ID, RunOptions{PreferredEngineID: runtime.ConfiguredMLXID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Artifact.Content != "草稿开头" || result.Task.Status != core.TaskStatusWaitingUser || result.Evidence.Verdict != "fail" {
+		t.Fatalf("incomplete model output published as a complete result: %+v", result)
+	}
+	if result.Waiting == nil || !strings.Contains(result.Waiting.Detail, "模型提前结束") {
+		t.Fatalf("incomplete draft is missing its actionable explanation: %+v", result.Waiting)
+	}
+}
+
+type incompleteModel struct {
+	*runtime.LocalDeterministicAdapter
+}
+
+func (incompleteModel) Execute(context.Context, core.CapabilityRequest, core.ContextGrant) (core.ExecutionReceipt, error) {
+	return core.ExecutionReceipt{Status: "incomplete", ArtifactContent: "草稿开头"}, nil
 }
 
 func TestExpenseAuditAndMidFlightRevision(t *testing.T) {

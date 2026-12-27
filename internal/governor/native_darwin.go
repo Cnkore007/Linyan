@@ -5,71 +5,73 @@ package governor
 import (
 	"context"
 	"os/exec"
+	"sync"
 	"time"
 )
 
 func collectNativeSignalsWithContext(ctx context.Context) NativeSignals {
-	sig := NativeSignals{
-		Thermal:         ThermalNominal,
-		OnACPower:       false, // conservative fallback if battery probe fails
-		EcoQoSSupported: false,
-		Source:          "darwin_coarse_probes",
-		ObservedAt:      time.Now().UTC(),
+	type probe struct {
+		command string
+		args    []string
+		output  string
+		err     error
 	}
+	thermal := probe{command: "pmset", args: []string{"-g", "therm"}}
+	battery := probe{command: "pmset", args: []string{"-g", "batt"}}
+	power := probe{command: "pmset", args: []string{"-g"}}
+	memory := probe{command: "memory_pressure"}
+	memoryPages := probe{command: "vm_stat"}
+	input := probe{command: "ioreg", args: []string{"-r", "-c", "IOHIDSystem", "-d", "1"}}
+	audio := probe{command: "pmset", args: []string{"-g", "assertions"}}
 
-	okCount := 0
-	totalProbes := 4
+	var workers sync.WaitGroup
+	for _, p := range []*probe{&thermal, &battery, &power, &memory, &memoryPages, &input, &audio} {
+		workers.Add(1)
+		go func(p *probe) {
+			defer workers.Done()
+			p.output, p.err = runDarwinProbe(ctx, p.command, p.args...)
+		}(p)
+	}
+	workers.Wait()
 
-	if out, err := runDarwinProbe(ctx, "pmset", "-g", "therm"); err == nil {
-		sig.Thermal = parseDarwinThermal(out)
-		okCount++
+	sig := NativeSignals{Source: "darwin_coarse_probes", ObservedAt: time.Now().UTC()}
+	if thermal.err == nil {
+		sig.Thermal = parseDarwinThermal(thermal.output)
 	} else {
-		sig.Notes = append(sig.Notes, "pmset therm unavailable")
+		sig.Notes = append(sig.Notes, "pmset thermal state unavailable")
 	}
-
-	battOut, battErr := runDarwinProbe(ctx, "pmset", "-g", "batt")
-	// `pmset -g` supplements Low Power Mode without accessing private files or serials.
-	modeOut, modeErr := runDarwinProbe(ctx, "pmset", "-g")
-	if battErr == nil {
-		combined := battOut
-		if modeErr == nil {
-			combined += "\n" + modeOut
-		}
-		sig.OnACPower, sig.LowPowerMode = parseDarwinPower(combined)
-		okCount++
+	if battery.err == nil {
+		sig.OnACPower, sig.LowPowerMode = parseDarwinPower(battery.output + "\n" + power.output)
 	} else {
-		sig.Notes = append(sig.Notes, "pmset batt unavailable")
-		if modeErr == nil {
-			_, sig.LowPowerMode = parseDarwinPower(modeOut)
-		}
+		sig.Notes = append(sig.Notes, "pmset power source unavailable")
 	}
-
-	if out, err := runDarwinProbe(ctx, "memory_pressure"); err == nil {
-		sig.MemoryPressure = parseDarwinMemoryPressure(out)
-		okCount++
+	if power.err != nil {
+		sig.Notes = append(sig.Notes, "pmset low power mode unavailable")
+	}
+	if memory.err == nil {
+		sig.MemoryPressure = parseDarwinMemoryPressure(memory.output)
 	} else {
-		sig.Notes = append(sig.Notes, "memory_pressure unavailable")
+		// An unknown memory-pressure reading cannot qualify a new heavy run.
+		sig.MemoryPressure = true
+		sig.Notes = append(sig.Notes, "memory pressure unavailable")
 	}
-
-	if out, err := runDarwinProbe(ctx, "ioreg", "-r", "-c", "IOAudioEngine"); err == nil {
-		sig.AudioOutputActive = parseDarwinAudioActive(out)
-		okCount++
-	} else if out, err := runDarwinProbe(ctx, "ioreg", "-r", "-c", "AppleHDAEngineOutput"); err == nil {
-		sig.AudioOutputActive = parseDarwinAudioActive(out)
-		okCount++
+	if memoryPages.err == nil {
+		sig.FreeMemMiB = parseDarwinAvailableMiB(memoryPages.output)
+	}
+	if idle, ok := parseDarwinInputIdle(input.output); input.err == nil && ok {
+		sig.NoInputSince = sig.ObservedAt.Add(-idle)
 	} else {
-		sig.Notes = append(sig.Notes, "ioreg audio probe unavailable")
+		sig.Notes = append(sig.Notes, "input idle time unavailable")
 	}
-
-	switch okCount {
-	case 0:
-		sig.Source = "darwin_fallback"
-	case totalProbes:
-		sig.Source = "darwin_coarse_probes"
-	default:
+	if audio.err == nil {
+		sig.AudioOutputKnown, sig.AudioOutputActive = parseDarwinAudioAssertions(audio.output)
+	}
+	if !sig.AudioOutputKnown {
+		sig.Notes = append(sig.Notes, "playback power assertion unavailable")
+	}
+	if len(sig.Notes) > 0 {
 		sig.Source = "darwin_partial_probes"
 	}
-	sig.ObservedAt = time.Now().UTC()
 	return sig
 }
 

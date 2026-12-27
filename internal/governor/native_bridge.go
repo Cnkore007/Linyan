@@ -16,6 +16,9 @@ type NativeSignals struct {
 	OnACPower         bool         `json:"on_ac_power"`
 	LowPowerMode      bool         `json:"low_power_mode"`
 	AudioOutputActive bool         `json:"audio_output_active"`
+	AudioOutputKnown  bool         `json:"audio_output_known"`
+	NoInputSince      time.Time    `json:"-"`
+	FreeMemMiB        *int         `json:"free_mem_mib,omitempty"`
 	EcoQoSSupported   bool         `json:"eco_qos_supported"`
 	Source            string       `json:"source"`
 	ObservedAt        time.Time    `json:"observed_at"`
@@ -76,7 +79,9 @@ func (g *Governor) ApplyNativeSignals(ctx context.Context) NativeSignals {
 		}
 	}
 	native := collectNativeSignalsWithContext(ctx)
-	g.applyNativeSignals(native)
+	if ctx.Err() == nil {
+		g.applyNativeSignals(native)
+	}
 	return native
 }
 
@@ -84,40 +89,52 @@ func (g *Governor) ApplyNativeSignals(ctx context.Context) NativeSignals {
 // erasing user-supplied foreground activities or resetting idle timers unnecessarily.
 func (g *Governor) applyNativeSignals(native NativeSignals) {
 	g.mu.Lock()
-	cur := g.signals
-	g.mu.Unlock()
-
-	acts := append([]Activity(nil), cur.Activities...)
-	if native.AudioOutputActive && !hasAnyActivity(acts, ActivityMeeting, ActivityMovie, ActivityMusic) {
-		acts = append(acts, ActivityMusic)
-	}
-	if len(acts) == 0 {
-		acts = []Activity{ActivityActiveWork}
-	}
-
-	thermal := native.Thermal
-	if thermal == "" {
-		thermal = cur.Thermal
-	}
+	defer g.mu.Unlock()
+	current := g.signals
 	observed := native.ObservedAt
 	if observed.IsZero() {
-		observed = time.Now().UTC()
+		observed = g.nowFn()
+	}
+	if observed.Before(current.ObservedAt) {
+		return
+	}
+	if observed.Sub(current.ObservedAt) > g.cfg.ResourceStableWindow {
+		current.StableSince = observed
+	}
+	current.ObservedAt = observed
+
+	if native.AudioOutputActive || native.AudioOutputKnown {
+		if g.nativeAudio && !native.AudioOutputActive {
+			g.nativeQuietSince = observed
+		}
+		g.nativeAudio = native.AudioOutputActive
 	}
 
-	// LowPowerMode conservatively disables heavy admission using the existing
-	// power gate in governor.go without altering its public behavior.
-	effectiveAC := native.OnACPower && !native.LowPowerMode
+	if !g.explicitActivities && !native.NoInputSince.IsZero() {
+		current.NoInputSince = native.NoInputSince
+		activity := ActivityActiveWork
+		if observed.Sub(native.NoInputSince) >= g.cfg.IdleHysteresis {
+			activity = ActivityIdleStable
+		}
+		current.Activities = []Activity{activity}
+	} else if !g.explicitActivities {
+		current.Activities = []Activity{ActivityActiveWork}
+	}
 
-	g.UpdateSignals(Signals{
-		Activities:     acts,
-		FreeMemMiB:     cur.FreeMemMiB,
-		OnACPower:      effectiveAC,
-		Thermal:        thermal,
-		MemoryPressure: native.MemoryPressure,
-		NoInputSince:   cur.NoInputSince,
-		StableSince:    cur.StableSince,
-		ObservedAt:     observed,
-	})
+	onAC := native.OnACPower && !native.LowPowerMode
+	if native.Thermal != "" && native.Thermal != current.Thermal ||
+		native.MemoryPressure != current.MemoryPressure || onAC != current.OnACPower {
+		current.StableSince = observed
+	}
+	if native.Thermal != "" {
+		current.Thermal = native.Thermal
+	}
+	if native.FreeMemMiB != nil {
+		current.FreeMemMiB = *native.FreeMemMiB
+	}
+	current.OnACPower = onAC
+	current.MemoryPressure = native.MemoryPressure
+	g.updateSignalsLocked(current)
 }
 
 func hasAnyActivity(acts []Activity, targets ...Activity) bool {
@@ -248,21 +265,63 @@ func parseDarwinMemoryPressure(out string) bool {
 	return false
 }
 
-// parseDarwinAudioActive detects coarse active audio output engine state from `ioreg` output
-// without reading audio content, device names, or serial numbers.
-func parseDarwinAudioActive(out string) bool {
+func parseDarwinInputIdle(out string) (time.Duration, bool) {
 	for _, line := range strings.Split(out, "\n") {
-		l := strings.ToLower(strings.TrimSpace(line))
-		if strings.Contains(l, "ioaudioenginestate") || strings.Contains(l, "audioenginestate") {
-			if val, ok := parseTrailingInt(l); ok && val > 0 {
-				return true
-			}
-		}
-		if strings.Contains(l, `"running"`) && strings.Contains(l, "yes") {
-			return true
+		name, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if found && strings.TrimSpace(name) == `"HIDIdleTime"` {
+			ns, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+			return time.Duration(ns), err == nil && ns >= 0
 		}
 	}
-	return false
+	return 0, false
+}
+
+// parseDarwinAvailableMiB estimates reclaimable memory from unused and inactive pages.
+func parseDarwinAvailableMiB(out string) *int {
+	lines := strings.Split(out, "\n")
+	_, after, found := strings.Cut(lines[0], "page size of ")
+	if !found {
+		return nil
+	}
+	fields := strings.Fields(after)
+	if len(fields) == 0 {
+		return nil
+	}
+	size, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || size <= 0 {
+		return nil
+	}
+	pages := int64(0)
+	foundFree := false
+	for _, line := range lines[1:] {
+		name, value, _ := strings.Cut(line, ":")
+		switch name {
+		case "Pages free", "Pages inactive", "Pages speculative":
+			count, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(value), "."), 10, 64)
+			if err != nil || count < 0 {
+				return nil
+			}
+			pages += count
+			foundFree = foundFree || name == "Pages free"
+		}
+	}
+	if !foundFree {
+		return nil
+	}
+	mib := int(pages * size / (1024 * 1024))
+	return &mib
+}
+
+// parseDarwinAudioAssertions reports only whether Core Audio holds an output assertion.
+// Power assertion names may include device identifiers and must never be retained.
+func parseDarwinAudioAssertions(out string) (known, active bool) {
+	known = strings.Contains(out, "Assertion status system-wide:")
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, `"com.apple.audio.`) && strings.Contains(line, ":output.context.preventuseridlesleep") {
+			return known, true
+		}
+	}
+	return known, false
 }
 
 func parseTrailingInt(s string) (int, bool) {

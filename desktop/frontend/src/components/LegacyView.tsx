@@ -15,6 +15,7 @@ export function LegacyView({ onRestored }: LegacyViewProps) {
   const archiveSection = useRef<HTMLElement>(null);
   const [passphrase, setPassphrase] = useState("");
   const [archivePath, setArchivePath] = useState("");
+  const [includeAttachments, setIncludeAttachments] = useState(true);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [report, setReport] = useState<LegacyInspectReport | null>(null);
@@ -35,9 +36,9 @@ export function LegacyView({ onRestored }: LegacyViewProps) {
     setBusy(true);
     try {
       if (action === "export") {
-        const result = await api.exportLegacy(passphrase);
+        const result = await api.exportLegacy(passphrase, "", !includeAttachments);
         setArchivePath(result.output_path);
-        setMessage(`已导出${result.encrypted ? "加密" : "未加密"}快照 ${result.snapshot_id}，共 ${result.file_count} 个文件。`);
+        setMessage(`已导出加密快照 ${result.snapshot_id}，共 ${result.file_count} 个文件。`);
       } else if (action === "inspect") {
         setReport(await api.inspectLegacy(archivePath.trim(), passphrase));
       } else {
@@ -49,7 +50,7 @@ export function LegacyView({ onRestored }: LegacyViewProps) {
         await onRestored();
       }
     } catch (cause) {
-      setError(boundedError(cause, "无法处理传承档案。"));
+      setError(boundedError(cause, "无法处理备份文件。"));
     } finally {
       setBusy(false);
     }
@@ -59,13 +60,13 @@ export function LegacyView({ onRestored }: LegacyViewProps) {
     <div className="stack">
       <section ref={archiveSection} className="card stack">
         <div>
-          <h2>传承（离线备份与换机）</h2>
-          <p className="muted">快照可离线导出和恢复，包含已添加的附件。导出时填写口令即可加密档案。</p>
+          <h2>离线备份与换机</h2>
+          <p className="muted">创建加密快照，或预览并恢复已有档案。</p>
         </div>
 
         <div className="grid-2">
           <label className="stack settings-field muted">
-            加密或恢复口令（留空导出未加密档案）
+            加密或恢复口令
             <input
               type="password"
               className="field-input"
@@ -78,19 +79,23 @@ export function LegacyView({ onRestored }: LegacyViewProps) {
           <PathField label="档案路径（.linyan）" kind="file" value={archivePath} onChange={selectArchive} disabled={busy} />
         </div>
 
+        <label className="toggle">
+          <input type="checkbox" checked={includeAttachments} disabled={busy} onChange={(event) => setIncludeAttachments(event.target.checked)} />
+          备份包含已添加的附件
+        </label>
         <div className="row-left">
-          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void runArchiveAction("export")}>
-            创建传承快照
+          <button type="button" className="btn btn-primary" disabled={busy || !passphrase.trim()} onClick={() => void runArchiveAction("export")}>
+            创建备份快照
           </button>
           <button type="button" className="btn" onClick={() => void runArchiveAction("inspect")} disabled={busy || !archivePath.trim()}>
             离线预览与校验
           </button>
-          <button type="button" className="btn" onClick={() => void runArchiveAction("restore")} disabled={busy || !archivePath.trim()}>
+          <button type="button" className="btn" onClick={() => void runArchiveAction("restore")} disabled={busy || !report || report.already_imported}>
             恢复档案（保留冲突）
           </button>
         </div>
 
-        {busy && <div className="muted" role="status">正在处理传承档案…</div>}
+        {busy && <div className="muted" role="status">正在处理备份文件…</div>}
         {message && <div className="alert" role="status">{message}</div>}
         {error && <div className="alert danger" role="alert">{error}</div>}
       </section>
@@ -105,11 +110,16 @@ export function LegacyView({ onRestored }: LegacyViewProps) {
             <div>记忆节点 · {report.node_count}</div>
             <div>关系边 · {report.edge_count}</div>
             <div>已遗忘墓碑 · {report.tombstone_count}</div>
-            <div>功法 · {report.skill_count}</div>
+            <div>技能 · {report.skill_count}</div>
             <div>任务（恢复后暂停） · {report.task_count}</div>
             <div>历史回执 · {report.receipt_count}</div>
             <div>附件 · {report.attachment_count ?? 0}</div>
+            {report.artifact_version_count !== undefined && <div>历史草稿版本 · {report.artifact_version_count}</div>}
+            {report.payload_bytes !== undefined && <div>资料大小 · {report.payload_bytes.toLocaleString("zh-CN")} 字节</div>}
+            {report.attachment_bytes !== undefined && <div>附件大小 · {report.attachment_bytes.toLocaleString("zh-CN")} 字节</div>}
           </div>
+          {!!report.conflicts?.length && <ul aria-label="恢复冲突">{report.conflicts.map((item) => <li key={item}>{item}</li>)}</ul>}
+          {!!report.warnings?.length && <ul aria-label="恢复提示">{report.warnings.map((item) => <li key={item}>{item}</li>)}</ul>}
           {!!report.reauth_items?.length && (
             <div className="alert warn">
               <strong>恢复后需本人重新确认</strong>

@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { api } from "../api/client";
-import type { MemoryEdge, MemoryNode, MemoryTombstone } from "../types/linyan";
+import type { MemoryEdge, MemoryNode, MemoryTombstone, Project } from "../types/linyan";
 import { VirtualList } from "./VirtualList";
 
 const VIRTUALIZE_MEMORY_THRESHOLD = 50;
 
 interface MemoryViewProps {
+  projects?: Project[];
   nodes: MemoryNode[];
   edges: MemoryEdge[];
   tombstones: MemoryTombstone[];
@@ -18,8 +19,8 @@ const KIND_LABEL: Record<string, string> = {
   procedural: "程序记忆",
 };
 
-export function MemoryView({ nodes, edges, tombstones, onRefresh }: MemoryViewProps) {
-  const [scope, setScope] = useState("project:qinghe");
+export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh }: MemoryViewProps) {
+  const [scope, setScope] = useState("personal");
   const [query, setQuery] = useState("");
   const [filtered, setFiltered] = useState<MemoryNode[] | null>(null);
   const [newTitle, setNewTitle] = useState("");
@@ -56,23 +57,22 @@ export function MemoryView({ nodes, edges, tombstones, onRefresh }: MemoryViewPr
       <section className="card stack">
         <div className="row">
           <div>
-            <h2>记忆（FluxMem 三层图谱）</h2>
-            <p className="muted">先按权限与范围硬过滤，再执行中文 FTS5 检索与 GroundEdge / DistillEdge 关联展开。</p>
+            <h2>查找记忆</h2>
+            <p className="muted">仅在你有权访问的范围内查找，并显示相关记忆。</p>
           </div>
           <span className="chip">
-            节点 {nodes.length} · 关系 {edges.length} · 已遗忘墓碑 {tombstones.length}
+            节点 {nodes.length} · 关系 {edges.length} · 已遗忘 {tombstones.length}
           </span>
         </div>
         <div className="row-left">
           <select className="field-select" value={scope} onChange={(e) => setScope(e.target.value)}>
-            <option value="project:qinghe">project:qinghe</option>
-            <option value="project:xinglan">project:xinglan</option>
-            <option value="personal">personal</option>
+            <option value="personal">个人空间</option>
+            {projects.map((project) => <option key={project.id} value={project.scope}>{project.title}</option>)}
           </select>
           <input
             className="field-input"
             style={{ flex: 1, minWidth: 220 }}
-            placeholder="输入中文或英文关键词测试范围隔离检索（如：风险 周报）"
+            placeholder="输入关键词"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -88,7 +88,7 @@ export function MemoryView({ nodes, edges, tombstones, onRefresh }: MemoryViewPr
       </section>
 
       <section className="card stack">
-        <h3>新增已确认事实 / 口径</h3>
+        <h3>添加已确认的记忆</h3>
         <div className="row-left">
           <input
             className="field-input"
@@ -99,7 +99,7 @@ export function MemoryView({ nodes, edges, tombstones, onRefresh }: MemoryViewPr
           <input
             className="field-input"
             style={{ flex: 1, minWidth: 260 }}
-            placeholder="例如：该客户周报只使用中文日期格式"
+            placeholder="输入想让灵衍记住的内容"
             value={newText}
             onChange={(e) => setNewText(e.target.value)}
           />
@@ -111,13 +111,13 @@ export function MemoryView({ nodes, edges, tombstones, onRefresh }: MemoryViewPr
 
       <section className="card">
         <div className="row" style={{ marginBottom: 10 }}>
-          <h3>{filtered !== null ? `检索结果（仅 ${scope} 及个人范围）` : "全部记忆节点"}</h3>
+          <h3>{filtered !== null ? `检索结果（仅 ${scope} 及个人范围）` : "全部记忆"}</h3>
           {shown.length > VIRTUALIZE_MEMORY_THRESHOLD && (
             <span className="chip">已启用虚拟窗口（共 {shown.length} 条）</span>
           )}
         </div>
         {shown.length === 0 ? (
-          <div className="empty-state">无匹配记录（已排除越界范围与已遗忘节点）。</div>
+          <div className="empty-state">{filtered ? "没有匹配的记忆。" : "还没有记忆。你可以在上方添加已确认的内容。"}</div>
         ) : shown.length > VIRTUALIZE_MEMORY_THRESHOLD ? (
           <div>
             <div className="memory-virtual-header" aria-hidden="true">

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -22,6 +23,7 @@ type BlindReviewInput struct {
 	RawCommits       []string
 	LocalSourceInput []string
 	ReleaseReceipts  []string
+	EvidenceAsOf     time.Time
 	ForbiddenTerms   []string
 	ExpectedTotalCts int64
 	HasExpectedTotal bool
@@ -37,21 +39,24 @@ func RunBlindVerification(in BlindReviewInput) (core.Evidence, string, error) {
 		return core.Evidence{}, "", fmt.Errorf("verifier: requires independent blind reviewer grant")
 	}
 
-	digestInput := in.Artifact.ContentSHA256 + "|" + strings.Join(in.RawCommits, "|") + "|" + strings.Join(in.ReleaseReceipts, "|")
-	if len(in.LocalSourceInput) > 0 {
-		digestInput += "|" + strings.Join(in.LocalSourceInput, "|")
+	// Bind the finding to the exact artifact bytes, source references and review inputs.
+	digestInput, err := json.Marshal(in)
+	if err != nil {
+		return core.Evidence{}, "", fmt.Errorf("verifier: encode review inputs: %w", err)
 	}
-	digestHash := sha256.Sum256([]byte(digestInput))
+	digestHash := sha256.Sum256(digestInput)
 	ev := core.Evidence{
-		ID:                store.NewID("ev"),
-		TaskID:            in.Task.ID,
-		RunID:             in.Grant.RunID,
-		ArtifactID:        in.Artifact.ID,
-		CheckMethod:       "independent_blind_verifier_v1",
-		InputDigest:       hex.EncodeToString(digestHash[:]),
-		Verdict:           "pass",
-		IndependentReview: true,
-		CreatedAt:         time.Now().UTC(),
+		ID:                    store.NewID("ev"),
+		TaskID:                in.Task.ID,
+		RunID:                 in.Grant.RunID,
+		ArtifactID:            in.Artifact.ID,
+		ArtifactVersion:       in.Artifact.Version,
+		ArtifactContentSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(in.Artifact.Content))),
+		CheckMethod:           "independent_blind_verifier_v1",
+		InputDigest:           hex.EncodeToString(digestHash[:]),
+		Verdict:               "pass",
+		IndependentReview:     true,
+		CreatedAt:             time.Now().UTC(),
 	}
 
 	ev.Observations = append(ev.Observations, "已使用只读盲审授权隔离核查（未读取作者自述与草稿过程）")
@@ -87,28 +92,7 @@ func RunBlindVerification(in BlindReviewInput) (core.Evidence, string, error) {
 				ev.Verdict = "warn"
 			}
 		}
-		hasRelease := len(in.ReleaseReceipts) > 0
-		if !hasRelease {
-			for _, badPhrase := range []string{"已经上线", "已上线", "已正式发布", "已发布"} {
-				if strings.Contains(in.Artifact.Content, badPhrase) {
-					ev.Findings = append(ev.Findings, core.EvidenceFinding{
-						Severity:       "error",
-						Code:           "UNSUPPORTED_RELEASE_CLAIM",
-						Message:        fmt.Sprintf("检测到「%s」表述，但未提供任何发布回执", badPhrase),
-						Snippet:        badPhrase,
-						Recommendation: "改为「已合并，待确认上线」",
-					})
-					ev.UnverifiedItems = append(ev.UnverifiedItems, "缺少上线/发布回执")
-					ev.Verdict = "fail"
-					repaired = strings.ReplaceAll(repaired, badPhrase, "已合并，待确认上线")
-				}
-			}
-		} else {
-			ev.Observations = append(ev.Observations, fmt.Sprintf("已核对 %d 条发布回执", len(in.ReleaseReceipts)))
-		}
-		if len(in.RawCommits) > 0 {
-			ev.Observations = append(ev.Observations, fmt.Sprintf("已核对 %d 条原始提交/改动来源", len(in.RawCommits)))
-		}
+		repaired = verifyWeeklyClaims(in, &ev, repaired)
 		if in.TimeRangeLabel != "" {
 			ev.Observations = append(ev.Observations, fmt.Sprintf("时间范围核对：%s", in.TimeRangeLabel))
 		}
