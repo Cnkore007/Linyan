@@ -358,6 +358,67 @@ h3 {
   top: 344px;
   width: 212px;
 }
+.topbar:has(.voice-controls) {
+  top: 295px;
+}
+.voice-controls {
+  position: relative;
+  width: 288px;
+  min-height: 83px;
+  padding-bottom: 8px;
+  z-index: 3;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+.voice-buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.voice-buttons button {
+  min-height: 34px;
+  padding: 0 8px;
+  gap: 6px;
+  border-radius: 6px;
+}
+.voice-buttons button span {
+  display: flex;
+  pointer-events: none;
+}
+.voice-hold {
+  touch-action: none;
+}
+.voice-controls[data-phase="recording"] .voice-hold {
+  color: var(--danger-ink);
+  background: var(--danger-bg);
+}
+.voice-controls button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.voice-controls [role="alert"] {
+  color: var(--danger-ink);
+}
+.voice-transcript {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  display: grid;
+  gap: 8px;
+}
+.voice-transcript label.stack {
+  gap: 4px;
+}
+#root .voice-transcript textarea {
+  margin-top: 0;
+  min-height: 64px;
+  width: 100%;
+  resize: vertical;
+  border-bottom: 1px solid var(--line);
+  padding: 4px 0;
+  font: inherit;
+  user-select: text;
+}
 .nav-tabs button span,
 .page-heading button span {
   display: flex;

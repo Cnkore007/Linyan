@@ -118,6 +118,7 @@ func main() {
 	}
 
 	dialogs := &DesktopDialogs{}
+	voice := newDesktopVoice()
 	menuContext, stopMenuActions := context.WithCancel(context.Background())
 	defer stopMenuActions()
 	err = wails.Run(&options.App{
@@ -128,7 +129,7 @@ func main() {
 		MinHeight:         302,
 		Frameless:         true,
 		HideWindowOnClose: menu != nil,
-		Bind:              []interface{}{dialogs},
+		Bind:              []interface{}{dialogs, voice},
 		BackgroundColour:  &options.RGBA{},
 		AssetServer: &assetserver.Options{
 			Assets:  webFS,

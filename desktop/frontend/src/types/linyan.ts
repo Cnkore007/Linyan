@@ -111,6 +111,7 @@ export interface Evidence {
 
 export interface Action {
   id: string;
+  run_id?: string;
   operation: string;
   state: string;
   task_revision: number;
@@ -160,7 +161,20 @@ export interface DraftHistory {
   versions: { version: number; content: string; created_at: string }[] | null;
 }
 
+export type ExternalTaskStep = "planning" | "draft" | "review";
+
+export interface ExternalTaskStepResult {
+  step: ExternalTaskStep;
+  operation_id: string;
+  content: string;
+}
+
 export interface ExternalTaskPreview {
+  step: ExternalTaskStep;
+  operation_id?: string;
+  purpose?: string;
+  fields?: { name: string; value: string }[];
+  source_refs?: string[];
   approval_token: string;
   task_revision: number;
   settings_revision: string;

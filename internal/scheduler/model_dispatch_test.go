@@ -2,13 +2,17 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/localsource"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
@@ -21,6 +25,12 @@ type externalDispatchFixture struct {
 	fail       bool
 	onResponse func()
 	status     string
+	resultText string
+	prompt     string
+}
+
+func (a *externalDispatchFixture) ExternalDestination() (string, string) {
+	return "https://provider.example/v1/chat/completions", "fixture-model"
 }
 
 func (a *externalDispatchFixture) ID() string             { return runtime.ConfiguredExternalID }
@@ -36,6 +46,7 @@ func (a *externalDispatchFixture) Execute(ctx context.Context, req core.Capabili
 	if !a.MatchesExternalSettings(req) || grant.TaskID != req.TaskID || grant.TaskRevision != req.TaskRevision {
 		return core.ExecutionReceipt{}, errors.New("approval or grant mismatch")
 	}
+	a.prompt, _ = req.Inputs["prompt"].(string)
 	a.calls.Add(1)
 	if a.entered != nil {
 		a.entered <- struct{}{}
@@ -55,7 +66,11 @@ func (a *externalDispatchFixture) Execute(ctx context.Context, req core.Capabili
 	if status == "" {
 		status = "completed"
 	}
-	return core.ExecutionReceipt{Status: status, ArtifactContent: "provider fixture result", CostCents: 12,
+	result := a.resultText
+	if result == "" {
+		result = "provider fixture result"
+	}
+	return core.ExecutionReceipt{Status: status, ArtifactContent: result, CostCents: 12,
 		Data: map[string]any{"provider_receipt_id": "fixture-provider-id"}}, nil
 }
 
@@ -362,5 +377,272 @@ func TestExternalReceiptRemainsVisibleAfterTaskCancellation(t *testing.T) {
 	artifacts, err := st.ListArtifactsByTask(ctx, task.ID)
 	if err != nil || len(artifacts) != 0 || adapter.calls.Load() != 1 {
 		t.Fatalf("cancelled task published or replayed the provider result: %+v, %v", artifacts, err)
+	}
+}
+
+func TestCloudStepApprovalBindsPurposeAndTaskBudget(t *testing.T) {
+	sc, st, _ := newTestScheduler(t)
+	defer st.Close()
+	ctx := context.Background()
+	adapter := &externalDispatchFixture{LocalDeterministicAdapter: runtime.NewLocalDeterministicAdapter("fixture")}
+	sc.router.SetConfiguredModel(adapter)
+	task, err := sc.CreateTask(ctx, core.Task{Title: "staged", Goal: "exact authorized text", BudgetCapCents: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 24, externalPlanning)
+	if err != nil || preview.Endpoint == "" || preview.Model == "" || !strings.Contains(preview.Prompt, task.Goal) {
+		t.Fatalf("invalid planning preview: %+v, %v", preview, err)
+	}
+	opts := RunOptions{PreferredEngineID: runtime.ConfiguredExternalID, ExpectedModelSettingsRevision: "approved-fixture",
+		ExternalApprovalToken: preview.ApprovalToken, ExternalStep: externalDraft, AllowUpload: true, AllowPaidCall: true, BudgetCapCents: 24}
+	if _, err := sc.RunTask(ctx, task.ID, opts); err == nil || adapter.calls.Load() != 0 {
+		t.Fatalf("planning consent claimed a draft: %v", err)
+	}
+	opts.ExternalStep = externalPlanning
+	plan, err := sc.RunTask(ctx, task.ID, opts)
+	if err != nil || plan.ExternalStepResult == nil || plan.ExternalStepResult.OperationID != preview.OperationID ||
+		plan.Artifact.ID != "" || adapter.prompt != preview.Prompt {
+		t.Fatalf("invalid planning result: %+v, %v", plan, err)
+	}
+	preview, err = sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 24, externalDraft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.ExternalStep, opts.ExternalApprovalToken = externalDraft, preview.ApprovalToken
+	draft, err := sc.RunTask(ctx, task.ID, opts)
+	if err != nil || draft.Artifact.ID == "" || draft.Artifact.Content != "provider fixture result" {
+		t.Fatalf("invalid draft result: %+v, %v", draft, err)
+	}
+	if _, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 24, externalReview); err == nil || adapter.calls.Load() != 2 {
+		t.Fatalf("review exceeded the cumulative cap: %v", err)
+	}
+}
+
+func TestCloudPauseRevokesPreviewAndDropsLateReceiptBodyAfterResume(t *testing.T) {
+	sc, st, _ := newTestScheduler(t)
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	adapter := &externalDispatchFixture{LocalDeterministicAdapter: runtime.NewLocalDeterministicAdapter("fixture"),
+		entered: make(chan struct{}, 1), release: make(chan struct{})}
+	sc.router.SetConfiguredModel(adapter)
+	task, err := sc.CreateTask(ctx, core.Task{Title: "pause cloud", BudgetCapCents: 36})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPreview := func() ExternalApprovalPreview {
+		t.Helper()
+		preview, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 36, externalDraft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return preview
+	}
+	preview := newPreview()
+	opts := RunOptions{PreferredEngineID: runtime.ConfiguredExternalID, ExpectedModelSettingsRevision: "approved-fixture",
+		ExternalApprovalToken: preview.ApprovalToken, ExternalStep: externalDraft, AllowUpload: true, AllowPaidCall: true, BudgetCapCents: 36}
+	pauseAndResume := func() {
+		t.Helper()
+		if _, err := sc.PauseTask(ctx, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sc.ResumeTask(ctx, task.ID, task.Revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pauseAndResume()
+	if _, err := sc.RunTask(ctx, task.ID, opts); err == nil || adapter.calls.Load() != 0 {
+		t.Fatalf("frozen preview survived resume: %v", err)
+	}
+	preview = newPreview()
+	opts.ExternalApprovalToken = preview.ApprovalToken
+	done := make(chan error, 1)
+	go func() {
+		_, err := sc.RunTask(ctx, task.ID, opts)
+		done <- err
+	}()
+	select {
+	case <-adapter.entered:
+	case err := <-done:
+		t.Fatalf("approved draft failed before dispatch: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	pauseAndResume()
+	close(adapter.release)
+	if err := <-done; err == nil {
+		t.Fatal("late output returned after resume")
+	}
+	action, err := st.GetAction(ctx, preview.OperationID)
+	if err != nil || action == nil || action.State != core.ActionCompleted || action.ExternalReceipt != "fixture-provider-id" {
+		t.Fatalf("provider receipt metadata was lost: %+v, %v", action, err)
+	}
+	receipt, err := st.GetExternalResult(ctx, preview.OperationID)
+	if err != nil || receipt != nil {
+		t.Fatalf("stale response body persisted: %+v, %v", receipt, err)
+	}
+}
+
+func TestCloudWeeklyBindsSelectedEvidenceAndPublishesVerifiedDraft(t *testing.T) {
+	sc, st, _ := newTestScheduler(t)
+	defer st.Close()
+	ctx := context.Background()
+	adapter := &externalDispatchFixture{LocalDeterministicAdapter: runtime.NewLocalDeterministicAdapter("fixture")}
+	sc.router.SetConfiguredModel(adapter)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := []localsource.Selection{{Kind: "folder", Path: root}}
+	writeChange := func(summary string) {
+		t.Helper()
+		change, err := json.Marshal(weeklyChange{SourceID: "pr-17", SourceURL: "https://github.com/example/project/pull/17",
+			ProjectID: "example", Version: "merge-17", MergedAt: time.Now().UTC().Add(-time.Hour), Summary: summary})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "pr-17.linyan-change.json"), change, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeChange("增加周报功能")
+	if err := os.WriteFile(filepath.Join(root, "unrelated.txt"), []byte("must stay local"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	task, err := sc.CreateCloudWeeklyTask(ctx, core.Task{Title: "项目周报", Goal: "风险放最前面，先给我看，别发。",
+		Scope: "project:example", Kind: core.TaskKindWeeklyReport, BudgetCapCents: 36}, selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPreview := func() ExternalApprovalPreview {
+		t.Helper()
+		preview, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 36, externalDraft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return preview
+	}
+	preview := newPreview()
+	if strings.Contains(preview.Prompt, "must stay local") || strings.Contains(preview.Prompt, root) || !strings.Contains(preview.Prompt, "增加周报功能") {
+		t.Fatal("preview did not isolate structured evidence")
+	}
+	writeChange("更新周报功能")
+	opts := RunOptions{PreferredEngineID: runtime.ConfiguredExternalID, ExpectedModelSettingsRevision: "approved-fixture",
+		ExternalApprovalToken: preview.ApprovalToken, ExternalStep: externalDraft, AllowUpload: true, AllowPaidCall: true, BudgetCapCents: 36}
+	if _, err := sc.RunTask(ctx, task.ID, opts); err == nil || adapter.calls.Load() != 0 {
+		t.Fatalf("changed evidence reached the provider: %v", err)
+	}
+	preview = newPreview()
+	for _, field := range preview.Fields {
+		if field.Name == "evidence_layout" {
+			adapter.resultText = field.Value
+		}
+	}
+	opts.ExternalApprovalToken = preview.ApprovalToken
+	result, err := sc.RunTask(ctx, task.ID, opts)
+	if err != nil || result.Artifact.ID == "" || !cloudWeeklyDraftVerified(result.Evidence) || !strings.Contains(result.Artifact.Content, "更新周报功能") {
+		t.Fatalf("verified weekly draft missing: %+v, %v", result, err)
+	}
+	review, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 36, externalReview)
+	if err != nil || !strings.Contains(review.Prompt, result.Artifact.Content) {
+		t.Fatalf("review did not bind current verified draft: %+v, %v", review, err)
+	}
+	opts.ExternalStep, opts.ExternalApprovalToken = externalReview, review.ApprovalToken
+	adapter.resultText = "保留待确认项。"
+	reviewResult, err := sc.RunTask(ctx, task.ID, opts)
+	if err != nil || reviewResult.ExternalStepResult == nil || reviewResult.ExternalStepResult.Content != adapter.resultText ||
+		reviewResult.Artifact.ID != "" || reviewResult.Task.ActiveRunID != result.Run.ID || adapter.prompt != review.Prompt {
+		t.Fatalf("review changed or disconnected from the verified draft: %+v, %v", reviewResult, err)
+	}
+}
+
+func TestCloudFreezeDiscardsUndeliveredRecoveryResponse(t *testing.T) {
+	sc, st, _ := newTestScheduler(t)
+	defer st.Close()
+	ctx := context.Background()
+	requestCtx, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	adapter := &externalDispatchFixture{LocalDeterministicAdapter: runtime.NewLocalDeterministicAdapter("fixture"), onResponse: disconnect}
+	sc.router.SetConfiguredModel(adapter)
+	task, err := sc.CreateTask(ctx, core.Task{Title: "undelivered", BudgetCapCents: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := sc.PreviewExternalApproval(ctx, task.ID, "approved-fixture", 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := RunOptions{PreferredEngineID: runtime.ConfiguredExternalID, ExpectedModelSettingsRevision: "approved-fixture",
+		ExternalApprovalToken: preview.ApprovalToken, AllowUpload: true, AllowPaidCall: true, BudgetCapCents: 24}
+	if _, err := sc.RunTask(requestCtx, task.ID, opts); err == nil {
+		t.Fatal("disconnect should leave a durable response before local publication")
+	}
+	if receipt, err := st.GetExternalResult(ctx, preview.OperationID); err != nil || receipt == nil {
+		t.Fatalf("receipt not staged: %v", err)
+	}
+	if _, err := sc.PauseTask(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.ResumeTask(ctx, task.ID, task.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := sc.ReconcileOnStartup(ctx); err != nil || count != 0 {
+		t.Fatalf("startup delivered a frozen response: %d, %v", count, err)
+	}
+	fresh, err := sc.PreviewExternalApproval(ctx, task.ID, "approved-fixture", 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.ExternalApprovalToken = fresh.ApprovalToken
+	if _, err := sc.RunTask(ctx, task.ID, opts); err == nil || adapter.calls.Load() != 1 {
+		t.Fatalf("new preview revived or replayed a frozen response: %v", err)
+	}
+	artifacts, err := st.ListArtifactsByTask(ctx, task.ID)
+	if err != nil || len(artifacts) != 0 {
+		t.Fatalf("frozen response published: %+v, %v", artifacts, err)
+	}
+}
+
+func TestCloudUnknownOutcomeLeavesTaskPaused(t *testing.T) {
+	sc, st, _ := newTestScheduler(t)
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	adapter := &externalDispatchFixture{LocalDeterministicAdapter: runtime.NewLocalDeterministicAdapter("fixture"),
+		entered: make(chan struct{}, 1), release: make(chan struct{}), fail: true}
+	sc.router.SetConfiguredModel(adapter)
+	task, err := sc.CreateTask(ctx, core.Task{Title: "unknown after pause", BudgetCapCents: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := sc.PreviewExternalApproval(ctx, task.ID, "approved-fixture", 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := RunOptions{PreferredEngineID: runtime.ConfiguredExternalID, ExpectedModelSettingsRevision: "approved-fixture",
+		ExternalApprovalToken: preview.ApprovalToken, AllowUpload: true, AllowPaidCall: true, BudgetCapCents: 24}
+	done := make(chan error, 1)
+	go func() {
+		_, err := sc.RunTask(ctx, task.ID, opts)
+		done <- err
+	}()
+	select {
+	case <-adapter.entered:
+	case err := <-done:
+		t.Fatalf("approved draft failed before dispatch: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := sc.PauseTask(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(adapter.release)
+	if err := <-done; !errors.Is(err, errExternalUnknown) {
+		t.Fatalf("wanted unknown outcome, got %v", err)
+	}
+	current, err := st.GetTask(ctx, task.ID)
+	if err != nil || current.Status != core.TaskStatusPaused {
+		t.Fatalf("provider failure replaced paused status: %+v, %v", current, err)
 	}
 }

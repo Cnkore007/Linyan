@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 )
 
 // publishExternalResult finishes local delivery from the durable provider response.
-func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, action core.Action, receipt core.ExecutionReceipt, allowPaused bool) (RunResult, bool, error) {
+func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, action core.Action, receipt core.ExecutionReceipt) (RunResult, bool, error) {
 	var result RunResult
 	published := false
 	err := s.store.Transaction(ctx, func(tx *store.Store) error {
@@ -22,6 +23,9 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 		}
 		if current == nil || current.Revision != action.TaskRevision || current.Status == core.TaskStatusCancelled {
 			return policy.ErrStaleTaskRevision
+		}
+		if current.Status == core.TaskStatusPaused {
+			return errExternalPaused
 		}
 		runs, err := tx.ListRunsByTask(ctx, task.ID)
 		if err != nil {
@@ -54,8 +58,16 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 				return nil
 			}
 		}
-		if current.Status == core.TaskStatusPaused && !allowPaused {
-			return errExternalPaused
+		saved, err := tx.GetExternalResult(ctx, action.ID)
+		if err != nil {
+			return err
+		}
+		if saved == nil {
+			return errExternalApproval
+		}
+		receipt = *saved
+		if err := checkExternalOutput(ctx, tx, *current, receipt.ArtifactContent); err != nil {
+			return err
 		}
 		now := time.Now().UTC()
 		artifact := core.Artifact{
@@ -69,10 +81,29 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 			return err
 		}
 		reviewGrant := policy.BuildReviewerGrant(*current, action.RunID, []string{artifact.ID}, now)
-		evidence, _, err := RunBlindVerification(BlindReviewInput{
+		review := BlindReviewInput{
 			Task: *current, Grant: reviewGrant, Artifact: artifact,
 			ForbiddenTerms: policy.ResolveEffectivePolicy(policies).ForbiddenTerms,
-		})
+		}
+		if allowsCloudWeekly(*current) {
+			var input cloudWeeklyInput
+			data, _ := receipt.Data["weekly_input"].(string)
+			if err := json.Unmarshal([]byte(data), &input); err != nil || len(input.Changes) == 0 {
+				return errExternalApproval
+			}
+			rows := weeklyReportRows(*current, input.AsOf, input.Changes, input.Receipts, nil)
+			artifact.Sources = weeklyArtifactSources(rows)
+			for _, row := range rows {
+				artifact.Sources = append(artifact.Sources, weeklySourceLinks(row, review.ForbiddenTerms)...)
+			}
+			artifact.Sources = safeWeeklySources(artifact.Sources, review.ForbiddenTerms)
+			review.Artifact = artifact
+			review.RawCommits, review.ReleaseReceipts, review.EvidenceAsOf = input.Changes, input.Receipts, input.AsOf
+			if err := loadWeeklyActionAudit(ctx, tx, &review); err != nil {
+				return err
+			}
+		}
+		evidence, _, err := RunBlindVerification(review)
 		if err != nil {
 			return err
 		}
@@ -82,6 +113,18 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 			evidence.Verdict = "fail"
 			evidence.UnverifiedItems = append(evidence.UnverifiedItems, incomplete)
 			evidence.Findings = append(evidence.Findings, core.EvidenceFinding{Severity: "error", Code: "incomplete_model_output", Message: incomplete})
+		}
+		if allowsCloudWeekly(*current) && !cloudWeeklyDraftVerified(evidence) {
+			waiting := core.WaitingItem{
+				ID: "verify:" + action.ID, TaskID: current.ID, Scope: current.Scope, Kind: "missing_evidence",
+				Title: "云端周报未通过本机证据核对", Detail: "请从本机资料重新起草或修订当前任务。", CreatedAt: now,
+			}
+			if err := tx.UpsertWaitingItem(ctx, waiting); err != nil {
+				return err
+			}
+			current.Status = core.TaskStatusWaitingUser
+			result.Task, result.Waiting = *current, &waiting
+			return tx.UpsertTask(ctx, *current)
 		}
 		if evidence.Verdict == "fail" {
 			status = core.TaskStatusWaitingUser
@@ -100,6 +143,9 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 			ContextStats: receipt.ContextStats, StartedAt: action.CreatedAt, FinishedAt: &now,
 		}
 		if err := tx.UpsertArtifact(ctx, artifact); err != nil {
+			return err
+		}
+		if err := saveWeeklyReviewInputs(ctx, tx, review); err != nil {
 			return err
 		}
 		if err := tx.UpsertGrant(ctx, reviewGrant); err != nil {
@@ -122,17 +168,4 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 	return result, published, err
 }
 
-var errExternalPaused = errors.New("任务已暂停，继续执行时可恢复已保存的服务回执")
-
-func (s *Scheduler) resumeExternalResult(ctx context.Context, task core.Task) (RunResult, bool, error) {
-	action, err := s.store.GetAction(ctx, externalModelActionID(task))
-	if err != nil || action == nil || action.State != core.ActionCompleted {
-		return RunResult{}, false, err
-	}
-	receipt, err := s.store.GetExternalResult(ctx, action.ID)
-	if err != nil || receipt == nil {
-		return RunResult{}, false, err
-	}
-	result, _, err := s.publishExternalResult(ctx, task, *action, *receipt, true)
-	return result, true, err
-}
+var errExternalPaused = errors.New("任务已暂停，请先明确继续，再预览云端步骤")

@@ -3,23 +3,128 @@ package scheduler
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
 )
 
+var weeklyHeading = regexp.MustCompile(`^#{1,6}[ \t]+`)
+
 var weeklyReleaseClaim = regexp.MustCompile(`(?i)已经上线|已确认上线|已上线|正式上线|上线成功|上线了|已正式发布|已发布|发布成功|已部署|部署成功|已投产|已合并并关联发布回执|\b(?:shipped|went live|is live|(?:was|has been|already) (?:released|deployed))\b`)
 
-func weeklySummary(summary string, forbidden []string) string {
-	for _, term := range forbidden {
-		if term = strings.TrimSpace(term); term != "" {
-			pattern := regexp.MustCompile("(?i)" + regexp.QuoteMeta(term))
-			summary = pattern.ReplaceAllString(summary, "[已屏蔽]")
+func weeklyRestrictedPattern(term string) *regexp.Regexp {
+	if term = strings.TrimSpace(term); term == "" {
+		return nil
+	}
+	return regexp.MustCompile("(?i)" + regexp.QuoteMeta(term))
+}
+
+func weeklyHasRestricted(text string, terms []string) bool {
+	for _, term := range terms {
+		if pattern := weeklyRestrictedPattern(term); pattern != nil && pattern.MatchString(text) {
+			return true
 		}
 	}
+	return false
+}
+
+func weeklyRedact(text string, terms []string) string {
+	const replacement = "[已屏蔽]"
+	marker := replacement
+	if weeklyHasRestricted(replacement, terms) {
+		marker = ""
+	}
+	for _, term := range terms {
+		if pattern := weeklyRestrictedPattern(term); pattern != nil {
+			text = pattern.ReplaceAllString(text, marker)
+		}
+	}
+	if weeklyHasRestricted(text, terms) {
+		return ""
+	}
+	return text
+}
+
+func weeklySafeDraft(text string, terms []string) string {
+	if len(terms) == 0 {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		line = weeklyRedact(line, terms)
+		if weeklyRestrictedDraft(line, terms) {
+			line = weeklyRedact("[已屏蔽]", terms)
+		}
+		lines[i] = line
+	}
+	text = weeklyRedact(strings.Join(lines, "\n"), terms)
+	if weeklyRestrictedDraft(text, terms) {
+		return weeklyRedact("[已屏蔽]", terms)
+	}
+	return text
+}
+
+func scrubWeeklyEvidence(evidence *core.Evidence, terms []string) {
+	for idx := range evidence.Observations {
+		evidence.Observations[idx] = weeklySafeDraft(evidence.Observations[idx], terms)
+	}
+	for idx := range evidence.UnverifiedItems {
+		evidence.UnverifiedItems[idx] = weeklySafeDraft(evidence.UnverifiedItems[idx], terms)
+	}
+	for idx := range evidence.Findings {
+		finding := &evidence.Findings[idx]
+		finding.Message = weeklySafeDraft(finding.Message, terms)
+		finding.Snippet = weeklySafeDraft(finding.Snippet, terms)
+		finding.Recommendation = weeklySafeDraft(finding.Recommendation, terms)
+	}
+}
+
+func weeklySummary(summary string, forbidden []string) string {
+	summary = weeklyRedact(summary, forbidden)
 	summary = strings.ReplaceAll(summary, "发布回执：", "发布回执 ")
-	return weeklyReleaseClaim.ReplaceAllString(summary, "[来源含发布表述]")
+	return weeklyRedact(weeklyReleaseClaim.ReplaceAllString(summary, "[来源含发布表述]"), forbidden)
+}
+
+func verifyWeeklyIntent(in BlindReviewInput, evidence *core.Evidence) {
+	if riskFirst, explicit := weeklyRiskOrder(in.Task.Goal); explicit {
+		want := "## 本周变更"
+		if riskFirst {
+			want = "## 风险与待确认"
+		}
+		want = weeklyRedact(want, in.ForbiddenTerms)
+		var firstSection string
+		for i, raw := range strings.Split(strings.TrimSpace(in.Artifact.Content), "\n") {
+			line := strings.TrimSpace(raw)
+			if i == 0 && strings.HasPrefix(line, "# ") {
+				continue
+			}
+			if weeklyHeading.MatchString(line) || strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+				firstSection = line
+				break
+			}
+		}
+		if firstSection != want || firstSection == "" {
+			evidence.Verdict = "fail"
+			evidence.Findings = append(evidence.Findings, core.EvidenceFinding{
+				Severity: "error", Code: "WEEKLY_SECTION_ORDER", Message: "草稿首节与本次要求的顺序不符",
+				Recommendation: "将本次要求优先的章节移到正文开头",
+			})
+		} else {
+			evidence.Observations = append(evidence.Observations, "首节顺序已与本次要求核对")
+		}
+	}
+	if in.WeeklyActionAudit {
+		if in.WeeklyDeliveryViolation {
+			evidence.Verdict = "fail"
+			evidence.Findings = append(evidence.Findings, core.EvidenceFinding{
+				Severity: "error", Code: "WEEKLY_REVIEW_ONLY", Message: "动作记录与本次仅供审阅的要求不符",
+			})
+		} else {
+			evidence.Observations = append(evidence.Observations, "已核对本次仅供审阅的要求与实际对外发送动作记录")
+		}
+	}
 }
 
 func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired string) string {
@@ -35,8 +140,14 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 		}
 	}
 	bySource := make(map[string]weeklyReportRow, len(rows))
+	checks := make(map[string]bool)
 	for _, row := range rows {
-		bySource[strings.Join(row.Sources, ", ")] = row
+		bySource[row.changeReferences(in.ForbiddenTerms)] = row
+		for _, change := range row.Changes {
+			for _, check := range change.Checks {
+				checks[check.line(change, in.ForbiddenTerms)] = false
+			}
+		}
 		if len(row.Receipts) == 0 {
 			evidence.UnverifiedItems = append(evidence.UnverifiedItems,
 				fmt.Sprintf("%s（%s）缺少适用的生产发布回执", weeklySummary(row.Summary, in.ForbiddenTerms), strings.Join(row.Sources, ", ")))
@@ -58,14 +169,14 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 		switch {
 		case strings.HasSuffix(ref, weeklyChangeSuffix):
 			if change, valid := readWeeklyChange(text); valid && change.ProjectID == weeklyProjectID(in.Task) {
-				localReferences[change.SourceID] = append(localReferences[change.SourceID], redactTerms(ref, in.ForbiddenTerms))
+				localReferences[change.SourceID] = append(localReferences[change.SourceID], weeklyRedact(ref, in.ForbiddenTerms))
 			}
 		case strings.HasSuffix(ref, weeklyReleaseSuffix):
 			if receipt, valid := readWeeklyReceipt(text); valid && receipt.ProjectID == weeklyProjectID(in.Task) {
-				localReferences[receipt.SourceID] = append(localReferences[receipt.SourceID], redactTerms(ref, in.ForbiddenTerms))
+				localReferences[receipt.SourceID] = append(localReferences[receipt.SourceID], weeklyRedact(ref, in.ForbiddenTerms))
 			}
 		case !strings.ContainsAny(text, "\r\n"):
-			localQuotes[fmt.Sprintf("- %s（来源：%s）", redactTerms(text, in.ForbiddenTerms), redactTerms(ref, in.ForbiddenTerms))] = true
+			localQuotes[fmt.Sprintf("- %s（来源：%s）", weeklyRedact(text, in.ForbiddenTerms), weeklyRedact(ref, in.ForbiddenTerms))] = true
 		}
 	}
 	artifactSources := make(map[string]bool, len(in.Artifact.Sources))
@@ -80,6 +191,10 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 		if strings.HasPrefix(line, "## ") {
 			inLocalSources = line == "## 本地来源"
 		}
+		if _, recorded := checks[line]; recorded && line != "" && !inLocalSources {
+			checks[line] = true
+			continue
+		}
 		if inLocalSources && localQuotes[line] {
 			continue
 		}
@@ -88,12 +203,16 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 			if recognized && summary == weeklySummary(row.Summary, in.ForbiddenTerms) {
 				seenSources[sources] = true
 				for _, id := range row.Sources {
-					if !artifactSources[id] {
+					if !artifactSources[id] && !artifactSources[weeklyRedact(id, in.ForbiddenTerms)] {
 						addWeeklyFinding(evidence, "MISSING_CHANGE_SOURCE", fmt.Sprintf("成品缺少变更来源 %s 的引用", id), line)
 					}
 				}
 				continue
 			}
+		}
+		if _, _, pending := parseWeeklyPending(line); pending {
+			addWeeklyFinding(evidence, "INVALID_CHANGE_SOURCE_LINK", "这条待核对变更的原文或证据链接与本期记录不符", line)
+			continue
 		}
 		if !weeklyReleaseClaim.MatchString(line) && !strings.Contains(line, "发布回执：") {
 			if !weeklyReportFraming(line, in, inLocalSources) {
@@ -121,11 +240,11 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 		valid := true
 		availableReceipts := make(map[string]weeklyReceipt, len(row.Receipts))
 		for _, receipt := range row.Receipts {
-			availableReceipts[receipt.SourceID] = receipt
+			availableReceipts[weeklyEvidenceReference(receipt.SourceID, receipt.SourceURL, in.ForbiddenTerms)] = receipt
 		}
 		var verified []weeklyReceipt
 		for _, id := range strings.Split(references, ", ") {
-			if receipt, exists := availableReceipts[id]; exists && artifactSources[id] {
+			if receipt, exists := availableReceipts[id]; exists && (artifactSources[receipt.SourceID] || artifactSources[weeklyRedact(receipt.SourceID, in.ForbiddenTerms)]) {
 				verified = append(verified, receipt)
 			} else {
 				addWeeklyFinding(evidence, "INVALID_RELEASE_RECEIPT_LINK", fmt.Sprintf("回执 %s 无法支持变更 %s 的上线结论", id, sources), line)
@@ -133,17 +252,18 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 			}
 		}
 		for _, id := range row.Sources {
-			if !artifactSources[id] {
+			if !artifactSources[id] && !artifactSources[weeklyRedact(id, in.ForbiddenTerms)] {
 				addWeeklyFinding(evidence, "MISSING_CHANGE_SOURCE", fmt.Sprintf("成品缺少变更来源 %s 的引用", id), line)
 				valid = false
 			}
 		}
 		if valid {
+			change := row.Changes[0]
 			for _, receipt := range verified {
 				evidence.Observations = append(evidence.Observations, fmt.Sprintf("项目 %s 的变更 %s，版本 %s（%s 合并），由回执 %s 确认在 %s 发布（%s）",
-					row.Change.ProjectID, sources, row.Change.Version, row.Change.MergedAt.Format(time.RFC3339), receipt.SourceID,
+					change.ProjectID, sources, change.Version, change.MergedAt.Format(time.RFC3339), receipt.SourceID,
 					receipt.Environment, receipt.ReleasedAt.Format(time.RFC3339)))
-				for _, id := range []string{row.Change.SourceID, receipt.SourceID} {
+				for _, id := range append(slices.Clone(row.Sources), receipt.SourceID) {
 					if refs := localReferences[id]; len(refs) > 0 {
 						evidence.Observations = append(evidence.Observations, fmt.Sprintf("%s 的本机来源为 %s", id, strings.Join(refs, "、")))
 					}
@@ -154,7 +274,7 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 		}
 	}
 	for _, row := range rows {
-		sources := strings.Join(row.Sources, ", ")
+		sources := row.changeReferences(in.ForbiddenTerms)
 		if !seenSources[sources] {
 			evidence.UnverifiedItems = append(evidence.UnverifiedItems, fmt.Sprintf("草稿未引用变更 %s（%s）", weeklySummary(row.Summary, in.ForbiddenTerms), sources))
 			if evidence.Verdict == "pass" {
@@ -162,12 +282,18 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 			}
 		}
 	}
+	for _, shown := range checks {
+		if !shown {
+			addWeeklyFinding(evidence, "WEEKLY_CHECK_SOURCE_MISSING", "草稿缺少本期检查的原始结论或证据链接", "")
+			break
+		}
+	}
 	return repaired
 }
 
 func weeklyReportFraming(line string, in BlindReviewInput, localSources bool) bool {
 	switch line {
-	case "", "# " + in.Task.Title, weeklyScopeLine(in.Task, in.TimeRangeLabel),
+	case "", weeklyRedact("# "+in.Task.Title, in.ForbiddenTerms), weeklyRedact(weeklyScopeLine(in.Task, in.TimeRangeLabel), in.ForbiddenTerms),
 		"## 风险与待确认", "## 本周变更", "## 本地来源", "## 交付与授权边界",
 		weeklyMissingTemplateNote, weeklyNoAvailableChanges, weeklyNoSourceRelease,
 		weeklyNoBlockingRisk, weeklyNoConfirmedRelease, weeklyDeliveryBoundary:
@@ -181,7 +307,7 @@ func weeklyReportFraming(line string, in BlindReviewInput, localSources bool) bo
 		return true
 	}
 	for _, ref := range in.Artifact.Sources {
-		ref = redactTerms(ref, in.ForbiddenTerms)
+		ref = weeklyRedact(ref, in.ForbiddenTerms)
 		if (strings.HasPrefix(ref, "local-folder-") && line == "### 文件夹摘录（"+ref+"）") ||
 			(strings.HasPrefix(ref, "local-git-") && line == "### Git 提交记录 · 过去七天（"+ref+"）") {
 			return true

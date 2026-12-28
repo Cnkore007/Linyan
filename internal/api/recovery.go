@@ -38,6 +38,10 @@ func (s *Server) handlePreviewDraftEdits(w http.ResponseWriter, r *http.Request)
 		writeDraftError(w, err)
 		return
 	}
+	if err := scheduler.CheckWeeklyEditPreview(r.Context(), s.store, taskID, preview); err != nil {
+		writeDraftError(w, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, preview)
 }
@@ -103,7 +107,8 @@ func (s *Server) registerExternalPreview(settings *modelsettings.Service) {
 			return
 		}
 		var input struct {
-			BudgetCapCents int64 `json:"budget_cap_cents"`
+			BudgetCapCents int64  `json:"budget_cap_cents"`
+			Step           string `json:"step"`
 		}
 		if !readModelSettingsJSON(w, r, &input) {
 			return
@@ -113,22 +118,13 @@ func (s *Server) registerExternalPreview(settings *modelsettings.Service) {
 			writeErr(w, http.StatusConflict, "外部模型尚未配置")
 			return
 		}
-		preview, err := s.sched.PreviewExternalApproval(r.Context(), taskID, view.External.SettingsRevision, input.BudgetCapCents)
+		preview, err := s.sched.PreviewExternalStep(r.Context(), taskID, view.External.SettingsRevision, input.BudgetCapCents, input.Step)
 		if err != nil {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
-		if view.External.CostPerCallCents > preview.BudgetCapCents {
-			writeErr(w, http.StatusConflict, "配置的单次费用估算超过本次上限")
-			return
-		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, struct {
-			scheduler.ExternalApprovalPreview
-			Endpoint           string `json:"endpoint"`
-			Model              string `json:"model"`
-			EstimatedCostCents int64  `json:"estimated_cost_cents"`
-		}{preview, view.External.Endpoint, view.External.Model, view.External.CostPerCallCents})
+		writeJSON(w, http.StatusOK, preview)
 	})
 }
 
@@ -178,7 +174,7 @@ func writeDraftError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrDraftNotFound):
 		writeErr(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, store.ErrDraftInvalid):
+	case errors.Is(err, store.ErrDraftInvalid), errors.Is(err, scheduler.ErrWeeklyRestrictedDraft):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, store.ErrDraftConflict), errors.Is(err, store.ErrDraftPreview), errors.Is(err, store.ErrDraftAccepted), errors.Is(err, store.ErrDraftNoUndo):
 		writeErr(w, http.StatusConflict, err.Error())

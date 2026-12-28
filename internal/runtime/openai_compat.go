@@ -111,7 +111,7 @@ func (a *OpenAICompatibleAdapter) IsolationCaps() IsolationCaps {
 }
 func (a *OpenAICompatibleAdapter) SupportsOperation(op string) bool {
 	if a.cfg.ID == ConfiguredExternalID {
-		return op == string(core.TaskKindGeneral)
+		return op == string(core.TaskKindGeneral) || op == string(core.TaskKindWeeklyReport)
 	}
 	return op == "draft_explanation" || op == "weekly_report" || op == "general"
 }
@@ -261,6 +261,15 @@ func (a *OpenAICompatibleAdapter) authorizeExternal(req core.CapabilityRequest, 
 		return ErrInferenceApproval
 	}
 	return nil
+}
+
+// ExternalDestination identifies the HTTP request target and model without exposing credentials.
+func (a *OpenAICompatibleAdapter) ExternalDestination() (endpoint, model string) {
+	endpoint, err := ValidateExternalEndpoint(a.cfg.Endpoint)
+	if err != nil || a.cfg.ID != ConfiguredExternalID {
+		return "", ""
+	}
+	return endpoint + "/v1/chat/completions", a.cfg.Model
 }
 
 // MatchesExternalSettings binds task approval to the provider configuration shown to the user.

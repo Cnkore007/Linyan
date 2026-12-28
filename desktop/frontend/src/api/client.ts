@@ -12,6 +12,8 @@ import type {
   EvalCaseRecord,
   EvalSuiteReport,
   ExternalTaskPreview,
+  ExternalTaskStep,
+  ExternalTaskStepResult,
   GovernorStatus,
   LegacyAttachment,
   LegacyInspectReport,
@@ -32,9 +34,18 @@ import type {
   Project,
   Skill,
   SkillSelection,
+  Task,
   TaskDetail,
   WaitingItem,
 } from "../types/linyan";
+
+export function hasCurrentExternalDraft({ task, actions }: TaskDetail): boolean {
+  return Boolean(task.active_run_id) && actions.some((action) =>
+    action.id === `external-inference:${task.id}:${task.revision}` &&
+    action.operation === "external_inference" && action.state === "completed" &&
+    action.run_id === task.active_run_id && action.task_revision === task.revision,
+  );
+}
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -104,17 +115,18 @@ export const api = {
     budget_cap_cents: number;
     auto_run: boolean;
     has_template?: boolean;
+    cloud_stages?: boolean;
     local_sources?: LocalSourceSelection[];
   }) => req<{ id: string } | { task: { id: string } }>("/api/tasks", { method: "POST", body: JSON.stringify(payload) }),
   runLocalSourcesTask: (id: string) => req<unknown>(`/api/tasks/${encodeURIComponent(id)}/run`, { method: "POST", body: "{}" }),
-  previewExternalTask: (id: string, budgetCapCents: number) =>
+  previewExternalTask: (id: string, budgetCapCents: number, step: ExternalTaskStep) =>
     req<ExternalTaskPreview>(`/api/tasks/${encodeURIComponent(id)}/external-preview`, {
-      method: "POST", body: JSON.stringify({ budget_cap_cents: budgetCapCents }),
+      method: "POST", body: JSON.stringify({ budget_cap_cents: budgetCapCents, step }),
     }),
   withdrawExternalPreview: (id: string, approvalToken: string) =>
     req<void>(`/api/tasks/${encodeURIComponent(id)}/external-preview/${encodeURIComponent(approvalToken)}`, { method: "DELETE" }),
   runExternalTask: (id: string, preview: ExternalTaskPreview) =>
-    req<unknown>(`/api/tasks/${encodeURIComponent(id)}/run`, {
+    req<{ external_step_result?: ExternalTaskStepResult }>(`/api/tasks/${encodeURIComponent(id)}/run`, {
       method: "POST",
       body: JSON.stringify({
         PreferredEngineID: "configured-external",
@@ -123,6 +135,7 @@ export const api = {
         BudgetCapCents: preview.budget_cap_cents,
         ExpectedModelSettingsRevision: preview.settings_revision,
         ExternalApprovalToken: preview.approval_token,
+        external_step: preview.step,
       }),
     }),
   getTask: (id: string) => req<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`),
@@ -148,12 +161,15 @@ export const api = {
     req<unknown>(`/api/tasks/${encodeURIComponent(id)}/actions/${encodeURIComponent(actionId)}/reconcile`, {
       method: "POST", body: JSON.stringify({ outcome, receipt }),
     }),
-  pauseTask: (id: string) => req<unknown>(`/api/tasks/${id}/pause`, { method: "POST", body: "{}" }),
+  pauseTask: (id: string) => req<Task>(`/api/tasks/${encodeURIComponent(id)}/pause`, { method: "POST", body: "{}" }),
+  resumeExternalTask: (id: string, revision: number) => req<Task>(`/api/tasks/${encodeURIComponent(id)}/resume`, {
+    method: "POST", body: JSON.stringify({ task_revision: revision }),
+  }),
   cancelTask: (id: string) => req<unknown>(`/api/tasks/${id}/cancel`, { method: "POST", body: "{}" }),
-  reviseTask: (id: string, goal: string, localOnly: boolean) =>
+  reviseTask: (id: string, goal: string, localOnly: boolean, forbidSending = localOnly) =>
     req<unknown>(`/api/tasks/${id}/revise`, {
       method: "POST",
-      body: JSON.stringify({ goal, local_only: localOnly, forbidden_actions: localOnly ? ["send_email", "publish"] : [] }),
+      body: JSON.stringify({ goal, local_only: localOnly, forbidden_actions: localOnly || forbidSending ? ["send_email", "publish"] : [] }),
     }),
   recordCorrection: (
     taskId: string,

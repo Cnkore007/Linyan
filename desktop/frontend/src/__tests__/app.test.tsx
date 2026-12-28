@@ -132,12 +132,13 @@ describe("Linyan workbench core UI", () => {
         },
         "/api/tasks": { id: "approval-task" },
         "/api/tasks/approval-task": {
-          task: { ...sampleOverview.tasks[0], id: "approval-task", kind: "general", status: "pending", local_only: false, budget_cap_cents: 5 },
+          task: { ...sampleOverview.tasks[0], id: "approval-task", kind: "general", status: "pending", local_only: false, budget_cap_cents: 15 },
           runs: [], artifacts: [], actions: [], evidences: [], grants: [], waiting: [],
         },
         "/api/tasks/approval-task/external-preview": {
           approval_token: "approval-fixture", task_revision: 1, settings_revision: "rev-fixture", endpoint: "https://model.example",
-          model: "test-model", prompt: "帮我起草一段简介", budget_cap_cents: 5, estimated_cost_cents: 5,
+          model: "test-model", prompt: "帮我起草一段简介", budget_cap_cents: 15, estimated_cost_cents: 5,
+          step: "planning", operation_id: "planning-op", purpose: "规划当前任务", fields: [{ name: "任务文字", value: "帮我起草一段简介" }],
         },
         "/api/tasks/approval-task/run": {},
       };
@@ -151,6 +152,7 @@ describe("Linyan workbench core UI", () => {
     expect(fetch.mock.calls.some(([url]) => url === "/api/tasks")).toBe(false);
     fireEvent.click(await screen.findByRole("button", { name: "查看外部调用" }));
     fireEvent.click(await screen.findByRole("button", { name: "预览上传内容与费用" }));
+    expect(await screen.findByText("用途 · 规划当前任务")).toBeVisible();
     const upload = await screen.findByLabelText(/允许向以上服务上传/);
     const paid = screen.getByLabelText(/允许调用一次/);
     const confirm = screen.getByRole("button", { name: "确认并调用" });
@@ -163,14 +165,17 @@ describe("Linyan workbench core UI", () => {
     await waitFor(() => expect(fetch.mock.calls.some(([url]) => url === "/api/tasks/approval-task/run")).toBe(true));
     const create = fetch.mock.calls.find(([url]) => url === "/api/tasks");
     const run = fetch.mock.calls.find(([url]) => url === "/api/tasks/approval-task/run");
-    expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ auto_run: false, budget_cap_cents: 5, local_only: false });
+    expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ auto_run: false, budget_cap_cents: 15, local_only: false });
+    const preview = fetch.mock.calls.find(([url]) => url === "/api/tasks/approval-task/external-preview");
+    expect(JSON.parse(String(preview?.[1]?.body))).toEqual({ budget_cap_cents: 15, step: "planning" });
     expect(JSON.parse(String(run?.[1]?.body))).toEqual({
       PreferredEngineID: "configured-external",
       AllowUpload: true,
       AllowPaidCall: true,
-      BudgetCapCents: 5,
+      BudgetCapCents: 15,
       ExpectedModelSettingsRevision: "rev-fixture",
       ExternalApprovalToken: "approval-fixture",
+      external_step: "planning",
     });
   });
 

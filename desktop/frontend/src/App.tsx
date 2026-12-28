@@ -10,12 +10,13 @@ import {
 } from "lucide-static";
 import { useCallback, useEffect, useState } from "react";
 import type { SetupReport } from "./appearance/adapt";
-import { api } from "./api/client";
+import { api, hasCurrentExternalDraft } from "./api/client";
 import {
   readLocalSourcePreferences,
   saveLocalSourcePreferences,
 } from "./api/localSourcePreferences";
 import { GovernorView } from "./components/GovernorView";
+import { useDesktopVoice, VoiceControls } from "./components/DesktopVoice";
 import { completeGuide, initialGuide, Onboarding } from "./components/Onboarding";
 import { HomeView } from "./components/HomeView";
 import { LegacyView } from "./components/LegacyView";
@@ -193,9 +194,11 @@ export function App() {
     externalBudgetCents?: number,
   ) {
     if (externalBudgetCents !== undefined) {
+      const cloudWeekly = /周报|\bweekly report\b/i.test(goal) && scope !== "personal" &&
+        sources.some((source) => source.kind === "folder");
       if (
         localOnly ||
-        sources.length ||
+        (sources.length > 0 && !cloudWeekly) ||
         !external ||
         !externalService ||
         !externalSettingsRevision ||
@@ -217,10 +220,12 @@ export function App() {
       const task = await api.createTask({
         goal,
         scope,
-        kind: "general",
+        kind: cloudWeekly ? "weekly_report" : "general",
         local_only: false,
         budget_cap_cents: externalBudgetCents,
         auto_run: false,
+        cloud_stages: cloudWeekly || undefined,
+        local_sources: cloudWeekly ? sources : undefined,
       });
       if (!("id" in task) || !task.id) throw new Error("后台未返回任务编号。");
       await openTask(task.id);
@@ -248,11 +253,23 @@ export function App() {
 
   const refreshDetailIfOpen = async (id: string) => {
     const detail = await api.getTask(id);
-    setActiveDetail((current) => current?.task.id === id ? detail : current);
+    setActiveDetail((current) => current?.task.id === id && detail.task.revision >= current.task.revision
+      ? detail : current);
     await loadOverview();
   };
 
   const guiding = tab === "system" && guide != null;
+  const voiceTask = tab === "home" ? activeDetail?.task : undefined;
+  const canPauseVoiceTask = Boolean(voiceTask && (
+    ["pending", "running", "waiting_user", "failed"].includes(voiceTask.status) ||
+    (voiceTask.status === "completed" && activeDetail && hasCurrentExternalDraft(activeDetail))
+  ));
+  const voice = useDesktopVoice(`${tab}:${voiceTask?.id ?? ""}:${voiceTask?.revision ?? ""}`, canPauseVoiceTask && voiceTask ? async () => {
+    const paused = await api.pauseTask(voiceTask.id);
+    setActiveDetail((current) => current?.task.id === paused.id && current.task.revision === paused.revision
+      ? { ...current, task: paused } : current);
+    await refreshDetailIfOpen(voiceTask.id).catch(() => {});
+  } : undefined);
   const saveSources = (sources: LocalSourceSelection[]) => {
     saveLocalSourcePreferences(sources);
     setLocalSources(sources);
@@ -264,6 +281,9 @@ export function App() {
   return (
     <div className="shell">
       <div className="topbar">
+        {tab === "home" && overview && (
+          <VoiceControls voice={voice} canInterrupt={canPauseVoiceTask} disabled={voiceTask?.status === "cancelled"} taskPaused={voiceTask?.status === "paused"} />
+        )}
         <nav className="nav-tabs" aria-label="主导航">
           {Object.entries(pages).map(([id, label]) => (
             <button
@@ -338,6 +358,7 @@ export function App() {
         ) : tab === "home" && activeDetail ? (
           <TaskWorkbench
             detail={activeDetail}
+            voice={voice}
             onBack={() => setActiveDetail(null)}
             onRefresh={() => refreshDetailIfOpen(activeDetail.task.id)}
             externalSettingsRevision={externalSettingsRevision}
@@ -353,8 +374,8 @@ export function App() {
               await api.cancelTask(id);
               await refreshDetailIfOpen(id);
             }}
-            onRevise={async (id, goal, localOnly) => {
-              await api.reviseTask(id, goal, localOnly);
+            onRevise={async (id, goal, localOnly, forbidSending) => {
+              await api.reviseTask(id, goal, localOnly, forbidSending);
               await refreshDetailIfOpen(id);
             }}
             onCorrection={async (id, payload) => {
@@ -388,6 +409,7 @@ export function App() {
             <div>
               <HomeView
                 overview={overview}
+                voice={voice}
                 localSources={localSources}
                 onSaveLocalSources={saveSources}
                 onCreateProject={async (title) => {

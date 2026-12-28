@@ -27,6 +27,7 @@ type RunOptions struct {
 	PreferredEngineID             string
 	ExpectedModelSettingsRevision string
 	ExternalApprovalToken         string
+	ExternalStep                  string `json:"external_step"`
 	RawCommits                    []string
 	ReleaseReceipts               []string
 	HasTemplate                   bool
@@ -43,16 +44,23 @@ type RunOptions struct {
 
 // RunResult returns everything needed by the UI, CLI, and acceptance gates.
 type RunResult struct {
-	Task        core.Task              `json:"task"`
-	Run         core.Run               `json:"run"`
-	Plan        core.ExecutionPlan     `json:"plan"`
-	SkillSelect skills.SelectionResult `json:"skill_selection"`
-	Artifact    core.Artifact          `json:"artifact"`
-	Evidence    core.Evidence          `json:"evidence"`
-	AuthorGrant core.ContextGrant      `json:"author_grant"`
-	ReviewGrant core.ContextGrant      `json:"review_grant"`
-	Recalled    memory.RecallResult    `json:"recalled"`
-	Waiting     *core.WaitingItem      `json:"waiting_item,omitempty"`
+	Task               core.Task              `json:"task"`
+	Run                core.Run               `json:"run"`
+	Plan               core.ExecutionPlan     `json:"plan"`
+	SkillSelect        skills.SelectionResult `json:"skill_selection"`
+	Artifact           core.Artifact          `json:"artifact"`
+	Evidence           core.Evidence          `json:"evidence"`
+	AuthorGrant        core.ContextGrant      `json:"author_grant"`
+	ReviewGrant        core.ContextGrant      `json:"review_grant"`
+	Recalled           memory.RecallResult    `json:"recalled"`
+	Waiting            *core.WaitingItem      `json:"waiting_item,omitempty"`
+	ExternalStepResult *ExternalStepResult    `json:"external_step_result,omitempty"`
+}
+
+type ExternalStepResult struct {
+	Step        string `json:"step"`
+	OperationID string `json:"operation_id"`
+	Content     string `json:"content"`
 }
 
 // TaskDetail bundles a task with its complete history for the expanded multi-pane workbench.
@@ -131,19 +139,24 @@ func (s *Scheduler) CreateTask(ctx context.Context, t core.Task) (core.Task, err
 
 // RunTask executes one complete, isolated, evidence-verified attempt for taskID.
 func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions) (RunResult, error) {
-	t, err := s.store.GetTask(ctx, taskID)
-	if err != nil || t == nil {
-		return RunResult{}, fmt.Errorf("scheduler: task %s not found", taskID)
+	var t *core.Task
+	var dispatchEpoch int64
+	err := s.store.Transaction(ctx, func(tx *store.Store) error {
+		var err error
+		t, err = getControlledTask(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		dispatchEpoch, err = tx.TaskDispatchEpoch(ctx, taskID)
+		return err
+	})
+	if err != nil {
+		return RunResult{}, err
 	}
 	if t.Status == core.TaskStatusCancelled {
 		return RunResult{}, errors.New("scheduler: task is cancelled")
 	}
 	initialStatus := t.Status
-	if t.Status == core.TaskStatusPaused {
-		if result, found, err := s.resumeExternalResult(ctx, *t); found || err != nil {
-			return result, err
-		}
-	}
 
 	if t.Kind == core.TaskKindExpenseAudit && len(opts.ExpenseItems) == 0 {
 		return RunResult{}, errors.New("未提供费用明细，无法核算")
@@ -154,12 +167,18 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	}
 	sourceBacked := HasLocalSources(*t)
 	externalRequested := opts.PreferredEngineID == runtime.ConfiguredExternalID
-	if externalRequested && (sourceBacked || t.Kind != core.TaskKindGeneral || t.LocalOnly ||
-		!opts.AllowUpload || !opts.AllowPaidCall || opts.ExternalApprovalToken == "" || t.BudgetCapCents <= 0 || opts.BudgetCapCents <= 0) {
-		return RunResult{}, errors.New("外部模型仅适用于明确授权上传及付费的普通任务，并需要正数费用上限")
+	if opts.ExternalStep != "" && !externalRequested {
+		return RunResult{}, errExternalApproval
 	}
-	if sourceBacked {
-		t.LocalOnly = true
+	if externalRequested && t.Status == core.TaskStatusPaused {
+		return RunResult{}, errExternalPaused
+	}
+	if externalRequested && ((sourceBacked || t.Kind != core.TaskKindGeneral) && !allowsCloudWeekly(*t) || t.LocalOnly ||
+		!opts.AllowUpload || !opts.AllowPaidCall || opts.ExternalApprovalToken == "" || t.BudgetCapCents <= 0 || opts.BudgetCapCents <= 0) {
+		return RunResult{}, errors.New("云端步骤需要符合范围的任务、明确授权上传及付费，以及正数费用上限")
+	}
+	localExecutionOnly := t.LocalOnly || sourceBacked && !externalRequested
+	if sourceBacked && !externalRequested {
 		opts.PreferredEngineID = ""
 	}
 
@@ -191,10 +210,10 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	polList, _ := s.store.ListPolicies(ctx, string(core.ScopePersonal), t.Scope, "task:"+t.ID)
 	effPol := policy.ResolveEffectivePolicy(append(polList, core.Policy{
 		Scope:          "task:" + t.ID,
-		AllowUpload:    opts.AllowUpload && !t.LocalOnly,
+		AllowUpload:    opts.AllowUpload && !localExecutionOnly,
 		AllowPaidCall:  opts.AllowPaidCall,
 		AllowDownload:  false,
-		LocalOnly:      t.LocalOnly,
+		LocalOnly:      localExecutionOnly,
 		BudgetCapCents: minCap(t.BudgetCapCents, opts.BudgetCapCents),
 	}))
 
@@ -239,12 +258,11 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		PreferredEngineID: opts.PreferredEngineID,
 		Deterministic:     sourceBacked || t.Kind == core.TaskKindExpenseAudit || t.Kind == core.TaskKindWeeklyReport || t.Kind == core.TaskKindShortVideo,
 	}
-	if t.Kind == core.TaskKindGeneral && !sourceBacked {
-		prompt := externalTaskPrompt(*t)
-		capReq.Inputs = map[string]any{"prompt": prompt}
-		if externalRequested {
-			capReq.Inputs["external_settings_revision"] = opts.ExpectedModelSettingsRevision
-		}
+	if externalRequested {
+		capReq.Deterministic = false
+		capReq.Inputs = map[string]any{"external_settings_revision": opts.ExpectedModelSettingsRevision}
+	} else if t.Kind == core.TaskKindGeneral && !sourceBacked {
+		capReq.Inputs = map[string]any{"prompt": externalTaskPrompt(*t)}
 	}
 	var plan core.ExecutionPlan
 	var adapter runtime.ExecutorAdapter
@@ -255,12 +273,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	}
 	if adapter == nil && localCheckpoint == nil {
 		t.Status = core.TaskStatusWaitingUser
-		if externalRequested {
-			t.ActiveRunID = ""
-			_ = s.store.SetRunStatusAtRevision(ctx, *t)
-		} else {
-			_ = s.store.UpsertTask(ctx, *t)
-		}
+		_ = s.store.SetRunStatusAtRevision(ctx, *t)
 		return RunResult{Task: *t, Plan: plan, SkillSelect: sel, Recalled: recalled}, errors.New(plan.Decision.WhyChosen)
 	}
 
@@ -288,7 +301,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 
 	var modelReceipt core.ExecutionReceipt
 	var snapshots []localsource.Snapshot
-	if sourceBacked {
+	if sourceBacked && !externalRequested {
 		var since time.Time
 		if t.Kind == core.TaskKindWeeklyReport {
 			since = now.AddDate(0, 0, -7)
@@ -301,22 +314,21 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		if plan.EngineID != runtime.ConfiguredExternalID || plan.CostUpperCents <= 0 {
 			return RunResult{}, errors.New("外部模型当前不可用")
 		}
-		modelReceipt, err = s.executeExternalModel(ctx, *t, capReq, plan, adapter, authorGrant, opts)
+		action, receipt, err := s.executeExternalModel(ctx, *t, capReq, plan, adapter, authorGrant, opts)
 		if err != nil {
 			return RunResult{}, err
 		}
-		action, err := s.store.GetAction(ctx, externalModelActionID(*t))
-		if err != nil || action == nil {
-			return RunResult{}, errors.New("无法读取已保存的外部回执")
+		if opts.ExternalStep == externalPlanning || opts.ExternalStep == externalReview {
+			return s.externalAdvisoryResult(ctx, *t, action, opts, plan)
 		}
-		result, _, err := s.publishExternalResult(ctx, *t, *action, modelReceipt, false)
+		result, _, err := s.publishExternalResult(ctx, *t, action, receipt)
 		result.Plan, result.SkillSelect, result.Recalled = plan, sel, recalled
 		if action.RunID == authorGrant.RunID {
 			result.AuthorGrant = authorGrant
 		}
 		return result, err
 	} else if isLocalModel(plan.EngineID) {
-		runCtx, endLocalRun, err := s.beginLocalModelRun(ctx, *t, runID, plan.EstimatedMemMiB, localCheckpoint != nil)
+		runCtx, endLocalRun, err := s.beginLocalModelRun(ctx, *t, runID, dispatchEpoch, plan.EstimatedMemMiB, localCheckpoint != nil)
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -385,6 +397,9 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		}
 		rows := weeklyReportRows(*t, now, opts.RawCommits, opts.ReleaseReceipts, localRaw)
 		sources = weeklyArtifactSources(rows)
+		for _, row := range rows {
+			sources = append(sources, weeklySourceLinks(row, effPol.ForbiddenTerms)...)
+		}
 		draftContent = buildWeeklyReportDraft(
 			*t, rows, riskFirst, hasTemplate, opts.TimeRangeLabel,
 			effPol.ForbiddenTerms, opts.ForceUnsupportedPhrase, localSection,
@@ -416,6 +431,10 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	}
 	sources = append(sources, weeklyPreferenceSources...)
 	sources = append(sources, localRefs...)
+	if t.Kind == core.TaskKindWeeklyReport {
+		artifactTitle = weeklySafeDraft(artifactTitle, effPol.ForbiddenTerms)
+		sources = safeWeeklySources(sources, effPol.ForbiddenTerms)
+	}
 
 	var currentLocalTask *core.Task
 	persistRun := func(runStore *store.Store) (RunResult, error) {
@@ -457,6 +476,9 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 			HasExpectedTotal: hasExpectedTotal,
 			TimeRangeLabel:   opts.TimeRangeLabel,
 			MissingTemplate:  t.Kind == core.TaskKindWeeklyReport && !hasTemplate,
+		}
+		if err := loadWeeklyActionAudit(ctx, runStore, &reviewInput); err != nil {
+			return RunResult{}, err
 		}
 		ev, _, err := RunBlindVerification(reviewInput)
 		if err != nil {
@@ -585,6 +607,13 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		if current.Status == core.TaskStatusPaused && (isLocalModel(plan.EngineID) || initialStatus != core.TaskStatusPaused) {
 			result = RunResult{Task: *current, Plan: plan, SkillSelect: sel, Recalled: recalled}
 			return nil
+		}
+		currentEpoch, err := tx.TaskDispatchEpoch(ctx, t.ID)
+		if err != nil {
+			return err
+		}
+		if currentEpoch != dispatchEpoch {
+			return errors.New("任务已冻结，已丢弃旧结果")
 		}
 		if isLocalModel(plan.EngineID) {
 			currentLocalTask = current

@@ -138,6 +138,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/tasks/{id}", s.handleGetTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/run", s.handleRunTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/pause", s.handlePauseTask)
+	s.mux.HandleFunc("POST /api/tasks/{id}/resume", s.handleResumeTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/cancel", s.handleCancelTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/revise", s.handleReviseTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/correction", s.handleTaskCorrection)
@@ -313,6 +314,7 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 		HasTemplate    bool                    `json:"has_template"`
 		ExpenseItems   []scheduler.ExpenseItem `json:"expense_items"`
 		LocalSources   []localsource.Selection `json:"local_sources"`
+		CloudStages    bool                    `json:"cloud_stages"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -342,14 +344,24 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "核算需要实际费用明细。请通过任务接口提供 expense_items。")
 		return
 	}
-	task, err := s.sched.CreateTaskWithSources(r.Context(), core.Task{
+	if body.CloudStages && !requireHostLocalRequest(w, r) {
+		return
+	}
+	newTask := core.Task{
 		Title:          body.Title,
 		Goal:           body.Goal,
 		Kind:           body.Kind,
 		Scope:          body.Scope,
 		LocalOnly:      body.LocalOnly,
 		BudgetCapCents: body.BudgetCapCents,
-	}, body.LocalSources)
+	}
+	var task core.Task
+	var err error
+	if body.CloudStages {
+		task, err = s.sched.CreateCloudWeeklyTask(r.Context(), newTask, body.LocalSources)
+	} else {
+		task, err = s.sched.CreateTaskWithSources(r.Context(), newTask, body.LocalSources)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -427,6 +439,9 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if opts.PreferredEngineID == runtime.ConfiguredExternalID {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	s.broadcast("update", `{"kind":"task_ran"}`)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -442,6 +457,26 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 	}
 	s.broadcast("update", `{"kind":"task_paused"}`)
 	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	if !s.allowTaskAccess(w, r, taskID) {
+		return
+	}
+	var input struct {
+		TaskRevision int `json:"task_revision"`
+	}
+	if !readRecoveryJSON(w, r, &input) {
+		return
+	}
+	task, err := s.sched.ResumeTask(r.Context(), taskID, input.TaskRevision)
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	s.broadcast("update", `{"kind":"task_resumed"}`)
+	writeJSON(w, http.StatusOK, task)
 }
 
 func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {

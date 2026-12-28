@@ -52,7 +52,7 @@ func (s *Scheduler) ReconcileOnStartup(ctx context.Context) (int, error) {
 			if err != nil {
 				return count, err
 			}
-			if task == nil || task.Revision != action.TaskRevision || task.Status == core.TaskStatusCancelled || task.Status == core.TaskStatusPaused {
+			if task == nil || action.ID != externalModelActionID(*task) || task.Revision != action.TaskRevision || task.Status == core.TaskStatusCancelled || task.Status == core.TaskStatusPaused {
 				continue
 			}
 			receipt, err := s.store.GetExternalResult(ctx, action.ID)
@@ -60,7 +60,7 @@ func (s *Scheduler) ReconcileOnStartup(ctx context.Context) (int, error) {
 				return count, err
 			}
 			if receipt != nil {
-				_, changed, err := s.publishExternalResult(ctx, *task, action, *receipt, false)
+				_, changed, err := s.publishExternalResult(ctx, *task, action, *receipt)
 				if err != nil {
 					return count, err
 				}
@@ -116,14 +116,14 @@ func (s *Scheduler) ReviseTask(ctx context.Context, taskID, updatedGoal string, 
 		if localOnly {
 			task.LocalOnly = true
 		}
-		if task.Status == core.TaskStatusRunning {
+		if task.Status != core.TaskStatusPaused && task.Status != core.TaskStatusCancelled {
 			task.Status = core.TaskStatusPending
-			task.ActiveRunID = ""
 		}
+		task.ActiveRunID = ""
 		if len(forbidActions) > 0 || localOnly {
 			taskPolicy := core.Policy{
 				ID: fmt.Sprintf("policy-%s-rev%d", task.ID, task.Revision), Scope: "task:" + task.ID, Version: task.Revision,
-				AllowUpload: !task.LocalOnly, AllowPaidCall: false, AllowDownload: false,
+				AllowUpload: !task.LocalOnly, AllowPaidCall: !task.LocalOnly, AllowDownload: false,
 				LocalOnly: task.LocalOnly, BudgetCapCents: task.BudgetCapCents, ForbiddenActions: forbidActions, UpdatedAt: time.Now().UTC(),
 			}
 			if err := tx.UpsertPolicy(ctx, taskPolicy); err != nil {
@@ -135,6 +135,9 @@ func (s *Scheduler) ReviseTask(ctx context.Context, taskID, updatedGoal string, 
 			return err
 		}
 		if err := tx.DeleteLocalModelCheckpoint(ctx, taskID); err != nil {
+			return err
+		}
+		if err := tx.FreezeTaskDispatch(ctx, taskID); err != nil {
 			return err
 		}
 		invalidated, err = tx.InvalidatePendingActions(ctx, task.ID, task.Revision)
@@ -169,9 +172,32 @@ func (s *Scheduler) PauseTask(ctx context.Context, taskID string) (core.Task, er
 		}
 		task.Status = core.TaskStatusPaused
 		paused = *task
+		if err := tx.FreezeTaskDispatch(ctx, taskID); err != nil {
+			return err
+		}
 		return tx.UpsertTask(ctx, paused)
 	})
 	return paused, err
+}
+
+func (s *Scheduler) ResumeTask(ctx context.Context, taskID string, revision int) (core.Task, error) {
+	var resumed core.Task
+	err := s.store.Transaction(ctx, func(tx *store.Store) error {
+		task, err := getControlledTask(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		if task.Revision != revision {
+			return policy.ErrStaleTaskRevision
+		}
+		if task.Status != core.TaskStatusPaused {
+			return errors.New("任务当前未暂停")
+		}
+		task.Status = core.TaskStatusPending
+		resumed = *task
+		return tx.UpsertTask(ctx, resumed)
+	})
+	return resumed, err
 }
 
 func (s *Scheduler) CancelTask(ctx context.Context, taskID string) (core.Task, int64, error) {
@@ -197,6 +223,9 @@ func (s *Scheduler) CancelTask(ctx context.Context, taskID string) (core.Task, i
 			return err
 		}
 		if err := tx.DeleteLocalModelCheckpoint(ctx, taskID); err != nil {
+			return err
+		}
+		if err := tx.FreezeTaskDispatch(ctx, taskID); err != nil {
 			return err
 		}
 		invalidated, err = tx.InvalidatePendingActions(ctx, taskID, cancelled.Revision)

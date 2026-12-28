@@ -530,6 +530,7 @@ export async function setupAppearance() {
     }
   }
   function settings(show) {
+    if (show) window.dispatchEvent(new Event("linyan:voice-inactive"));
     prefs.hidden = !show;
     root.hidden = show;
     layout();
@@ -556,7 +557,7 @@ export async function setupAppearance() {
     ready = v;
     prefs.inert = root.inert = !v;
     body.classList.toggle("ready", v);
-    if (v) window.dispatchEvent(new Event("linyan:ready"));
+    window.dispatchEvent(new Event(v ? "linyan:ready" : "linyan:voice-inactive"));
     zones();
   }
   let compact = false,
@@ -647,7 +648,10 @@ export async function setupAppearance() {
     orb.addEventListener(name, clearPointer);
   window.addEventListener("blur", clearPointer);
   window.nativeVisibility = (v, l) => {
-    if (!v) clearPointer();
+    if (!v) {
+      clearPointer();
+      window.dispatchEvent(new Event("linyan:voice-inactive"));
+    }
     visible = v;
     low = l;
     wake();

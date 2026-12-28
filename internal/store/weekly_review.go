@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS weekly_review_inputs (
 // Report edits recheck the same source versions and cutoff without reopening files.
 type WeeklyReviewInputs struct {
 	Scope            string    `json:"scope"`
+	Goal             *string   `json:"goal,omitempty"`
+	TaskRevision     int       `json:"task_revision,omitempty"`
 	AsOf             time.Time `json:"as_of"`
 	RawCommits       []string  `json:"raw_commits,omitempty"`
 	LocalSourceInput []string  `json:"local_source_input,omitempty"`

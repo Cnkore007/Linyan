@@ -48,6 +48,26 @@ if [ -d "$repo_root/desktop/app/build/bin/linyan.app" ]; then
   cp -R "$repo_root/desktop/app/build/bin/linyan.app" "$out_dir/linyan.app"
   mkdir -p "$out_dir/linyan.app/Contents/Resources"
   cp "$out_dir/linyan-daemon" "$out_dir/linyan.app/Contents/Resources/linyan-daemon"
+  app_contents="$out_dir/linyan.app/Contents"
+  sherpa_module="$(cd "$repo_root/desktop/app" && go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-macos)"
+  case "$(go env GOARCH)" in
+    arm64) sherpa_platform=aarch64-apple-darwin ;;
+    amd64) sherpa_platform=x86_64-apple-darwin ;;
+    *) printf '%s\n' 'Unsupported macOS speech architecture' >&2; exit 1 ;;
+  esac
+  sherpa_lib_dir="$sherpa_module/lib/$sherpa_platform"
+  mkdir -p "$app_contents/Frameworks"
+  for library in libsherpa-onnx-c-api.dylib libonnxruntime.dylib; do
+    cp "$sherpa_lib_dir/$library" "$app_contents/Frameworks/$library"
+    chmod u+w "$app_contents/Frameworks/$library"
+    codesign --force --sign - "$app_contents/Frameworks/$library"
+  done
+  cp "$sherpa_module/LICENSE" "$app_contents/Resources/Sherpa-ONNX-LICENSE"
+  cp "$repo_root/desktop/app/third_party/onnxruntime-"*.txt "$app_contents/Resources/"
+  install_name_tool -delete_rpath "$sherpa_lib_dir" \
+    -add_rpath '@executable_path/../Frameworks' "$app_contents/MacOS/linyan"
+  /usr/libexec/PlistBuddy -c 'Add :NSMicrophoneUsageDescription string 灵衍仅在按住说话时使用麦克风，录音在本机内存中处理。' \
+    "$app_contents/Info.plist"
   codesign --force --sign - "$out_dir/linyan.app/Contents/Resources/linyan-daemon"
   codesign --force --sign - "$out_dir/linyan.app"
   codesign --verify --deep --strict "$out_dir/linyan.app"
