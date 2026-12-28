@@ -83,6 +83,8 @@ export function DraftResult({ task, artifact, adopted, onRefresh }: Props) {
   const editTarget = { artifact_id: artifact.id, expected_version: artifact.version };
   const editable = !artifact.accepted && task.status !== "cancelled";
   const approvedSources = task.kind === "weekly_report" ? new Set(artifact.sources) : undefined;
+  const displayedSources = (artifact.sources ?? []).filter((source) =>
+    !approvedSources || (!source.startsWith("artifact:") && !source.startsWith("memory:")));
   const nativeClipboard = (window as Window & { runtime?: { ClipboardSetText?: (text: string) => Promise<boolean> } }).runtime;
 
   async function copyDraft() {
@@ -165,12 +167,12 @@ export function DraftResult({ task, artifact, adopted, onRefresh }: Props) {
       {stale && <p className="alert warn" role="status">任务或草稿已更新。可复制当前编辑的文字，再打开最新版本。</p>}
       {message && <p className="alert" role="status">{message}</p>}
       {error && <p className="alert danger" role="alert">{error}</p>}
-      {artifact.sources?.length ? (
+      {displayedSources.length ? (
         <details className="advanced">
-          <summary>资料来源（{artifact.sources.length}）</summary>
-          <ul className="draft-sources">{artifact.sources.map((source, index) => <li key={`${source}:${index}`}>{approvedSources ? renderEvidenceLinks(source, approvedSources) : source}</li>)}</ul>
+          <summary>资料来源（{displayedSources.length}）</summary>
+          <ul className="draft-sources">{displayedSources.map((source, index) => <li key={`${source}:${index}`}>{approvedSources ? renderEvidenceLinks(source, approvedSources) : source}</li>)}</ul>
         </details>
-      ) : <p className="muted">本稿无已记录的资料来源。</p>}
+      ) : !approvedSources && <p className="muted">本稿无已记录的资料来源。</p>}
       {(!!history?.versions?.length || historyResult?.error) && (
         <details className="advanced">
           <summary>版本记录</summary>

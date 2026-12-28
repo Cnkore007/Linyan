@@ -32,6 +32,32 @@ func TestVoiceInstalledModels(t *testing.T) {
 	if err != nil || strings.TrimSpace(text) == "" {
 		t.Fatalf("SenseVoice fixture did not transcribe: %v", err)
 	}
+	detector, err := platform.newDetector()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detector.close()
+	var onset, endpoint bool
+	var frame [speechFrameSize]float32
+	for start := 0; start < len(wave.Samples)+speechSampleRate; start += len(frame) {
+		clear(frame[:])
+		if start < len(wave.Samples) {
+			copy(frame[:], wave.Samples[start:])
+		}
+		speaking, samples := detector.frame(frame[:])
+		if len(samples) > 0 {
+			clear(samples)
+			if !onset {
+				t.Fatal("continuous detector emitted a segment before onset")
+			}
+			endpoint = true
+		}
+		onset = onset || speaking
+	}
+	clear(frame[:])
+	if !onset || !endpoint {
+		t.Fatal("continuous detector did not produce distinct onset and endpoint")
+	}
 	feedback, rate, err := platform.synthesize("已暂停后续操作。")
 	defer clear(feedback)
 	if err != nil || len(feedback) == 0 || rate != speechSampleRate {

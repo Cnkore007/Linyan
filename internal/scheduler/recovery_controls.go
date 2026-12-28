@@ -9,9 +9,11 @@ import (
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/governor"
+	"github.com/Cnkore007/Linyan/internal/learning"
 	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/store"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 // ReconcileOnStartup pauses interrupted runs and reconciles their durable external ledger.
@@ -61,6 +63,10 @@ func (s *Scheduler) ReconcileOnStartup(ctx context.Context) (int, error) {
 			}
 			if receipt != nil {
 				_, changed, err := s.publishExternalResult(ctx, *task, action, *receipt)
+				if errors.Is(err, errGraphInputsChanged) || errors.Is(err, errExternalApproval) ||
+					errors.Is(err, policy.ErrStaleTaskRevision) || errors.Is(err, errExternalPaused) {
+					continue
+				}
 				if err != nil {
 					return count, err
 				}
@@ -99,6 +105,21 @@ func (s *Scheduler) reconcileInterruptedAction(ctx context.Context, action core.
 
 // ReviseTask atomically changes the task and invalidates permissions tied to the prior revision.
 func (s *Scheduler) ReviseTask(ctx context.Context, taskID, updatedGoal string, localOnly bool, forbidActions []string) (core.Task, int64, error) {
+	return s.ReviseTaskRevision(ctx, taskID, updatedGoal, localOnly, forbidActions, 0, nil)
+}
+
+func (s *Scheduler) ReviseTaskRevision(ctx context.Context, taskID, updatedGoal string, localOnly bool, forbidActions []string, revision int, customerID *string) (core.Task, int64, error) {
+	return s.ReviseTaskWithPeriod(ctx, taskID, updatedGoal, localOnly, forbidActions, revision, customerID, false, nil)
+}
+
+func (s *Scheduler) ReviseTaskWithPeriod(ctx context.Context, taskID, updatedGoal string, localOnly bool, forbidActions []string, revision int, customerID *string, setPeriod bool, period *weekly.Period) (core.Task, int64, error) {
+	if setPeriod && period != nil {
+		frozen, err := weekly.FreezePeriod(*period)
+		if err != nil {
+			return core.Task{}, 0, err
+		}
+		period = frozen
+	}
 	s.localRunsMu.Lock()
 	defer s.localRunsMu.Unlock()
 	var revised core.Task
@@ -109,7 +130,33 @@ func (s *Scheduler) ReviseTask(ctx context.Context, taskID, updatedGoal string, 
 		if err != nil {
 			return err
 		}
+		if (revision != 0 || customerID != nil || setPeriod) && task.Revision != revision {
+			return policy.ErrStaleTaskRevision
+		}
+		if customerID != nil && (task.Kind != core.TaskKindWeeklyReport || weekly.ProjectID(*task) == "" || !weekly.ValidCustomerID(*customerID)) {
+			return errors.New("项目周报客户标识无效")
+		}
+		if setPeriod && task.Kind != core.TaskKindWeeklyReport {
+			return errors.New("只有周报任务可以选择日期范围")
+		}
+		if err := recordGraphEvent(ctx, tx, *task, task.ActiveRunID,
+			store.StepCheckpoint{StepID: "task-revision", Role: "user", Model: "manual"}, learning.ExecutionRevised, "", []string{task.ID}); err != nil {
+			return err
+		}
 		task.Revision++
+		if setPeriod {
+			weekly.SetTaskPeriod(task, period)
+		}
+		if customerID != nil {
+			if *customerID == "" {
+				delete(task.Metadata, "customer_id")
+			} else {
+				if task.Metadata == nil {
+					task.Metadata = make(map[string]any)
+				}
+				task.Metadata["customer_id"] = *customerID
+			}
+		}
 		if strings.TrimSpace(updatedGoal) != "" {
 			task.Goal = updatedGoal
 		}
@@ -156,6 +203,10 @@ func (s *Scheduler) ReviseTask(ctx context.Context, taskID, updatedGoal string, 
 }
 
 func (s *Scheduler) PauseTask(ctx context.Context, taskID string) (core.Task, error) {
+	return s.PauseTaskRevision(ctx, taskID, 0)
+}
+
+func (s *Scheduler) PauseTaskRevision(ctx context.Context, taskID string, revision int) (core.Task, error) {
 	s.localRunsMu.Lock()
 	defer s.localRunsMu.Unlock()
 	if s.gov != nil {
@@ -166,6 +217,13 @@ func (s *Scheduler) PauseTask(ctx context.Context, taskID string) (core.Task, er
 		task, err := getControlledTask(ctx, tx, taskID)
 		if err != nil {
 			return err
+		}
+		if revision > 0 && task.Revision != revision {
+			return policy.ErrStaleTaskRevision
+		}
+		if task.Status == core.TaskStatusPaused {
+			paused = *task
+			return nil
 		}
 		if task.Status == core.TaskStatusCancelled {
 			return errors.New("任务已取消")

@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api } from "../api/client";
 import type { MemoryEdge, MemoryNode, MemoryTombstone, Project } from "../types/linyan";
+import { MemoryReview } from "./MemoryReview";
+import { boundedError } from "./PathField";
 import { VirtualList } from "./VirtualList";
 
 const VIRTUALIZE_MEMORY_THRESHOLD = 50;
@@ -22,17 +24,32 @@ const KIND_LABEL: Record<string, string> = {
 export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh }: MemoryViewProps) {
   const [scope, setScope] = useState("personal");
   const [query, setQuery] = useState("");
-  const [filtered, setFiltered] = useState<MemoryNode[] | null>(null);
+  const [search, setSearch] = useState<Awaited<ReturnType<typeof api.searchMemory>> | null>(null);
+  const searchRequest = useRef<AbortController | null>(null);
+  const [reviewID, setReviewID] = useState("");
+  const [notice, setNotice] = useState("");
+  const [searchError, setSearchError] = useState("");
   const [newTitle, setNewTitle] = useState("");
   const [newText, setNewText] = useState("");
 
+  function clearSearch() {
+    searchRequest.current?.abort();
+    setSearchError("");
+    setSearch(null);
+    setReviewID("");
+  }
+
   const handleSearch = async () => {
-    if (!query.trim()) {
-      setFiltered(null);
-      return;
+    clearSearch();
+    if (!query.trim()) return;
+    const request = new AbortController();
+    searchRequest.current = request;
+    try {
+      const result = await api.searchMemory(scope, query.trim(), request.signal);
+      if (!request.signal.aborted) setSearch(result);
+    } catch (cause) {
+      if (!request.signal.aborted) setSearchError(boundedError(cause, "无法检索记忆。"));
     }
-    const res = await api.searchMemory(scope, query.trim());
-    setFiltered(res.all_nodes ?? []);
   };
 
   const handleAdd = async () => {
@@ -40,17 +57,23 @@ export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh 
     await api.addMemory({ scope, kind: "semantic", title: newTitle.trim() || "手动规则", text: newText.trim() });
     setNewTitle("");
     setNewText("");
-    setFiltered(null);
+    clearSearch();
     await onRefresh();
   };
 
   const handleForget = async (id: string) => {
-    await api.forgetMemory(id);
-    setFiltered((prev) => (prev ? prev.filter((n) => n.id !== id) : null));
-    await onRefresh();
+    const { impact } = await api.forgetMemory(id);
+    clearSearch();
+    setNotice(`已遗忘 ${impact?.memory_ids?.length ?? 1} 条记忆（含派生记忆），移除 ${impact?.feedback_count ?? 0} 条反馈与 ${impact?.eval_case_count ?? 0} 个评测样本。`);
+    try {
+      await onRefresh();
+    } catch {
+      setNotice((message) => `${message} 请重新打开记忆页刷新列表。`);
+    }
   };
 
-  const shown = filtered ?? nodes;
+  const shown = search ? search.all_nodes ?? [] : nodes;
+  const reviewNode = shown.find((node) => node.id === reviewID);
 
   return (
     <div className="stack">
@@ -65,7 +88,7 @@ export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh 
           </span>
         </div>
         <div className="row-left">
-          <select className="field-select" value={scope} onChange={(e) => setScope(e.target.value)}>
+          <select className="field-select" value={scope} onChange={(e) => { clearSearch(); setScope(e.target.value); }}>
             <option value="personal">个人空间</option>
             {projects.map((project) => <option key={project.id} value={project.scope}>{project.title}</option>)}
           </select>
@@ -74,17 +97,18 @@ export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh 
             style={{ flex: 1, minWidth: 220 }}
             placeholder="输入关键词"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => { clearSearch(); setQuery(e.target.value); }}
           />
           <button type="button" className="btn btn-primary" onClick={handleSearch}>
             范围检索
           </button>
-          {filtered !== null && (
-            <button type="button" className="btn" onClick={() => setFiltered(null)}>
+          {search !== null && (
+            <button type="button" className="btn" onClick={clearSearch}>
               显示全部
             </button>
           )}
         </div>
+        {searchError && <p className="alert danger" role="alert">{searchError}</p>}
       </section>
 
       <section className="card stack">
@@ -109,15 +133,19 @@ export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh 
         </div>
       </section>
 
+      {notice && <p className="alert" role="status">{notice}</p>}
+      {reviewNode && <MemoryReview key={reviewNode.id} node={reviewNode} reason={search?.reasons?.[reviewNode.id]}
+        matches={(search?.edges ?? []).filter((edge) => edge.from === reviewNode.id || edge.to === reviewNode.id)}
+        nodes={nodes} onClose={() => setReviewID("")} onForget={handleForget} />}
       <section className="card">
         <div className="row" style={{ marginBottom: 10 }}>
-          <h3>{filtered !== null ? `检索结果（仅 ${scope} 及个人范围）` : "全部记忆"}</h3>
+          <h3>{search !== null ? `检索结果（仅 ${scope} 及个人范围）` : "全部记忆"}</h3>
           {shown.length > VIRTUALIZE_MEMORY_THRESHOLD && (
             <span className="chip">已启用虚拟窗口（共 {shown.length} 条）</span>
           )}
         </div>
         {shown.length === 0 ? (
-          <div className="empty-state">{filtered ? "没有匹配的记忆。" : "还没有记忆。你可以在上方添加已确认的内容。"}</div>
+          <div className="empty-state">{search ? "没有匹配的记忆。" : "还没有记忆。你可以在上方添加已确认的内容。"}</div>
         ) : shown.length > VIRTUALIZE_MEMORY_THRESHOLD ? (
           <div>
             <div className="memory-virtual-header" aria-hidden="true">
@@ -148,8 +176,8 @@ export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh 
                   </div>
                   <div>{n.confirmed ? "已确认" : "推断待审"}</div>
                   <div>
-                    <button type="button" className="btn btn-danger" onClick={() => handleForget(n.id)}>
-                      忘掉这条
+                    <button type="button" className="btn" aria-label={`查看${n.title || n.id}的依据与遗忘范围`} onClick={() => setReviewID(n.id)}>
+                      依据与遗忘
                     </button>
                   </div>
                 </div>
@@ -182,8 +210,8 @@ export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh 
                   </td>
                   <td>{n.confirmed ? "已确认" : "推断待审"}</td>
                   <td>
-                    <button type="button" className="btn btn-danger" onClick={() => handleForget(n.id)}>
-                      忘掉这条
+                    <button type="button" className="btn" aria-label={`查看${n.title || n.id}的依据与遗忘范围`} onClick={() => setReviewID(n.id)}>
+                      依据与遗忘
                     </button>
                   </td>
                 </tr>

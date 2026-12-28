@@ -358,25 +358,38 @@ h3 {
   top: 344px;
   width: 212px;
 }
-.topbar:has(.voice-controls) {
-  top: 295px;
-}
 .voice-controls {
-  position: relative;
-  width: 288px;
-  min-height: 83px;
-  padding-bottom: 8px;
-  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 6px 0;
   color: var(--muted);
   font-size: 0.9em;
 }
 .voice-buttons {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
+.dictation-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dictation-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--danger-ink);
+}
 .voice-buttons button {
   min-height: 34px;
+  white-space: nowrap;
   padding: 0 8px;
   gap: 6px;
   border-radius: 6px;
@@ -388,7 +401,8 @@ h3 {
 .voice-hold {
   touch-action: none;
 }
-.voice-controls[data-phase="recording"] .voice-hold {
+.voice-controls[data-phase="recording"] .voice-hold,
+.voice-controls button[aria-pressed="true"] {
   color: var(--danger-ink);
   background: var(--danger-bg);
 }

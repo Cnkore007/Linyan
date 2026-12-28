@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { LocalLLMProbeResult, ModelSettings, ModelSettingsInput } from "../types/linyan";
+import { ModelComparisonView } from "./ModelComparisonView";
 import { boundedError } from "./PathField";
 
 const localEndpoints = { ollama: "http://127.0.0.1:11434", mlx: "http://127.0.0.1:8080" };
@@ -18,6 +19,8 @@ export function ModelSettingsView({ onSaved }: ModelSettingsViewProps) {
   const [key, setKey] = useState("");
   const [probe, setProbe] = useState<LocalLLMProbeResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const [comparing, setComparing] = useState(false);
+  const blocked = busy || comparing;
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
 
@@ -95,7 +98,11 @@ export function ModelSettingsView({ onSaved }: ModelSettingsViewProps) {
   const canReuseKey = !!settings?.external.key_configured && !endpointChanged;
   const externalValid = endpoint.trim().startsWith("https://") && !!model.trim() && costValid &&
     settings?.external.keychain_available && (!!key.trim() || canReuseKey);
-  const canSave = mode === "offline" || (mode === "local" ? localValid : externalValid);
+  const localChange = mode === "local" && settings?.mode === "local" && (
+    settings.local.runtime !== normalizedLocal.runtime || settings.local.model !== normalizedLocal.model ||
+    settings.local.endpoint.replace(/\/+$/, "") !== normalizedLocal.endpoint.replace(/\/+$/, "")
+  );
+  const canSave = mode === "offline" || (mode === "local" ? localValid && !localChange : externalValid);
 
   return (
     <section className="card stack">
@@ -104,10 +111,10 @@ export function ModelSettingsView({ onSaved }: ModelSettingsViewProps) {
         {settings && <p className="muted">当前模式 · {modeLabels[settings.mode]}</p>}
       </div>
       {settings ? (
-        <form className="stack" onSubmit={(event) => { event.preventDefault(); if (canSave) void save(); }}>
+        <form className="stack" onSubmit={(event) => { event.preventDefault(); if (canSave && !blocked) void save(); }}>
           <label className="stack settings-field muted">
             推理模式
-            <select className="field-select" disabled={busy} value={mode} onChange={(event) => {
+            <select className="field-select" disabled={blocked} value={mode} onChange={(event) => {
               setMode(event.target.value as ModelSettingsInput["mode"]);
               setProbe(null);
               setKey("");
@@ -124,7 +131,7 @@ export function ModelSettingsView({ onSaved }: ModelSettingsViewProps) {
               <div className="grid-3">
                 <label className="stack settings-field muted">
                   本机运行时
-                  <select className="field-select" disabled={busy} value={local.runtime} onChange={(event) => {
+                  <select className="field-select" disabled={blocked} value={local.runtime} onChange={(event) => {
                     const runtime = event.target.value as ModelSettingsInput["local"]["runtime"];
                     setLocal({ runtime, endpoint: localEndpoints[runtime], model: "" });
                     setProbe(null);
@@ -135,20 +142,20 @@ export function ModelSettingsView({ onSaved }: ModelSettingsViewProps) {
                 </label>
                 <label className="stack settings-field muted">
                   回环服务地址
-                  <input className="field-input" disabled={busy} value={local.endpoint} onChange={(event) => {
+                  <input className="field-input" disabled={blocked} value={local.endpoint} onChange={(event) => {
                     setLocal({ ...local, endpoint: event.target.value });
                     setProbe(null);
                   }} />
                 </label>
                 <label className="stack settings-field muted">
                   已安装的模型名称
-                  <input className="field-input" disabled={busy} value={local.model} onChange={(event) => {
+                  <input className="field-input" disabled={blocked} value={local.model} onChange={(event) => {
                     setLocal({ ...local, model: event.target.value });
                     setProbe(null);
                   }} />
                 </label>
               </div>
-              <div><button type="button" className="btn" disabled={busy || !normalizedLocal.endpoint} onClick={() => void testConnection()}>验证本机模型</button></div>
+              <div><button type="button" className="btn" disabled={blocked || !normalizedLocal.endpoint} onClick={() => void testConnection()}>验证本机模型</button></div>
               {probe && (
                 <div className={`alert ${probe.locality_verified && probe.status === "available" ? "" : "warn"}`} role="status">
                   {probe.locality_verified && probe.status === "available" ? "已连接本机运行时。" : "未验证本机运行时。"}
@@ -164,32 +171,37 @@ export function ModelSettingsView({ onSaved }: ModelSettingsViewProps) {
               <div className="grid-2">
                 <label className="stack settings-field muted">
                   服务地址（HTTPS）
-                  <input className="field-input" disabled={busy} value={endpoint} onChange={(event) => setEndpoint(event.target.value)} placeholder="https://api.example.com/v1" />
+                  <input className="field-input" disabled={blocked} value={endpoint} onChange={(event) => setEndpoint(event.target.value)} placeholder="https://api.example.com/v1" />
                 </label>
                 <label className="stack settings-field muted">
                   服务端模型名称
-                  <input className="field-input" disabled={busy} value={model} onChange={(event) => setModel(event.target.value)} />
+                  <input className="field-input" disabled={blocked} value={model} onChange={(event) => setModel(event.target.value)} />
                 </label>
                 <label className="stack settings-field muted">
                   单次调用预估费用（分）
-                  <input className="field-input" type="number" min="1" step="1" disabled={busy} value={cost} onChange={(event) => setCost(event.target.value)} />
+                  <input className="field-input" type="number" min="1" step="1" disabled={blocked} value={cost} onChange={(event) => setCost(event.target.value)} />
                 </label>
                 <label className="stack settings-field muted">
                   API 密钥（本机钥匙串）
-                  <input className="field-input" type="password" autoComplete="off" disabled={busy || !settings.external.keychain_available} value={key} onChange={(event) => setKey(event.target.value)} placeholder={canReuseKey ? "留空保留现有密钥" : "输入此服务的 API 密钥"} />
+                  <input className="field-input" type="password" autoComplete="off" disabled={blocked || !settings.external.keychain_available} value={key} onChange={(event) => setKey(event.target.value)} placeholder={canReuseKey ? "留空保留现有密钥" : "输入此服务的 API 密钥"} />
                 </label>
               </div>
               {!settings.external.keychain_available && <div className="alert warn" role="status">当前后台无法使用本机钥匙串。启用外部 API 需要可用的钥匙串。</div>}
               {settings.external.key_configured && (
-                <div><button type="button" className="btn" disabled={busy || !settings.external.keychain_available} onClick={() => void save(true)}>移除密钥并切换到离线</button></div>
+                <div><button type="button" className="btn" disabled={blocked || !settings.external.keychain_available} onClick={() => void save(true)}>移除密钥并切换到离线</button></div>
               )}
             </div>
           )}
-          <div><button className="btn btn-primary" disabled={busy || !canSave}>{busy ? "处理中…" : "保存模型设置"}</button></div>
+          {!localChange && <div><button className="btn btn-primary" disabled={blocked || !canSave}>{busy ? "处理中…" : "保存模型设置"}</button></div>}
         </form>
       ) : busy ? <div className="muted" role="status">正在读取模型设置…</div> : (
         <div><button type="button" className="btn" onClick={() => void load()}>重新读取模型设置</button></div>
       )}
+      {settings && ((localChange && localValid) || settings.rollback || !!settings.quality?.length || comparing) && (
+        <ModelComparisonView settings={settings} candidate={localChange && localValid ? normalizedLocal : null} busy={blocked}
+          onBusy={setComparing} onChanged={(next) => { applySettings(next); onSaved?.(next); }} />
+      )}
+      {comparing && <div role="status" className="muted">正在处理模型对照与切换…</div>}
       {message && <div className="alert" role="status">{message}</div>}
       {error && <div className="alert danger" role="alert">{error}</div>}
     </section>

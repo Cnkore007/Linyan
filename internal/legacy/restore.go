@@ -7,30 +7,37 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/learning"
 	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
 
 type snapshotContentsData struct {
-	persona       core.Persona
-	projects      []core.Project
-	policies      []core.Policy
-	policyHistory []policy.PolicyHistoryEntry
-	nodes         []core.MemoryNode
-	edges         []core.MemoryEdge
-	tombs         []core.MemoryTombstone
-	tasks         []core.Task
-	actions       []core.Action
-	artifacts     []core.Artifact
-	history       []artifactHistoryEntry
-	skills        []skills.Skill
-	evals         []store.EvalCaseRecord
+	persona           core.Persona
+	projects          []core.Project
+	policies          []core.Policy
+	policyHistory     []policy.PolicyHistoryEntry
+	nodes             []core.MemoryNode
+	edges             []core.MemoryEdge
+	tombs             []core.MemoryTombstone
+	tasks             []core.Task
+	actions           []core.Action
+	artifacts         []core.Artifact
+	history           []artifactHistoryEntry
+	comparisonReviews []comparisonReview
+	skills            []skills.Skill
+	skillHistory      []skills.Revision
+	routingFeedback   []learning.PortableFeedback
+	executionHistory  learning.ExecutionHistory
+	evolutionReplays  []archivedEvolutionReplay
+	evals             []store.EvalCaseRecord
 }
 
 // Decode every recognized entry before preview or merge. Previously, invalid
@@ -52,13 +59,23 @@ func decodeSnapshot(files map[string][]byte) (snapshotContentsData, error) {
 		{"workflows/receipts.json", &data.actions},
 		{"artifacts/index.json", &data.artifacts},
 		{"artifacts/history.json", &data.history},
+		{"weekly/comparison_reviews.json", &data.comparisonReviews},
 		{"skills/index.json", &data.skills},
+		{"skills/history.json", &data.skillHistory},
+		{"learning/routing_feedback.json", &data.routingFeedback},
+		{"learning/execution_history.json", &data.executionHistory},
+		{"learning/evolution_replays.json", &data.evolutionReplays},
 		{"evaluation/cases.json", &data.evals},
 	} {
 		if body, ok := files[entry.path]; ok {
 			if err := json.Unmarshal(body, entry.into); err != nil {
 				return snapshotContentsData{}, fmt.Errorf("%w: invalid data in %s: %v", ErrIntegrityMismatch, entry.path, err)
 			}
+		}
+	}
+	for _, tomb := range data.tombs {
+		if tomb.Scope == "" || tomb.NodeID == "" {
+			return snapshotContentsData{}, fmt.Errorf("%w: memory deletion requires a scope and identifier", ErrIntegrityMismatch)
 		}
 	}
 	seen := make(map[protectedRow]bool)
@@ -70,6 +87,21 @@ func decodeSnapshot(files map[string][]byte) (snapshotContentsData, error) {
 	}
 	if err := validateArtifactHistory(data.artifacts, data.history); err != nil {
 		return snapshotContentsData{}, err
+	}
+	if err := validateComparisonReviews(data.comparisonReviews, data.artifacts, data.tasks); err != nil {
+		return snapshotContentsData{}, fmt.Errorf("%w: %v", ErrIntegrityMismatch, err)
+	}
+	if err := validateEvolutionReplays(data.evolutionReplays, data.tasks); err != nil {
+		return snapshotContentsData{}, err
+	}
+	_, hasSkillHistory := files["skills/history.json"]
+	history, err := validateSkillHistory(data.skills, data.skillHistory, hasSkillHistory)
+	if err != nil {
+		return snapshotContentsData{}, err
+	}
+	data.skillHistory = history
+	if err := learning.ValidateRoutingFeedback(data.routingFeedback); err != nil {
+		return snapshotContentsData{}, fmt.Errorf("%w: %v", ErrIntegrityMismatch, err)
 	}
 	return data, nil
 }
@@ -86,10 +118,12 @@ func Inspect(ctx context.Context, archivePath, passphrase string, target *store.
 	}
 	rep := InspectReport{
 		Format: m.Format, FormatVersion: m.FormatVersion, SnapshotID: m.SnapshotID,
-		CreatedAt: m.CreatedAt, SourcePlatform: m.SourcePlatform, Encrypted: m.Encrypted,
+		CreatedAt: m.CreatedAt, Files: m.Files, SourcePlatform: m.SourcePlatform, Encrypted: m.Encrypted,
 		NodeCount: len(data.nodes), EdgeCount: len(data.edges), TombstoneCount: len(data.tombs),
-		SkillCount: len(data.skills), TaskCount: len(data.tasks), ReceiptCount: len(data.actions),
+		SkillCount: len(data.skills), SkillVersionCount: len(data.skillHistory), FeedbackCount: len(data.routingFeedback) + len(data.executionHistory.Events), TaskCount: len(data.tasks), ReceiptCount: len(data.actions),
 		AttachmentCount: len(m.Attachments), ArtifactCount: len(data.artifacts), EvalCaseCount: len(data.evals),
+		ExcludedAttachmentCount: m.ExcludedAttachmentCount, ModelInventory: m.ModelInventory,
+		EvolutionReplayCount: len(data.evolutionReplays),
 		ArtifactVersionCount: len(data.history), PolicyHistoryCount: len(data.policyHistory),
 		ReauthItems: []string{"请重新确认外部服务授权、设备能力和本机来源", "请复核恢复的脚本与插件", "请复核恢复后暂停的任务与计划"},
 	}
@@ -112,15 +146,16 @@ func Inspect(ctx context.Context, archivePath, passphrase string, target *store.
 	if err != nil {
 		return InspectReport{}, err
 	}
-	if rep.AlreadyImported {
-		return rep, nil
+	rep.SkillConflicts, err = listSkillConflicts(ctx, target, data)
+	if err != nil {
+		return InspectReport{}, err
 	}
 	for _, n := range data.nodes {
 		existing, err := target.GetMemoryNode(ctx, n.ID)
 		if err != nil {
 			return InspectReport{}, err
 		}
-		if existing != nil && (existing.Text != n.Text || existing.Scope != n.Scope) {
+		if existing != nil && memoryContentDigest(*existing) != memoryContentDigest(n) {
 			rep.Conflicts = append(rep.Conflicts, fmt.Sprintf("记忆冲突：%s", n.ID))
 		}
 	}
@@ -131,6 +166,15 @@ func Inspect(ctx context.Context, archivePath, passphrase string, target *store.
 		}
 		if existing != nil && existing.Scope == tomb.Scope {
 			rep.Conflicts = append(rep.Conflicts, fmt.Sprintf("删除记录将移除本机记忆：%s", tomb.NodeID))
+		}
+	}
+	for _, record := range data.evolutionReplays {
+		_, differs, err := evolutionReplayConflict(ctx, target, record)
+		if err != nil {
+			return InspectReport{}, err
+		}
+		if differs {
+			rep.Conflicts = append(rep.Conflicts, fmt.Sprintf("周报复盘冲突：%s", record.Replay.ID))
 		}
 	}
 	for _, record := range data.protectedRows() {
@@ -181,6 +225,9 @@ func Restore(ctx context.Context, target *store.Store, archivePath string, opts 
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	if opts.ExpectedSnapshotID != "" && opts.ExpectedSnapshotID != m.SnapshotID {
+		return RestoreResult{}, ErrSnapshotChanged
+	}
 	data, err := decodeSnapshot(files)
 	if err != nil {
 		return RestoreResult{}, err
@@ -188,7 +235,7 @@ func Restore(ctx context.Context, target *store.Store, archivePath string, opts 
 	var result RestoreResult
 	err = target.Transaction(ctx, func(tx *store.Store) error {
 		var err error
-		result, err = restoreSnapshot(ctx, tx, file, info.Size(), m, data, opts)
+		result, err = restoreSnapshot(ctx, tx, file, info.Size(), m, data, opts.Passphrase)
 		return err
 	})
 	if err != nil {
@@ -230,9 +277,6 @@ func (data snapshotContentsData) protectedRows() []protectedRow {
 	for _, a := range data.artifacts {
 		rows = append(rows, protectedRow{"artifacts", a.ID})
 	}
-	for _, sk := range data.skills {
-		rows = append(rows, protectedRow{"skill_versions", sk.ID})
-	}
 	for _, e := range data.evals {
 		rows = append(rows, protectedRow{"eval_cases", e.ID})
 	}
@@ -241,6 +285,9 @@ func (data snapshotContentsData) protectedRows() []protectedRow {
 
 func (data snapshotContentsData) recordIDs() []protectedRow {
 	rows := data.protectedRows()
+	for _, sk := range data.skills {
+		rows = append(rows, protectedRow{"skill_versions", sk.ID})
+	}
 	for _, n := range data.nodes {
 		rows = append(rows, protectedRow{"memory_nodes", n.ID})
 	}
@@ -248,12 +295,12 @@ func (data snapshotContentsData) recordIDs() []protectedRow {
 		rows = append(rows, protectedRow{"memory_edges", e.ID})
 	}
 	for _, tomb := range data.tombs {
-		rows = append(rows, protectedRow{"memory_tombstones", tomb.NodeID})
+		rows = append(rows, protectedRow{"memory_tombstones", tomb.Scope + "\x00" + tomb.NodeID})
 	}
 	return rows
 }
 
-func restoreSnapshot(ctx context.Context, target *store.Store, file *os.File, size int64, m Manifest, data snapshotContentsData, opts RestoreOptions) (RestoreResult, error) {
+func restoreSnapshot(ctx context.Context, target *store.Store, file *os.File, size int64, m Manifest, data snapshotContentsData, passphrase string) (RestoreResult, error) {
 	res := RestoreResult{SnapshotID: m.SnapshotID}
 	has, err := target.HasLegacySnapshot(ctx, m.SnapshotID)
 	if err != nil {
@@ -270,7 +317,7 @@ func restoreSnapshot(ctx context.Context, target *store.Store, file *os.File, si
 		}
 		// Reverify the complete stream while writing attachment chunks inside
 		// the same transaction as the snapshot marker and all other records.
-		second, _, err := verifyArchiveFile(ctx, file, size, opts.Passphrase, func(_ Manifest, a store.LegacyAttachment, input io.Reader) error {
+		second, _, err := verifyArchiveFile(ctx, file, size, passphrase, func(_ Manifest, a store.LegacyAttachment, input io.Reader) error {
 			_, inserted, err := target.PutLegacyAttachment(ctx, a, input)
 			if inserted {
 				res.RestoredAttachments++
@@ -325,12 +372,11 @@ func restoreSnapshot(ctx context.Context, target *store.Store, file *os.File, si
 		}
 	}
 
-	for _, tomb := range data.tombs {
-		if err := target.ApplyMemoryTombstone(ctx, tomb); err != nil {
-			return res, err
-		}
+	blockedMemories, err := mergeMemoryDeletions(ctx, target, data)
+	if err != nil {
+		return res, err
 	}
-	nodeIDs, err := mergeMemoryNodes(ctx, target, m.SnapshotID, data.nodes, opts, &res)
+	nodeIDs, err := mergeMemoryNodes(ctx, target, data.nodes, blockedMemories, &res)
 	if err != nil {
 		return res, err
 	}
@@ -340,7 +386,7 @@ func restoreSnapshot(ctx context.Context, target *store.Store, file *os.File, si
 			continue
 		}
 		if from != e.FromID || to != e.ToID {
-			e.ID += "-from-" + m.SnapshotID
+			e.ID += "-branch-" + from + "-" + to
 		}
 		e.FromID, e.ToID = from, to
 		exists, err := (protectedRow{"memory_edges", e.ID}).exists(ctx, target)
@@ -424,21 +470,32 @@ func restoreSnapshot(ctx context.Context, target *store.Store, file *os.File, si
 	if err := writeArtifactHistory(ctx, target, data.history, restoredArtifacts); err != nil {
 		return res, err
 	}
+	if err := importComparisonReviews(ctx, target, data.comparisonReviews, restoredArtifacts); err != nil {
+		return res, err
+	}
 	reg := skills.NewRegistry(target, nil)
-	for _, sk := range data.skills {
-		if protected[protectedRow{"skill_versions", sk.ID}] {
-			continue
-		}
-		sk.SourcePath = ""
-		sk.Enabled = false
-		sk.ScriptsDisabled = true
-		if err := reg.Upsert(ctx, sk); err != nil {
-			return res, err
-		}
-		res.RestoredSkills++
+	res.RestoredSkillVersions, res.RestoredSkills, err = reg.ImportVersions(ctx, data.skillHistory, data.skills)
+	if err != nil {
+		return res, err
+	}
+	res.RestoredFeedback, err = learning.ImportRoutingFeedback(ctx, target, data.routingFeedback, nodeIDs)
+	if err != nil {
+		return res, err
 	}
 	for _, c := range data.evals {
 		if protected[protectedRow{"eval_cases", c.ID}] {
+			continue
+		}
+		available := true
+		for i, source := range c.SourceMemoryIDs {
+			if mapped := nodeIDs[source]; mapped != "" {
+				c.SourceMemoryIDs[i] = mapped
+			} else {
+				available = false
+				break
+			}
+		}
+		if !available {
 			continue
 		}
 		if err := target.UpsertEvalCase(ctx, c); err != nil {
@@ -447,48 +504,59 @@ func restoreSnapshot(ctx context.Context, target *store.Store, file *os.File, si
 		res.RestoredEvals++
 	}
 
-	total := res.RestoredNodes + res.RestoredEdges + res.RestoredTasks + res.RestoredSkills + res.RestoredArts + res.RestoredEvals + res.RestoredAttachments
+	if err := learning.ImportExecutionHistory(ctx, target, data.executionHistory); err != nil {
+		return res, err
+	}
+	if err := importEvolutionReplays(ctx, target, data.evolutionReplays, taskScopes, &res); err != nil {
+		return res, err
+	}
+	total := res.RestoredEvolutionReplays + res.RestoredNodes + res.RestoredEdges + res.RestoredTasks + res.RestoredSkillVersions + res.RestoredArts + res.RestoredEvals + res.RestoredAttachments + res.RestoredFeedback
 	return res, target.RecordLegacySnapshot(ctx, m.SnapshotID, m.SourcePlatform, total)
 }
 
-func mergeMemoryNodes(ctx context.Context, target *store.Store, snapshotID string, nodes []core.MemoryNode, opts RestoreOptions, res *RestoreResult) (map[string]string, error) {
+func mergeMemoryNodes(ctx context.Context, target *store.Store, nodes []core.MemoryNode, blocked map[string]bool, res *RestoreResult) (map[string]string, error) {
 	mapped := make(map[string]string, len(nodes))
+	updated := make(map[string]bool)
 	for _, n := range nodes {
-		forgotten, err := target.IsTombstoned(ctx, n.ID)
-		if err != nil {
-			return nil, err
-		}
-		sourceID, _ := n.Metadata["correction_episode_id"].(string)
-		if sourceID != "" {
-			forgottenSource, err := target.IsTombstoned(ctx, sourceID)
-			if err != nil {
-				return nil, err
-			}
-			forgotten = forgotten || forgottenSource
-		}
-		if forgotten && !opts.AllowResurrectForgotten {
+		original := n.ID
+		if blocked[n.Scope+"\x00"+original] {
 			res.SkippedTomb++
 			continue
 		}
-		existing, err := target.GetMemoryNode(ctx, n.ID)
+		existing, err := target.GetMemoryNode(ctx, original)
 		if err != nil {
 			return nil, err
 		}
-		original := n.ID
 		if existing != nil {
-			sameScope := existing.Scope == n.Scope
-			tracked := sameScope && existing.Confirmed && n.Confirmed && (n.Result == "confirmed_rule" || n.Title == "已确认规则" || n.Title == "用户确认规则")
-			if sameScope && (existing.Text == n.Text || tracked) && existing.Version >= n.Version {
-				mapped[original] = n.ID
+			sameContent := memoryContentDigest(*existing) == memoryContentDigest(n)
+			if sameContent && existing.Version >= n.Version {
+				mapped[original] = original
 				continue
 			}
-			if !sameScope || (opts.PreserveConflicts && existing.Text != n.Text && !tracked) {
-				n.ID += "-from-" + snapshotID
-				if collision, err := target.GetMemoryNode(ctx, n.ID); err != nil {
-					return nil, err
-				} else if collision != nil {
-					return nil, fmt.Errorf("%w: conflicting restored memory identifier %s", ErrIntegrityMismatch, n.ID)
+			if !sameContent {
+				n.ID = memoryBranchID(n)
+				if blocked[n.Scope+"\x00"+n.ID] {
+					res.SkippedTomb++
+					continue
 				}
+				branch, err := target.GetMemoryNode(ctx, n.ID)
+				if err != nil {
+					return nil, err
+				}
+				if branch != nil {
+					if branch.Scope != n.Scope || branch.Text != n.Text || branch.Metadata["legacy_branch_of"] != original {
+						return nil, fmt.Errorf("%w: conflicting memory identifier %s", ErrIntegrityMismatch, n.ID)
+					}
+					mapped[original] = n.ID
+					continue
+				}
+				n.Metadata = maps.Clone(n.Metadata)
+				if n.Metadata == nil {
+					n.Metadata = make(map[string]any)
+				}
+				n.Metadata["legacy_branch_of"] = original
+				// Keep a visible copy for conflict review without activating conflicting rules or facts.
+				n.Confirmed = false
 				res.ConflictsKept = append(res.ConflictsKept, n.ID)
 			}
 		}
@@ -496,7 +564,8 @@ func mergeMemoryNodes(ctx context.Context, target *store.Store, snapshotID strin
 			return nil, err
 		}
 		mapped[original] = n.ID
+		updated[n.ID] = true
 		res.RestoredNodes++
 	}
-	return mapped, nil
+	return mapped, remapMemorySources(ctx, target, nodes, mapped, updated)
 }

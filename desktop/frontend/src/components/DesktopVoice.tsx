@@ -1,10 +1,14 @@
 import { Mic, Square } from "lucide-static";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { Artifact, Evidence, Run, Task } from "../types/linyan";
 
 interface VoiceStatus {
   supported: boolean;
   ready: boolean;
   feedbackReady?: boolean;
+  continuousReady?: boolean;
+  continuousMessage?: string;
+  microphoneState?: "available" | "permission_required" | "permission_denied" | "device_missing";
   state: string;
   message?: string;
 }
@@ -16,17 +20,57 @@ interface NativeVoice {
   CancelVoiceCapture(session: string): Promise<void>;
   StopVoicePlayback(): Promise<void>;
   SpeakVoiceFeedback(state: "capture_stopped"): Promise<void>;
+  StartContinuousVoice?(session: string, taskId: string, taskRevision: number): Promise<void>;
+  NextContinuousVoiceEvent?(session: string): Promise<ContinuousVoiceEvent>;
+  SpeakVerifiedVoice?(session: string, taskId: string, taskRevision: number, artifactId: string, artifactVersion: number, contentSHA256: string): Promise<void>;
+  CancelVerifiedVoice?(session: string): Promise<void>;
+}
+
+type ContinuousVoiceEvent =
+  | { kind: "idle" }
+  | { kind: "speech_started" }
+  | { kind: "segment"; text?: string }
+  | { kind: "ended"; message?: string };
+
+interface VoiceTask {
+  id: string;
+  revision: number;
+  refreshAfterPause?: () => Promise<void>;
+}
+
+interface VerifiedVoiceTarget {
+  key: string;
+  taskId: string;
+  taskRevision: number;
+  artifactId: string;
+  artifactVersion: number;
+  contentSHA256: string;
 }
 
 interface Capture {
   id: string;
   input: string;
-  phase: "starting" | "recording" | "transcribing";
+  phase: "starting" | "recording" | "transcribing" | "listening" | "segmenting";
+  continuous?: boolean;
 }
 
 interface VoiceDraft {
   context: string;
   text: string;
+  continuous?: boolean;
+}
+
+type VoiceInputMode = "toggle" | "hold";
+const voiceInputModeKey = "linyan.voice.input-mode";
+const dictationShortcut = "Control+Shift+9 Meta+Shift+9";
+
+function microphoneMessage(status?: VoiceStatus) {
+  switch (status?.microphoneState) {
+    case "device_missing": return "未找到麦克风";
+    case "permission_denied": return "请在系统设置中开启麦克风权限";
+    case "permission_required": return "首次收音需确认麦克风权限";
+    default: return "";
+  }
 }
 
 function nativeVoice() {
@@ -42,12 +86,26 @@ function isHoldKey(key: string) {
   return key === " " || key === "Enter";
 }
 
-export function useDesktopVoice(context: string, onInterrupt?: () => Promise<void>) {
+function voiceSessionId() {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16).padStart(8, "0")).join("");
+}
+
+export function useDesktopVoice(context: string, onInterrupt?: () => Promise<void>, task?: VoiceTask) {
   const native = nativeVoice();
   const capture = useRef<Capture | null>(null);
   const interaction = useRef(0);
   const playback = useRef(0);
   const speaking = useRef(false);
+  const verifiedSpeaking = useRef<{ key: string; session: string } | null>(null);
+  const stoppingPlayback = useRef<Promise<void> | null>(null);
+  const [verifiedPlaying, setVerifiedPlaying] = useState<string | null>(null);
+  const [continuous, setContinuous] = useState(false);
+  const [inputMode, setInputMode] = useState<VoiceInputMode>(() =>
+    localStorage.getItem(voiceInputModeKey) === "hold" ? "hold" : "toggle");
+  function saveInputMode(mode: VoiceInputMode) {
+    localStorage.setItem(voiceInputModeKey, mode);
+    setInputMode(mode);
+  }
   const [status, setStatus] = useState<VoiceStatus>();
   const [phase, setPhase] = useState<Capture["phase"] | "idle">("idle");
   const [draftValue, setDraft] = useState<VoiceDraft | null>(null);
@@ -58,19 +116,22 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
 
   useEffect(() => {
     if (!native) return;
-    let current = true;
+    let statusRequest = 0;
     const refresh = () => {
+      const request = ++statusRequest;
       void native.GetVoiceStatus().then((next) => {
-        if (current) setStatus(next);
+        if (request === statusRequest) setStatus(next);
       }, () => {
-        if (current) setStatus({ supported: false, ready: false, state: "unavailable", message: "无法连接本机语音服务。" });
+        if (request === statusRequest) setStatus({ supported: false, ready: false, state: "unavailable", message: "无法连接本机语音服务。" });
       });
     };
     refresh();
     window.addEventListener("focus", refresh);
+    window.addEventListener("linyan:voice-inactive", refresh);
     return () => {
-      current = false;
+      statusRequest++;
       window.removeEventListener("focus", refresh);
+      window.removeEventListener("linyan:voice-inactive", refresh);
     };
   }, [native]);
 
@@ -79,16 +140,34 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
     if (!current || !native) return;
     capture.current = null;
     setPhase("idle");
-    if (showNotice) setNotice("收音已取消");
+    setContinuous(false);
+    if (current.continuous) setInterruptState((state) => state === "pausing" ? "failed" : state);
+    if (showNotice) setNotice(current.continuous ? "持续收音已关闭" : "收音已取消");
     void native.CancelVoiceCapture(current.id).catch(() => {});
   }, [native]);
 
-  const silence = useCallback(() => {
+  const clearPlayback = useCallback(() => {
     playback.current++;
-    if (!speaking.current || !native) return;
     speaking.current = false;
-    void native.StopVoicePlayback().catch(() => {});
-  }, [native]);
+    verifiedSpeaking.current = null;
+    setVerifiedPlaying(null);
+  }, []);
+
+  const silence = useCallback((force = false) => {
+    const wasSpeaking = speaking.current;
+    const verified = verifiedSpeaking.current;
+    clearPlayback();
+    if (!native || (!wasSpeaking && !force)) return;
+    const cancelled = verified && native.CancelVerifiedVoice?.(verified.session);
+    const stopped = force || !cancelled ? native.StopVoicePlayback() : undefined;
+    const stopping = Promise.all([cancelled, stopped]).then(() => undefined);
+    stoppingPlayback.current = stopping;
+    const release = () => {
+      if (stoppingPlayback.current === stopping) stoppingPlayback.current = null;
+    };
+    void stopping.then(release, release);
+    return stopping;
+  }, [clearPlayback, native]);
 
   const resetAudio = useCallback(() => {
     cancel(false);
@@ -103,7 +182,7 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
       void native.GetVoiceStatus().then((next) => {
         if (!current || capture.current !== current || current.phase !== "recording" || next.state === "recording") return;
         cancel(false);
-        setNotice("收音已停止，请重新按住说话");
+        setNotice("收音已停止，请重新开启听写");
       }, () => {});
     }, 1000);
     return () => window.clearInterval(timer);
@@ -118,25 +197,32 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
       if (document.hidden) cancelCapture();
     };
     const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || !capture.current) return;
+      if (event.key !== "Escape" || (!capture.current && !speaking.current)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      cancel();
+      cancelCapture();
     };
     window.addEventListener("blur", cancelCapture);
     window.addEventListener("linyan:voice-inactive", cancelCapture);
+    const runtime = (window as Window & { runtime?: {
+      EventsOnMultiple?: (event: string, callback: () => void, maxCallbacks: number) => () => void;
+    } }).runtime;
+    const unsubscribe = runtime?.EventsOnMultiple?.("linyan:voice-inactive", () => {
+      window.dispatchEvent(new Event("linyan:voice-inactive"));
+    }, -1);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("keydown", onEscape, true);
     return () => {
       window.removeEventListener("blur", cancelCapture);
       window.removeEventListener("linyan:voice-inactive", cancelCapture);
+      unsubscribe?.();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("keydown", onEscape, true);
       resetAudio();
     };
   }, [cancel, resetAudio, silence]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     resetAudio();
     setDraft(null);
     setNotice("");
@@ -156,12 +242,10 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
   }
 
   async function start(input: string) {
-    if (!native || !status?.supported || capture.current || draft) return;
-    const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16).padStart(8, "0")).join("");
-    const current: Capture = { id, input, phase: "starting" };
+    if (!native || !status?.supported || !status.ready || capture.current || draft) return;
+    const current: Capture = { id: voiceSessionId(), input, phase: "starting" };
     capture.current = current;
-    playback.current++;
-    speaking.current = false;
+    silence();
     setNotice("");
     setFailure("");
     setPhase("starting");
@@ -182,7 +266,7 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
 
   async function finish(input: string) {
     const current = capture.current;
-    if (!native || !current || current.input !== input) return;
+    if (!native || !current || current.continuous || current.input !== input) return;
     if (current.phase === "starting") {
       cancel();
       return;
@@ -195,8 +279,8 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
       if (capture.current !== current) return;
       if (text) {
         setDraft({ context, text });
-        setNotice("请核对转写");
-        if (status?.feedbackReady) {
+        setNotice("");
+        if (status?.feedbackReady && !stoppingPlayback.current) {
           const version = ++playback.current;
           speaking.current = true;
           void native.SpeakVoiceFeedback("capture_stopped").catch(() => {}).finally(() => {
@@ -216,13 +300,18 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
     }
   }
 
+  async function toggleDictation() {
+    const current = capture.current;
+    if (!current) await start("toggle");
+    else if (current.input === "toggle") await finish("toggle");
+  }
+
   async function stop() {
     cancel(false);
     setFailure("");
     setNotice("");
-    const version = ++playback.current;
-    speaking.current = false;
-    const stopping = native?.StopVoicePlayback();
+    const stopping = silence(true);
+    const version = playback.current;
     interrupt();
     if (!stopping) return;
     try {
@@ -235,38 +324,163 @@ export function useDesktopVoice(context: string, onInterrupt?: () => Promise<voi
 
   function cancelHold(input?: string) {
     const current = capture.current;
-    if (current && current.phase !== "transcribing" && (!input || current.input === input)) cancel();
+    if (current && !current.continuous && current.phase !== "transcribing" && (!input || current.input === input)) cancel();
   }
 
-  const updateDraft = (text: string) => setDraft({ context, text });
+  const continuousReady = Boolean(status?.continuousReady && native?.StartContinuousVoice && native.NextContinuousVoiceEvent);
+
+  async function toggleContinuous() {
+    if (capture.current?.continuous) {
+      cancel();
+      return;
+    }
+    if (!continuousReady || !native?.StartContinuousVoice || !native.NextContinuousVoiceEvent || capture.current || draft) return;
+    const current: Capture = { id: voiceSessionId(), input: "continuous", phase: "starting", continuous: true };
+    capture.current = current;
+    silence();
+    setContinuous(true);
+    setNotice("");
+    setFailure("");
+    setPhase("starting");
+    try {
+      await native.StartContinuousVoice(current.id, task?.id ?? "", task?.revision ?? 0);
+      if (capture.current !== current) return;
+      current.phase = "listening";
+      setPhase(current.phase);
+      let pendingOnsets = 0;
+      while (capture.current === current) {
+        const event = await native.NextContinuousVoiceEvent(current.id);
+        if (capture.current !== current) return;
+        if (event.kind === "idle") continue;
+        if (event.kind === "ended") {
+          setNotice(event.message ? voiceError(event.message, "持续收音已关闭") : "持续收音已关闭");
+          return;
+        }
+        if (event.kind === "speech_started") {
+          pendingOnsets++;
+          silence();
+          current.phase = "segmenting";
+          setPhase(current.phase);
+          if (task?.refreshAfterPause) setInterruptState("pausing");
+          continue;
+        }
+        pendingOnsets = Math.max(0, pendingOnsets - 1);
+        if (task?.refreshAfterPause) {
+          await task.refreshAfterPause();
+          if (capture.current !== current) return;
+          setInterruptState(pendingOnsets ? "pausing" : "paused");
+        }
+        const text = event.text?.trim();
+        if (text) {
+          setDraft((previous) => ({ context, continuous: true, text: previous?.context === context && previous.text ? `${previous.text}\n${text}` : text }));
+        }
+        current.phase = pendingOnsets ? "segmenting" : "listening";
+        setPhase(current.phase);
+      }
+    } catch (cause) {
+      if (capture.current === current) setFailure(voiceError(cause, "持续收音已停止。"));
+    } finally {
+      if (capture.current === current) cancel(false);
+    }
+  }
+
+  const stopVerified = useCallback((key: string) => {
+    if (verifiedSpeaking.current?.key === key) silence();
+  }, [silence]);
+
+  const canSpeakVerified = Boolean(status?.feedbackReady && native?.SpeakVerifiedVoice && native.CancelVerifiedVoice);
+
+  async function speakVerified(target: VerifiedVoiceTarget) {
+    if (!canSpeakVerified || !native?.SpeakVerifiedVoice || speaking.current || stoppingPlayback.current ||
+      (capture.current && capture.current.phase !== "listening")) return;
+    const version = ++playback.current;
+    const session = voiceSessionId();
+    speaking.current = true;
+    verifiedSpeaking.current = { key: target.key, session };
+    setVerifiedPlaying(target.key);
+    setNotice("");
+    setFailure("");
+    try {
+      await native.SpeakVerifiedVoice(session, target.taskId, target.taskRevision, target.artifactId, target.artifactVersion, target.contentSHA256);
+    } catch {
+      if (version === playback.current) setFailure("无法播放当前已核验内容，请查看原文。");
+    } finally {
+      if (version === playback.current) clearPlayback();
+    }
+  }
+
+  const updateDraft = (text: string) => setDraft((current) => current?.context === context ? { ...current, text } : current);
   const clearDraft = () => {
+    if (capture.current?.continuous) cancel(false);
     setDraft(null);
     setNotice("");
   };
-  return { status, phase, draft, updateDraft, clearDraft, notice, failure, interruptState, start, finish, cancelHold, stop };
+  return {
+    status, phase, continuous, continuousReady, toggleContinuous, draft, updateDraft, clearDraft, notice, failure, interruptState,
+    inputMode, saveInputMode, toggleDictation, cancel,
+    start, finish, cancelHold, stop, speakVerified, stopVerified, canSpeakVerified, verifiedPlaying,
+  };
 }
 
 export type DesktopVoiceState = ReturnType<typeof useDesktopVoice>;
 
-export function VoiceControls({ voice, canInterrupt = false, disabled = false, taskPaused = true }: {
+export function VoiceControls({ voice, canInterrupt = false, disabled = false, taskPaused = true, onDictation }: {
   voice: DesktopVoiceState;
   canInterrupt?: boolean;
   disabled?: boolean;
   taskPaused?: boolean;
+  onDictation?: (text: string) => void;
 }) {
-  const { status, phase, draft, notice, failure, interruptState, start, finish, cancelHold, stop } = voice;
+  const { status, phase, continuous, continuousReady, toggleContinuous, draft, notice, failure, interruptState, start, finish, cancelHold, stop, verifiedPlaying } = voice;
   const supported = Boolean(status?.supported);
+  const { inputMode, toggleDictation, clearDraft, cancel } = voice;
+  const hold = inputMode === "hold";
+  const micStatus = microphoneMessage(status);
+  const micDisabled = !supported || !status?.ready || disabled || continuous || Boolean(draft) || phase === "transcribing";
+  const micActive = !continuous && (phase === "starting" || phase === "recording");
   const statusText = phase === "starting" ? "正在打开麦克风"
-    : phase === "recording" ? "正在收音 · 松手结束"
+    : phase === "recording" ? (hold ? "正在收音 · 松手结束" : "正在收音 · 再按一次结束")
     : phase === "transcribing" ? "本机转写中"
-    : failure || notice || (status?.ready ? "麦克风已关闭" : status?.message) || "麦克风已关闭";
+    : phase === "listening" ? "持续收音中"
+    : phase === "segmenting" ? "检测到说话 · 本机转写"
+    : verifiedPlaying ? "正在播报已核验内容"
+    : failure || notice || (status?.ready ? micStatus : status?.message);
+  const inserted = useRef<VoiceDraft | null>(null);
+
+  useLayoutEffect(() => {
+    if (!onDictation || !draft || draft.continuous || inserted.current === draft || disabled ||
+      interruptState === "pausing" || interruptState === "failed") return;
+    inserted.current = draft;
+    onDictation(draft.text);
+    clearDraft();
+  }, [onDictation, draft, disabled, interruptState, clearDraft]);
+
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (micDisabled || event.defaultPrevented || event.isComposing || event.altKey || !event.shiftKey ||
+        (!event.metaKey && !event.ctrlKey) || event.code !== "Digit9") return;
+      event.preventDefault();
+      if (event.repeat) return;
+      if (hold) void start("shortcut");
+      else void toggleDictation();
+    }
+    function release(event: KeyboardEvent) {
+      if (hold && event.code === "Digit9") void finish("shortcut");
+    }
+    window.addEventListener("keydown", shortcut);
+    window.addEventListener("keyup", release);
+    return () => {
+      window.removeEventListener("keydown", shortcut);
+      window.removeEventListener("keyup", release);
+    };
+  }, [micDisabled, hold, start, finish, toggleDictation]);
 
   useEffect(() => {
     const orb = document.getElementById("orb");
-    if (!orb || phase === "idle") return;
-    orb.dataset.voice = phase;
+    if (!orb || (phase === "idle" && !verifiedPlaying)) return;
+    orb.dataset.voice = phase === "listening" || phase === "segmenting" ? "recording" : phase === "idle" ? "speaking" : phase;
     return () => { delete orb.dataset.voice; };
-  }, [phase]);
+  }, [phase, verifiedPlaying]);
 
   if (!status && !canInterrupt && interruptState === "idle") return null;
   return (
@@ -276,11 +490,14 @@ export function VoiceControls({ voice, canInterrupt = false, disabled = false, t
           <button
             type="button"
             className="voice-hold"
-            disabled={!supported || disabled || Boolean(draft) || phase === "transcribing"}
-            aria-describedby="voice-status"
-            aria-keyshortcuts="Space Enter"
+            disabled={micDisabled}
+            aria-describedby={statusText ? "voice-status" : undefined}
+            aria-keyshortcuts={dictationShortcut}
+            aria-pressed={micActive}
+            title="⌘ 或 Ctrl + Shift + 9"
+            onClick={hold ? undefined : () => { void toggleDictation(); }}
             onPointerDown={(event) => {
-              if (event.button !== 0 || event.isPrimary === false) return;
+              if (!hold || event.button !== 0 || event.isPrimary === false) return;
               event.currentTarget.setPointerCapture?.(event.pointerId);
               void start(`pointer:${event.pointerId}`);
             }}
@@ -288,29 +505,50 @@ export function VoiceControls({ voice, canInterrupt = false, disabled = false, t
             onPointerCancel={(event) => cancelHold(`pointer:${event.pointerId}`)}
             onLostPointerCapture={(event) => cancelHold(`pointer:${event.pointerId}`)}
             onKeyDown={(event) => {
-              if (!isHoldKey(event.key)) return;
+              if (!hold || !isHoldKey(event.key)) return;
               event.preventDefault();
               if (!event.repeat) void start(`key:${event.key}`);
             }}
             onKeyUp={(event) => {
-              if (!isHoldKey(event.key)) return;
+              if (!hold || !isHoldKey(event.key)) return;
               event.preventDefault();
               void finish(`key:${event.key}`);
             }}
-            onBlur={() => cancelHold()}
+            onBlur={() => { if (hold) cancelHold(); }}
           >
             <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: Mic }} />
-            按住说话
+            {hold ? "按住说话" : micActive ? "结束听写" : "开始听写"}
           </button>
         )}
-        {(supported || canInterrupt) && (
+        {!continuous && (micActive || phase === "transcribing") && (
+          <button type="button" onClick={() => cancel()}>取消听写</button>
+        )}
+        {supported && (status?.continuousMessage || continuousReady || continuous) && (
+          <button
+            type="button"
+            disabled={!continuous && (!continuousReady || disabled || Boolean(draft) || phase !== "idle")}
+            title={!continuousReady ? status?.continuousMessage : undefined}
+            aria-describedby={!continuousReady ? "continuous-voice-status" : statusText ? "voice-status" : undefined}
+            aria-pressed={continuous}
+            onClick={() => { void toggleContinuous(); }}
+          >
+            {continuous ? "关闭持续收音" : "开启持续对话"}
+          </button>
+        )}
+        {(canInterrupt || verifiedPlaying || (!onDictation && supported)) && (
           <button type="button" className="voice-stop" title={supported && canInterrupt ? "停止播报并暂停当前任务" : undefined} onClick={() => { void stop(); }}>
             <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: Square }} />
             {supported ? "停止播报" : "暂停任务"}
           </button>
         )}
       </div>
-      {status && <div id="voice-status" role="status">{statusText}</div>}
+      {statusText && <div id="voice-status" className="dictation-status" role="status">
+        {(micActive || continuous) && <span className="dictation-dot" aria-hidden="true" />}
+        {statusText}
+      </div>}
+      {supported && !continuousReady && status?.continuousMessage && (
+        <span id="continuous-voice-status" hidden>{status.continuousMessage}</span>
+      )}
       {interruptState === "pausing" && <div role="status">正在暂停任务</div>}
       {interruptState === "paused" && taskPaused && <div role="status">任务已暂停</div>}
       {interruptState === "failed" && <div role="alert">暂停任务失败，请核对任务状态。</div>}
@@ -318,14 +556,74 @@ export function VoiceControls({ voice, canInterrupt = false, disabled = false, t
   );
 }
 
-export function VoiceTranscript({ voice, onConfirm, label = "采用转写", disabled = false }: {
+export function VerifiedVoicePlayback({ voice, task, artifact, run, review }: {
+  voice: DesktopVoiceState;
+  task: Task;
+  artifact: Artifact;
+  run?: Run;
+  review?: Evidence;
+}) {
+  const exact = (task.status === "completed" || task.status === "waiting_user") &&
+    artifact.kind === "markdown_draft" && artifact.scope === task.scope && Boolean(artifact.content_sha256) &&
+    run?.id === task.active_run_id && run?.task_id === task.id && run.id === artifact.run_id && run.task_revision === task.revision &&
+    (run.status === "completed" || run.status === "waiting_user") &&
+    review?.independent_review && review.verdict === "pass" && Boolean(review.input_digest) && !review.unverified_items?.length &&
+    !review.findings?.some((finding) => finding.severity !== "info") &&
+    review.run_id === run.id && review.artifact_id === artifact.id && review.artifact_version === artifact.version &&
+    review.artifact_content_sha256 === artifact.content_sha256;
+  const key = exact && voice.canSpeakVerified
+    ? JSON.stringify([task.id, task.revision, artifact.id, artifact.version, artifact.content_sha256, review.id]) : null;
+  const { stopVerified } = voice;
+  useLayoutEffect(() => () => { if (key) stopVerified(key); }, [key, stopVerified]);
+  if (!key) return null;
+  const playing = voice.verifiedPlaying === key;
+  const canPlay = voice.phase === "idle" || voice.phase === "listening";
+  return (
+    <div className="row-left">
+      <button type="button" className="btn" disabled={!playing && (!canPlay || Boolean(voice.verifiedPlaying))} onClick={() => {
+        if (playing) void voice.stop();
+        else void voice.speakVerified({ key, taskId: task.id, taskRevision: task.revision, artifactId: artifact.id, artifactVersion: artifact.version, contentSHA256: artifact.content_sha256 });
+      }}>{playing ? "停止朗读" : "朗读已核验内容"}</button>
+    </div>
+  );
+}
+
+export function VoiceSettings({ voice }: { voice: DesktopVoiceState }) {
+  const { status, inputMode, saveInputMode } = voice;
+  if (!status) return null;
+  return (
+    <section className="card stack">
+      <h2>本机语音</h2>
+      <div className="row">
+        <span>听写模型</span>
+        <span>{status.ready ? "SenseVoice · 就绪" : status.message || "本机语音模型不可用"}</span>
+      </div>
+      {microphoneMessage(status) && <p className="muted">{microphoneMessage(status)}</p>}
+      {status.supported && <>
+        <label className="row">
+          <span>听写方式</span>
+          <select className="field-select" value={inputMode} onChange={(event) =>
+            saveInputMode(event.target.value === "hold" ? "hold" : "toggle")}>
+            <option value="toggle">点按开始和结束</option>
+            <option value="hold">按住说话</option>
+          </select>
+        </label>
+        <div className="row"><span>窗口内快捷键</span><kbd>⌘ 或 Ctrl + Shift + 9</kbd></div>
+      </>}
+    </section>
+  );
+}
+
+export function VoiceTranscript({ voice, onConfirm, label = "采用转写", disabled = false, continuousOnly = false }: {
   voice: DesktopVoiceState;
   onConfirm: (text: string) => void;
   label?: string;
   disabled?: boolean;
+  continuousOnly?: boolean;
 }) {
-  if (!voice.draft) return null;
-  const canConfirm = !disabled && Boolean(voice.draft.text.trim()) && voice.interruptState !== "pausing";
+  if (!voice.draft || (continuousOnly && !voice.draft.continuous && voice.interruptState !== "failed")) return null;
+  const canConfirm = !disabled && Boolean(voice.draft.text.trim()) && voice.interruptState !== "pausing" &&
+    voice.interruptState !== "failed" && voice.phase !== "segmenting";
   return (
     <section className="voice-transcript" aria-label="转写确认">
       <label className="stack">

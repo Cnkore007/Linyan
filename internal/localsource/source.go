@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -86,29 +87,86 @@ func CheckDirectories(selections []Selection) error {
 	return nil
 }
 
-// Collect reads each selection under a single deadline and returns relative references.
+// Collect reads each selection sequentially under a single deadline and returns relative references.
 func Collect(ctx context.Context, selections []Selection, since time.Time) ([]Snapshot, error) {
+	return CollectWindow(ctx, selections, since, time.Time{})
+}
+
+// CollectWindow reads selections sequentially with an optional exclusive Git end time.
+func CollectWindow(ctx context.Context, selections []Selection, since, untilExclusive time.Time) ([]Snapshot, error) {
 	if err := Validate(selections); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
+	group := make([]int, len(selections))
+	for i := range group {
+		group[i] = i + 1
+	}
+	return collectGroups(ctx, selections, [][]int{group}, since, untilExclusive)
+}
 
-	var snapshots []Snapshot
-	for i, sel := range selections {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+// CollectGroups reads groups concurrently under one deadline. Each group contains
+// 1-based selection indexes in read order and must be part of a complete,
+// disjoint partition. Snapshots are returned in selection order. A zero
+// untilExclusive time leaves the Git end time unbounded.
+func CollectGroups(ctx context.Context, selections []Selection, groups [][]int, since, untilExclusive time.Time) ([]Snapshot, error) {
+	if err := Validate(selections); err != nil {
+		return nil, err
+	}
+	var seen [maxSources]bool
+	count := 0
+	for _, group := range groups {
+		if len(group) == 0 {
+			return nil, errors.New("本地来源分组不能为空")
 		}
-		snapshot, err := collect(ctx, sel, since, i+1)
-		if err != nil {
-			return nil, fmt.Errorf("本地来源 %d：%w", i+1, err)
+		for _, index := range group {
+			if index < 1 || index > len(selections) || seen[index-1] {
+				return nil, errors.New("本地来源分组必须使用有效且不重复的来源编号")
+			}
+			seen[index-1] = true
+			count++
 		}
-		snapshots = append(snapshots, snapshot)
+	}
+	if count != len(selections) {
+		return nil, errors.New("本地来源分组必须覆盖所有来源")
+	}
+	return collectGroups(ctx, selections, groups, since, untilExclusive)
+}
+
+func collectGroups(ctx context.Context, selections []Selection, groups [][]int, since, untilExclusive time.Time) ([]Snapshot, error) {
+	if len(selections) == 0 {
+		return nil, nil
+	}
+
+	deadline, stop := context.WithTimeout(ctx, 8*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(deadline)
+	defer cancel(nil)
+
+	snapshots := make([]Snapshot, len(selections))
+	var workers sync.WaitGroup
+	for _, group := range groups {
+		workers.Go(func() {
+			for _, index := range group {
+				if ctx.Err() != nil {
+					return
+				}
+				snapshot, err := collect(ctx, selections[index-1], since, untilExclusive, index)
+				if err != nil {
+					cancel(fmt.Errorf("本地来源 %d：%w", index, err))
+					return
+				}
+				snapshots[index-1] = snapshot
+			}
+		})
+	}
+	workers.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
 	return snapshots, nil
 }
 
-func collect(ctx context.Context, sel Selection, since time.Time, index int) (Snapshot, error) {
+func collect(ctx context.Context, sel Selection, since, untilExclusive time.Time, index int) (Snapshot, error) {
 	var snapshot Snapshot
 	root, err := openSelectedDirectory(sel.Path)
 	if err != nil {
@@ -118,7 +176,7 @@ func collect(ctx context.Context, sel Selection, since time.Time, index int) (Sn
 	snapshot.Kind = sel.Kind
 	snapshot.Reference = fmt.Sprintf("local-%s-%d:%s", sel.Kind, index, cleanText(filepath.Base(sel.Path), 128))
 	if sel.Kind == "git" {
-		err = readGit(ctx, root, since, &snapshot)
+		err = readGit(ctx, root, since, untilExclusive, &snapshot)
 	} else {
 		remaining := maxEntries
 		err = readFolder(ctx, root, "", 0, &remaining, &snapshot)

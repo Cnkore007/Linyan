@@ -2,9 +2,11 @@ package localsource
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +37,71 @@ func TestFolderReadsBoundedEvidenceAndSkipsLinks(t *testing.T) {
 		if err == nil {
 			t.Fatal("selected symlink unexpectedly accepted")
 		}
+	}
+}
+
+func TestCollectGroupsPreservesSelectionOrderAndReferences(t *testing.T) {
+	var selections []Selection
+	for _, text := range []string{"first milestone", "second milestone", "third milestone"} {
+		root := canonicalTemp(t)
+		writeFixture(t, filepath.Join(root, "status.md"), text)
+		selections = append(selections, Selection{Kind: "folder", Path: root})
+	}
+	ctx := context.Background()
+	want, err := Collect(ctx, selections, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := CollectGroups(ctx, selections, [][]int{{3, 1}, {2}}, time.Time{}, time.Time{})
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("grouped snapshots = %#v, %v, want %#v", got, err, want)
+	}
+}
+
+func TestCollectGroupsRejectsInvalidPartition(t *testing.T) {
+	root := canonicalTemp(t)
+	selections := []Selection{
+		{Kind: "folder", Path: filepath.Join(root, "first")},
+		{Kind: "folder", Path: filepath.Join(root, "second")},
+	}
+	tests := []struct {
+		name   string
+		groups [][]int
+	}{
+		{name: "empty group", groups: [][]int{{}, {1, 2}}},
+		{name: "unassigned", groups: [][]int{{1}}},
+		{name: "overlap", groups: [][]int{{1, 2}, {1}}},
+		{name: "zero index", groups: [][]int{{0, 1, 2}}},
+		{name: "out of range", groups: [][]int{{1, 2, 3}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := CollectGroups(context.Background(), selections, test.groups, time.Time{}, time.Time{})
+			if got != nil || err == nil || !strings.HasPrefix(err.Error(), "本地来源分组") {
+				t.Fatalf("invalid partition returned %#v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestCollectGroupsReturnsFirstErrorWithoutPartialSnapshots(t *testing.T) {
+	root := canonicalTemp(t)
+	selections := []Selection{
+		{Kind: "folder", Path: filepath.Join(root, "missing-first")},
+		{Kind: "folder", Path: root},
+		{Kind: "folder", Path: filepath.Join(root, "missing-third")},
+	}
+	groups := [][]int{{3, 1}, {2}}
+	got, err := CollectGroups(context.Background(), selections, groups, time.Time{}, time.Time{})
+	if got != nil || err == nil || !strings.HasPrefix(err.Error(), "本地来源 3：") {
+		t.Fatalf("grouped reads returned %#v, %v", got, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err = CollectGroups(ctx, selections, groups, time.Time{}, time.Time{})
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled reads returned %#v, %v", got, err)
 	}
 }
 

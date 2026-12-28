@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,11 +18,20 @@ import (
 )
 
 var (
-	ErrUnverifiedLocality = errors.New("runtime: endpoint cannot prove local-only execution (e.g. cloud proxy model)")
-	ErrUploadNotPermitted = errors.New("runtime: remote inference requires explicit upload permission")
-	ErrPaidNotPermitted   = errors.New("runtime: paid endpoint requires explicit paid permission and budget")
-	ErrInferenceApproval  = errors.New("runtime: external inference requires explicit task approval")
+	ErrUnverifiedLocality  = errors.New("runtime: endpoint cannot prove local-only execution (e.g. cloud proxy model)")
+	ErrUploadNotPermitted  = errors.New("runtime: remote inference requires explicit upload permission")
+	ErrPaidNotPermitted    = errors.New("runtime: paid endpoint requires explicit paid permission and budget")
+	ErrInferenceApproval   = errors.New("runtime: external inference requires explicit task approval")
+	ErrInferenceCredential = errors.New("runtime: external API credential unavailable")
+	ErrInferenceTransport  = errors.New("runtime: inference request failed")
 )
+
+// InferenceHTTPError reports the status without response contents or request details.
+type InferenceHTTPError struct{ StatusCode int }
+
+func (e *InferenceHTTPError) Error() string {
+	return fmt.Sprintf("runtime: endpoint returned HTTP %d", e.StatusCode)
+}
 
 // OpenAICompatConfig configures an optional user-provided Ollama/llama.cpp/cloud endpoint.
 type OpenAICompatConfig struct {
@@ -145,11 +155,17 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.Capabili
 			return core.ExecutionReceipt{}, err
 		}
 		if a.cfg.LookupAPIKey == nil {
-			return core.ExecutionReceipt{}, errors.New("runtime: external API credential unavailable")
+			return core.ExecutionReceipt{}, ErrInferenceCredential
 		}
 		key, err = a.cfg.LookupAPIKey()
 		if err != nil || !ValidAPIKey(key) {
-			return core.ExecutionReceipt{}, errors.New("runtime: external API credential unavailable")
+			return core.ExecutionReceipt{}, ErrInferenceCredential
+		}
+	} else if isLocal && req.Inputs["prompt"] != nil {
+		var err error
+		prompt, err = ConfiguredPrompt(req)
+		if err != nil {
+			return core.ExecutionReceipt{}, err
 		}
 	}
 	payload := map[string]any{
@@ -174,12 +190,16 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, req core.Capabili
 	start := time.Now()
 	resp, err := a.client.Do(httpReq)
 	if err != nil {
-		return core.ExecutionReceipt{}, errors.New("runtime: inference request failed")
+		var timeout net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+			return core.ExecutionReceipt{}, context.DeadlineExceeded
+		}
+		return core.ExecutionReceipt{}, ErrInferenceTransport
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return core.ExecutionReceipt{}, fmt.Errorf("runtime: endpoint returned HTTP %d", resp.StatusCode)
+		return core.ExecutionReceipt{}, &InferenceHTTPError{StatusCode: resp.StatusCode}
 	}
 
 	var parsed struct {
@@ -254,13 +274,21 @@ func (a *OpenAICompatibleAdapter) authorizeExternal(req core.CapabilityRequest, 
 		return ErrPaidNotPermitted
 	}
 	if !a.MatchesExternalSettings(req) || !a.SupportsOperation(req.Operation) || req.Deterministic || req.PreferredEngineID != a.cfg.ID ||
-		grant.Role != "author" || grant.TaskID == "" || grant.TaskID != req.TaskID ||
+		(grant.Role != ExternalModelExecutionRole && grant.Role != "author") || grant.TaskID == "" || grant.TaskID != req.TaskID ||
 		grant.TaskRevision != req.TaskRevision || !slices.Contains(grant.AllowedScopes, req.Scope) ||
 		grant.RevokedAt != nil || grant.ExpiresAt == nil || !time.Now().Before(*grant.ExpiresAt) ||
 		!slices.Contains(grant.AllowedActions, ExternalInferenceAction) || slices.Contains(grant.DeniedActions, ExternalInferenceAction) {
 		return ErrInferenceApproval
 	}
 	return nil
+}
+
+const ExternalModelExecutionRole = "external_model_executor"
+
+func (a *OpenAICompatibleAdapter) ConfiguredModelIdentity() string { return a.cfg.Model }
+
+func (a *OpenAICompatibleAdapter) ConfiguredRequestIdentity() string {
+	return a.cfg.SettingsRevision + "\n" + a.cfg.Endpoint
 }
 
 // ExternalDestination identifies the HTTP request target and model without exposing credentials.

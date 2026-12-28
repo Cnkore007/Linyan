@@ -13,10 +13,13 @@
 static const int SampleRate = 16000;
 static const int CaptureLimit = 30;
 static const size_t SampleLimit = 30 * 16000;
+static const size_t StreamCapacity = 16000 * 2;
 static uint64_t epoch = 1;
 static uint64_t captureToken;
 static uint64_t playbackToken;
 static uint64_t expiredToken;
+static dispatch_source_t accessTimer;
+static BOOL continuousCapture;
 static BOOL sessionInactive;
 static BOOL sleeping;
 static BOOL screenLocked;
@@ -34,6 +37,8 @@ static void ClearSamples(void *data, size_t size) {
 @public
     float *samples;
     size_t count;
+    size_t read;
+    size_t capacity;
     BOOL closed;
 }
 @end
@@ -41,7 +46,7 @@ static void ClearSamples(void *data, size_t size) {
 @implementation LinyanCaptureBuffer
 - (void)dealloc {
     if (samples != NULL) {
-        ClearSamples(samples, SampleLimit * sizeof(float));
+        ClearSamples(samples, capacity * sizeof(float));
         free(samples);
     }
 }
@@ -58,6 +63,11 @@ static void OnMain(dispatch_block_t block) {
 }
 
 static void StopInput(void) {
+    if (accessTimer != nil) {
+        dispatch_source_cancel(accessTimer);
+        accessTimer = nil;
+    }
+    continuousCapture = NO;
     LinyanCaptureBuffer *buffer = captureBuffer;
     if (buffer != nil) {
         @synchronized (buffer) {
@@ -95,6 +105,49 @@ static void InvalidateAudio(void) {
 
 static BOOL WindowAllowsAudio(void) {
     return !sessionInactive && !sleeping && !screenLocked && NSApp.isActive && NSApp.keyWindow.isVisible;
+}
+
+static BOOL MicrophoneAuthorized(void) {
+    if (@available(macOS 10.14, *)) {
+        return [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
+    }
+    return NO;
+}
+
+int LinyanVoiceMicrophoneState(void) {
+    __block int state = 3;
+    OnMain(^{
+        if ([AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio] == nil) {
+            state = 0;
+            return;
+        }
+        if (@available(macOS 10.14, *)) {
+            AVAuthorizationStatus authorization = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+            if (authorization == AVAuthorizationStatusNotDetermined) {
+                state = 2;
+            } else if (authorization == AVAuthorizationStatusAuthorized) {
+                state = 1;
+            }
+        }
+    });
+    return state;
+}
+
+static void WatchMicrophoneAccess(uint64_t token) {
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (timer == nil) {
+        InvalidateAudio();
+        return;
+    }
+    accessTimer = timer;
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), 200 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        if (captureToken == token && (!WindowAllowsAudio() || !MicrophoneAuthorized() ||
+            [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio] == nil)) {
+            InvalidateAudio();
+        }
+    });
+    dispatch_resume(timer);
 }
 
 static void ObserveLifecycle(void) {
@@ -166,7 +219,7 @@ uint64_t LinyanVoiceEpoch(void) {
     return result;
 }
 
-int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch) {
+int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous) {
     __block int result = 0;
     OnMain(^{
         ObserveLifecycle();
@@ -211,7 +264,8 @@ int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch) {
             AVAudioFormat *target = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:SampleRate channels:1];
             AVAudioConverter *converter = [[AVAudioConverter alloc] initFromFormat:source toFormat:target];
             LinyanCaptureBuffer *buffer = [[LinyanCaptureBuffer alloc] init];
-            buffer->samples = calloc(SampleLimit, sizeof(float));
+            buffer->capacity = continuous ? StreamCapacity : SampleLimit;
+            buffer->samples = calloc(buffer->capacity, sizeof(float));
             if (converter == nil || buffer->samples == NULL) {
                 StopInput();
                 result = 6;
@@ -221,7 +275,7 @@ int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch) {
             [input installTapOnBus:0 bufferSize:1024 format:source block:^(AVAudioPCMBuffer *chunk, __unused AVAudioTime *when) {
                 @autoreleasepool {
                     @synchronized (buffer) {
-                        if (buffer->closed || buffer->count == SampleLimit) {
+                        if (buffer->closed || (!continuous && buffer->count == buffer->capacity)) {
                             return;
                         }
                         AVAudioFrameCount capacity = (AVAudioFrameCount)ceil(chunk.frameLength * target.sampleRate / source.sampleRate) + 32;
@@ -239,9 +293,19 @@ int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch) {
                         if (status == AVAudioConverterOutputStatus_Error || converted.frameLength == 0) {
                             return;
                         }
-                        size_t length = MIN(converted.frameLength, SampleLimit - buffer->count);
-                        memcpy(buffer->samples + buffer->count, converted.floatChannelData[0], length * sizeof(float));
-                        buffer->count += length;
+                        const float *input = converted.floatChannelData[0];
+                        if (continuous) {
+                            size_t length = MIN(converted.frameLength, buffer->capacity);
+                            size_t offset = buffer->count % buffer->capacity;
+                            size_t first = MIN(length, buffer->capacity - offset);
+                            memcpy(buffer->samples + offset, input, first * sizeof(float));
+                            memcpy(buffer->samples, input + first, (length - first) * sizeof(float));
+                            buffer->count += length;
+                        } else {
+                            size_t length = MIN(converted.frameLength, buffer->capacity - buffer->count);
+                            memcpy(buffer->samples + buffer->count, input, length * sizeof(float));
+                            buffer->count += length;
+                        }
                         ClearSamples(converted.floatChannelData[0], converted.frameLength * sizeof(float));
                     }
                 }
@@ -253,12 +317,20 @@ int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch) {
                 return;
             }
             captureToken = token;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)CaptureLimit * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                if (captureToken == token) {
-                    expiredToken = token;
-                    StopInput();
-                }
-            });
+            continuousCapture = continuous;
+            WatchMicrophoneAccess(token);
+            if (captureToken != token) {
+                result = 6;
+                return;
+            }
+            if (!continuous) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)CaptureLimit * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    if (captureToken == token) {
+                        expiredToken = token;
+                        StopInput();
+                    }
+                });
+            }
         } @catch (__unused NSException *failure) {
             StopInput();
             result = 6;
@@ -267,10 +339,41 @@ int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch) {
     return result;
 }
 
+int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch) {
+    return LinyanVoiceStartMode(token, expectedEpoch, false);
+}
+
+int LinyanVoiceReadStream(uint64_t token, float *output, size_t capacity) {
+    __block int result = -1;
+    OnMain(^{
+        if (captureToken != token || !continuousCapture || !WindowAllowsAudio() || !MicrophoneAuthorized()) {
+            return;
+        }
+        LinyanCaptureBuffer *buffer = captureBuffer;
+        @synchronized (buffer) {
+            size_t available = buffer->count - buffer->read;
+            if (available > buffer->capacity) {
+                // A stalled consumer must not decode a truncated command.
+                return;
+            }
+            size_t length = MIN(available, capacity);
+            size_t offset = buffer->read % buffer->capacity;
+            size_t first = MIN(length, buffer->capacity - offset);
+            memcpy(output, buffer->samples + offset, first * sizeof(float));
+            memcpy(output + first, buffer->samples, (length - first) * sizeof(float));
+            ClearSamples(buffer->samples + offset, first * sizeof(float));
+            ClearSamples(buffer->samples, (length - first) * sizeof(float));
+            buffer->read += length;
+            result = (int)length;
+        }
+    });
+    return result;
+}
+
 int LinyanVoiceFinish(uint64_t token, uint64_t expectedEpoch, float **samples, size_t *count) {
     __block int result = 0;
     OnMain(^{
-        if (captureToken != token || expectedEpoch != epoch || !WindowAllowsAudio()) {
+        if (captureToken != token || continuousCapture || expectedEpoch != epoch || !WindowAllowsAudio() || !MicrophoneAuthorized()) {
             result = expiredToken == token ? 2 : 1;
             return;
         }
@@ -307,7 +410,7 @@ bool LinyanVoiceIsCapturing(uint64_t token) {
 int LinyanVoicePlay(uint64_t token, uint64_t expectedEpoch, const float *samples, int count, int rate) {
     __block int result = 0;
     OnMain(^{
-        if (expectedEpoch != epoch || !WindowAllowsAudio() || captureToken != 0) {
+        if (expectedEpoch != epoch || !WindowAllowsAudio() || (captureToken != 0 && !continuousCapture)) {
             result = 1;
             return;
         }

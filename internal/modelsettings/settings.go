@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -67,22 +68,29 @@ type Settings struct {
 	Mode     string         `json:"mode"`
 	Local    Local          `json:"local"`
 	External ExternalStatus `json:"external"`
+	Rollback *ModelRollback `json:"rollback,omitempty"`
+	Quality  []ModelQuality `json:"quality,omitempty"`
 }
 
 type persisted struct {
-	Mode       string   `json:"mode"`
-	Local      Local    `json:"local"`
-	External   External `json:"external"`
-	KeyAccount string   `json:"keychain_account,omitempty"`
+	Mode              string                  `json:"mode"`
+	Local             Local                   `json:"local"`
+	External          External                `json:"external"`
+	KeyAccount        string                  `json:"keychain_account,omitempty"`
+	Rollback          *ModelRollback          `json:"rollback,omitempty"`
+	ComparisonQuality map[string]ModelQuality `json:"comparison_quality,omitempty"`
 }
 
 // Service keeps on-disk settings and router updates ordered across requests.
 type Service struct {
-	mu     sync.Mutex
-	path   string
-	keys   keychain.Store
-	router *routing.Router
-	state  persisted
+	mu                sync.Mutex
+	path              string
+	keys              keychain.Store
+	router            *routing.Router
+	state             persisted
+	revision          uint64
+	comparisonMu      sync.Mutex
+	pendingComparison *pendingComparison
 }
 
 func Open(dataDir string, keys keychain.Store, router *routing.Router) (*Service, error) {
@@ -132,6 +140,13 @@ func (s *Service) Save(in Update) (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
+	if old.Local.Model != "" && next.Local != old.Local {
+		return Settings{}, fmt.Errorf("%w: %v", ErrInvalidSettings, ErrComparisonGate)
+	}
+	next.ComparisonQuality = old.ComparisonQuality
+	if next.Mode == old.Mode && next.Local == old.Local {
+		next.Rollback = old.Rollback
+	}
 	if old.KeyAccount != "" && old.External.Endpoint != next.External.Endpoint && in.External.APIKey == nil {
 		return Settings{}, fmt.Errorf("%w: changing the external endpoint requires replacing or clearing its key", ErrInvalidSettings)
 	}
@@ -168,6 +183,7 @@ func (s *Service) Save(in Update) (Settings, error) {
 		return Settings{}, err
 	}
 	s.state = next
+	s.invalidateComparisonLocked()
 	s.applyLocked()
 	if old.KeyAccount != "" && old.KeyAccount != next.KeyAccount {
 		if err := s.keys.Delete(old.KeyAccount); err != nil {
@@ -187,8 +203,26 @@ func (s *Service) keyPresent(account string) bool {
 
 func (s *Service) viewLocked() Settings {
 	cfg := s.state
+	quality := make([]ModelQuality, 0, len(cfg.ComparisonQuality))
+	for _, model := range cfg.ComparisonQuality {
+		quality = append(quality, model)
+	}
+	slices.SortFunc(quality, func(a, b ModelQuality) int {
+		if a.Model.Runtime != b.Model.Runtime {
+			return strings.Compare(a.Model.Runtime, b.Model.Runtime)
+		}
+		if a.Model.Model != b.Model.Model {
+			return strings.Compare(a.Model.Model, b.Model.Model)
+		}
+		return strings.Compare(a.Model.Endpoint, b.Model.Endpoint)
+	})
+	var rollback *ModelRollback
+	if cfg.Rollback != nil {
+		copy := *cfg.Rollback
+		rollback = &copy
+	}
 	return Settings{
-		Mode: cfg.Mode, Local: cfg.Local,
+		Mode: cfg.Mode, Local: cfg.Local, Rollback: rollback, Quality: quality,
 		External: ExternalStatus{
 			External: cfg.External, SettingsRevision: cfg.externalRevision(),
 			KeychainAvailable: s.keys.Available(), KeyConfigured: s.keyPresent(cfg.KeyAccount),
@@ -235,6 +269,14 @@ func normalize(cfg persisted) (persisted, error) {
 		return cfg, fmt.Errorf("%w: local settings require an Ollama or MLX loopback endpoint and a local model", ErrInvalidSettings)
 	}
 	cfg.Local = Local{Runtime: local.Runtime, Endpoint: local.Endpoint, Model: local.Model}
+	if cfg.Rollback != nil {
+		previous, err := device.ValidateLocalRuntime(cfg.Rollback.Previous.RuntimeConfig())
+		if err != nil || cfg.Mode != ModeLocal || cfg.Rollback.SwitchID == "" || previous.Model == "" ||
+			(previous.Runtime != device.RuntimeOllama && previous.Runtime != device.RuntimeMLX) {
+			return cfg, fmt.Errorf("%w: invalid local model rollback", ErrInvalidSettings)
+		}
+		cfg.Rollback.Previous = Local{Runtime: previous.Runtime, Endpoint: previous.Endpoint, Model: previous.Model}
+	}
 	cfg.External.Endpoint = strings.TrimSpace(cfg.External.Endpoint)
 	cfg.External.Model = strings.TrimSpace(cfg.External.Model)
 	if cfg.External.CostPerCallCents < 0 {

@@ -29,6 +29,7 @@ type BlindReviewInput struct {
 	HasExpectedTotal        bool
 	TimeRangeLabel          string
 	MissingTemplate         bool
+	WeeklyIntent            *store.WeeklyIntentSnapshot
 	WeeklyActionAudit       bool
 	WeeklyDeliveryViolation bool
 }

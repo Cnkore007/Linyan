@@ -14,14 +14,17 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/learning"
 	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 const (
@@ -35,6 +38,7 @@ var (
 	ErrUnsupportedVersion = errors.New("legacy: unsupported archive major version")
 	ErrIntegrityMismatch  = errors.New("legacy: manifest file length or SHA-256 mismatch")
 	ErrUnsafePath         = errors.New("legacy: archive contains unsafe or duplicate path")
+	ErrSnapshotChanged    = errors.New("legacy: archive does not match the previewed snapshot")
 )
 
 // Sensitive pattern scanner constructed via concatenation to avoid false-positive static scans.
@@ -57,17 +61,19 @@ type ManifestFile struct {
 
 // Manifest describes a portable .linyan snapshot archive.
 type Manifest struct {
-	Format          string                   `json:"format"`
-	FormatVersion   string                   `json:"format_version"`
-	SnapshotID      string                   `json:"snapshot_id"`
-	CreatedAt       string                   `json:"created_at"`
-	Scope           []string                 `json:"scope"`
-	Encrypted       bool                     `json:"encrypted"`
-	SourcePlatform  string                   `json:"source_platform"`
-	TargetPlatforms []string                 `json:"target_platforms"`
-	DefaultState    string                   `json:"default_state"`
-	Files           []ManifestFile           `json:"files"`
-	Attachments     []store.LegacyAttachment `json:"attachments,omitempty"`
+	Format                  string                   `json:"format"`
+	FormatVersion           string                   `json:"format_version"`
+	SnapshotID              string                   `json:"snapshot_id"`
+	CreatedAt               string                   `json:"created_at"`
+	Scope                   []string                 `json:"scope"`
+	Encrypted               bool                     `json:"encrypted"`
+	SourcePlatform          string                   `json:"source_platform"`
+	TargetPlatforms         []string                 `json:"target_platforms"`
+	DefaultState            string                   `json:"default_state"`
+	Files                   []ManifestFile           `json:"files"`
+	Attachments             []store.LegacyAttachment `json:"attachments,omitempty"`
+	ExcludedAttachmentCount int                      `json:"excluded_attachment_count,omitempty"`
+	ModelInventory          []ModelInventoryEntry    `json:"model_inventory,omitempty"`
 }
 
 // ExportOptions controls what gets packaged into a .linyan archive.
@@ -78,68 +84,84 @@ type ExportOptions struct {
 	ExcludeAttachments bool
 	SnapshotID         string
 	noReplace          bool
+	modelInventory     []ModelInventoryEntry
 }
 
 // ExportResult summarizes the generated snapshot.
 type ExportResult struct {
-	OutputPath string   `json:"output_path"`
-	SnapshotID string   `json:"snapshot_id"`
-	Encrypted  bool     `json:"encrypted"`
-	Bytes      int64    `json:"bytes"`
-	FileCount  int      `json:"file_count"`
-	Warnings   []string `json:"warnings,omitempty"`
+	OutputPath              string                `json:"output_path"`
+	Files                   []ManifestFile        `json:"files,omitempty"`
+	SnapshotID              string                `json:"snapshot_id"`
+	Encrypted               bool                  `json:"encrypted"`
+	Bytes                   int64                 `json:"bytes"`
+	FileCount               int                   `json:"file_count"`
+	Warnings                []string              `json:"warnings,omitempty"`
+	ExcludedAttachmentCount int                   `json:"excluded_attachment_count,omitempty"`
+	ModelInventory          []ModelInventoryEntry `json:"model_inventory,omitempty"`
 }
 
 // InspectReport gives an offline preview before restoring.
 type InspectReport struct {
-	Format               string   `json:"format"`
-	FormatVersion        string   `json:"format_version"`
-	SnapshotID           string   `json:"snapshot_id"`
-	CreatedAt            string   `json:"created_at"`
-	SourcePlatform       string   `json:"source_platform"`
-	Encrypted            bool     `json:"encrypted"`
-	AlreadyImported      bool     `json:"already_imported"`
-	NodeCount            int      `json:"node_count"`
-	EdgeCount            int      `json:"edge_count"`
-	TombstoneCount       int      `json:"tombstone_count"`
-	SkillCount           int      `json:"skill_count"`
-	TaskCount            int      `json:"task_count"`
-	ReceiptCount         int      `json:"receipt_count"`
-	AttachmentCount      int      `json:"attachment_count"`
-	AttachmentBytes      int64    `json:"attachment_bytes"`
-	PayloadBytes         int64    `json:"payload_bytes"`
-	ArtifactCount        int      `json:"artifact_count"`
-	ArtifactVersionCount int      `json:"artifact_version_count"`
-	EvalCaseCount        int      `json:"eval_case_count"`
-	PolicyHistoryCount   int      `json:"policy_history_count"`
-	ReauthItems          []string `json:"reauth_items"`
-	Conflicts            []string `json:"conflicts,omitempty"`
-	Warnings             []string `json:"warnings,omitempty"`
+	Format                  string                `json:"format"`
+	FormatVersion           string                `json:"format_version"`
+	SnapshotID              string                `json:"snapshot_id"`
+	CreatedAt               string                `json:"created_at"`
+	SourcePlatform          string                `json:"source_platform"`
+	Encrypted               bool                  `json:"encrypted"`
+	AlreadyImported         bool                  `json:"already_imported"`
+	NodeCount               int                   `json:"node_count"`
+	EdgeCount               int                   `json:"edge_count"`
+	TombstoneCount          int                   `json:"tombstone_count"`
+	SkillCount              int                   `json:"skill_count"`
+	SkillVersionCount       int                   `json:"skill_version_count"`
+	FeedbackCount           int                   `json:"feedback_count"`
+	SkillConflicts          []SkillConflict       `json:"skill_conflicts,omitempty"`
+	TaskCount               int                   `json:"task_count"`
+	ReceiptCount            int                   `json:"receipt_count"`
+	AttachmentCount         int                   `json:"attachment_count"`
+	AttachmentBytes         int64                 `json:"attachment_bytes"`
+	ExcludedAttachmentCount int                   `json:"excluded_attachment_count,omitempty"`
+	ModelInventory          []ModelInventoryEntry `json:"model_inventory,omitempty"`
+	Files                   []ManifestFile        `json:"files,omitempty"`
+	PayloadBytes            int64                 `json:"payload_bytes"`
+	ArtifactCount           int                   `json:"artifact_count"`
+	EvolutionReplayCount    int                   `json:"evolution_replay_count"`
+	ArtifactVersionCount    int                   `json:"artifact_version_count"`
+	EvalCaseCount           int                   `json:"eval_case_count"`
+	PolicyHistoryCount      int                   `json:"policy_history_count"`
+	ReauthItems             []string              `json:"reauth_items"`
+	Conflicts               []string              `json:"conflicts,omitempty"`
+	Warnings                []string              `json:"warnings,omitempty"`
 }
 
-// RestoreOptions controls offline conflict handling and tombstone preservation.
+// RestoreOptions carries the archive passphrase. Legacy flags remain accepted
+// for callers of earlier releases. Restore always preserves conflicts and deletions.
 type RestoreOptions struct {
 	Passphrase              string
+	ExpectedSnapshotID      string
 	AllowResurrectForgotten bool
-	PreserveConflicts       bool // true = keep both versions on conflict (never silent overwrite)
+	PreserveConflicts       bool
 }
 
 // RestoreResult reports exact restore counts.
 type RestoreResult struct {
-	SnapshotID          string   `json:"snapshot_id"`
-	SkippedReplay       bool     `json:"skipped_duplicate_snapshot"`
-	RestoredNodes       int      `json:"restored_nodes"`
-	SkippedTomb         int      `json:"skipped_tombstoned"`
-	RestoredEdges       int      `json:"restored_edges"`
-	RestoredTasks       int      `json:"restored_tasks"`
-	RestoredSkills      int      `json:"restored_skills"`
-	RestoredAttachments int      `json:"restored_attachments"`
-	RestoredArts        int      `json:"restored_artifacts"`
-	RestoredEvals       int      `json:"restored_eval_cases"`
-	PausedItems         int      `json:"paused_items"`
-	PendingActions      int      `json:"pending_actions"` // Always 0 after safe restore!
-	ConflictsKept       []string `json:"conflicts_kept,omitempty"`
-	Warnings            []string `json:"warnings,omitempty"`
+	SnapshotID               string   `json:"snapshot_id"`
+	SkippedReplay            bool     `json:"skipped_duplicate_snapshot"`
+	RestoredNodes            int      `json:"restored_nodes"`
+	SkippedTomb              int      `json:"skipped_tombstoned"`
+	RestoredEdges            int      `json:"restored_edges"`
+	RestoredTasks            int      `json:"restored_tasks"`
+	RestoredSkillVersions    int      `json:"restored_skill_versions"`
+	RestoredEvolutionReplays int      `json:"restored_evolution_replays"`
+	RestoredFeedback         int      `json:"restored_feedback"`
+	RestoredSkills           int      `json:"restored_skills"`
+	RestoredAttachments      int      `json:"restored_attachments"`
+	RestoredArts             int      `json:"restored_artifacts"`
+	RestoredEvals            int      `json:"restored_eval_cases"`
+	PausedItems              int      `json:"paused_items"`
+	PendingActions           int      `json:"pending_actions"` // Always 0 after safe restore!
+	ConflictsKept            []string `json:"conflicts_kept,omitempty"`
+	Warnings                 []string `json:"warnings,omitempty"`
 }
 
 type archiveFile struct {
@@ -156,6 +178,9 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 	if err := rejectDatabaseDestination(st.Path(), opts.OutputPath); err != nil {
 		return ExportResult{}, err
 	}
+	if len(opts.Scopes) == 0 || slices.Contains(opts.Scopes, string(core.ScopePersonal)) {
+		opts.modelInventory = readModelInventory(ctx, st.Path())
+	}
 	var manifest Manifest
 	var files []archiveFile
 	var warnings []string
@@ -171,12 +196,15 @@ func Export(ctx context.Context, st *store.Store, opts ExportOptions) (ExportRes
 		return ExportResult{}, err
 	}
 	return ExportResult{
-		OutputPath: opts.OutputPath,
-		SnapshotID: manifest.SnapshotID,
-		Encrypted:  manifest.Encrypted,
-		Bytes:      written,
-		FileCount:  len(manifest.Files) + 1,
-		Warnings:   warnings,
+		OutputPath:              opts.OutputPath,
+		Files:                   manifest.Files,
+		SnapshotID:              manifest.SnapshotID,
+		Encrypted:               manifest.Encrypted,
+		Bytes:                   written,
+		FileCount:               len(manifest.Files) + 1,
+		Warnings:                warnings,
+		ExcludedAttachmentCount: manifest.ExcludedAttachmentCount,
+		ModelInventory:          manifest.ModelInventory,
 	}, nil
 }
 
@@ -205,13 +233,41 @@ func rejectDatabaseDestination(databasePath, outputPath string) error {
 	return nil
 }
 
-// Portable tasks carry their work and constraints. Source selections, execution
-// state, and extensions in Metadata are device-local.
+var portableCustomerID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+// Portable tasks carry their identity and constraints. Source selections and
+// execution state are device-local.
 func portableTask(t core.Task) core.Task {
+	customer := weekly.CustomerID(t)
+	period := portableTaskPeriod(t)
 	t.Status = core.TaskStatusPaused
 	t.ActiveRunID = ""
 	t.Metadata = nil
+	if t.Kind == core.TaskKindWeeklyReport && portableCustomerID.MatchString(customer) {
+		t.Metadata = map[string]any{"customer_id": customer}
+	}
+	if period != nil {
+		weekly.SetTaskPeriod(&t, period)
+	}
 	return t
+}
+
+func portableTaskPeriod(task core.Task) *weekly.Period {
+	if task.Kind != core.TaskKindWeeklyReport {
+		return nil
+	}
+	period := weekly.TaskPeriod(task)
+	if period == nil {
+		return nil
+	}
+	if _, err := weekly.FreezePeriod(*period); err != nil {
+		return nil
+	}
+	// A database may move to a host with newer time-zone data. Keep the exact
+	// instants fixed by the original task revision.
+	period.StartAt = period.StartAt.UTC()
+	period.EndAt = period.EndAt.UTC()
+	return period
 }
 
 func portableAction(a core.Action) core.Action {
@@ -427,6 +483,15 @@ func snapshotContents(ctx context.Context, st *store.Store, opts ExportOptions) 
 	if err := addJSON("artifacts/index.json", keptArts); err != nil {
 		return Manifest{}, nil, nil, err
 	}
+	comparisonReviews, err := exportComparisonReviews(ctx, st, keptArts, keptTasks)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
+	if len(comparisonReviews) > 0 {
+		if err := addJSON("weekly/comparison_reviews.json", comparisonReviews); err != nil {
+			return Manifest{}, nil, nil, err
+		}
+	}
 
 	history, err := readArtifactHistory(ctx, st, keptArtifactIDs)
 	if err != nil {
@@ -445,7 +510,27 @@ func snapshotContents(ctx context.Context, st *store.Store, opts ExportOptions) 
 		return Manifest{}, nil, nil, err
 	}
 	var keptSkills []skills.Skill
+	var keptVersions []skills.Revision
 	for _, sk := range allSkills {
+		versions, err := reg.ListVersions(ctx, sk.ID)
+		if err != nil {
+			return Manifest{}, nil, nil, err
+		}
+		included := make(map[string]string)
+		for _, revision := range versions.Versions {
+			if keepScope(revision.Skill.Scope) {
+				included[revision.Digest] = revision.Skill.Scope
+			}
+		}
+		for _, revision := range versions.Versions {
+			if _, keep := included[revision.Digest]; !keep {
+				continue
+			}
+			if included[revision.ParentDigest] != revision.Skill.Scope {
+				revision.ParentDigest = ""
+			}
+			keptVersions = append(keptVersions, revision)
+		}
 		if !keepScope(sk.Scope) {
 			continue
 		}
@@ -458,6 +543,34 @@ func snapshotContents(ctx context.Context, st *store.Store, opts ExportOptions) 
 	}
 	if err := addJSON("skills/index.json", keptSkills); err != nil {
 		return Manifest{}, nil, nil, err
+	}
+
+	if err := addJSON("skills/history.json", keptVersions); err != nil {
+		return Manifest{}, nil, nil, err
+	}
+	routingFeedback, err := learning.ExportRoutingFeedback(ctx, st, keepScope)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
+	if err := addJSON("learning/routing_feedback.json", routingFeedback); err != nil {
+		return Manifest{}, nil, nil, err
+	}
+	executionHistory, err := learning.ExportExecutionHistory(ctx, st, keepScope)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
+	if err := addJSON("learning/execution_history.json", executionHistory); err != nil {
+		return Manifest{}, nil, nil, err
+	}
+
+	replays, err := exportEvolutionReplays(ctx, st, keptTasks, keepScope)
+	if err != nil {
+		return Manifest{}, nil, nil, err
+	}
+	if len(replays) != 0 {
+		if err := addJSON("learning/evolution_replays.json", replays); err != nil {
+			return Manifest{}, nil, nil, err
+		}
 	}
 
 	// Export portable regression eval cases (evaluation/cases.json).
@@ -516,20 +629,25 @@ func snapshotContents(ctx context.Context, st *store.Store, opts ExportOptions) 
 		TargetPlatforms: []string{"darwin", "windows", "linux"},
 		DefaultState:    "paused",
 		Files:           mFiles,
+		ModelInventory:  opts.modelInventory,
 	}
 	// Explicit project filters never include global personal attachments.
-	if !opts.ExcludeAttachments && keepScope(string(core.ScopePersonal)) {
+	if keepScope(string(core.ScopePersonal)) {
 		attachments, err := st.ListLegacyAttachments(ctx)
 		if err != nil {
 			return Manifest{}, nil, nil, err
 		}
-		if len(attachments) > 0 && !usedScopes[string(core.ScopePersonal)] {
+		if !opts.ExcludeAttachments && len(attachments) > 0 && !usedScopes[string(core.ScopePersonal)] {
 			manifest.Scope = append(manifest.Scope, string(core.ScopePersonal))
 			sort.Strings(manifest.Scope)
 		}
-		manifest.Attachments = attachments
-		for _, a := range attachments {
-			manifest.Files = append(manifest.Files, ManifestFile{Path: attachmentPrefix + a.ID, Bytes: a.Bytes, SHA256: a.SHA256})
+		if opts.ExcludeAttachments {
+			manifest.ExcludedAttachmentCount = len(attachments)
+		} else {
+			manifest.Attachments = attachments
+			for _, a := range attachments {
+				manifest.Files = append(manifest.Files, ManifestFile{Path: attachmentPrefix + a.ID, Bytes: a.Bytes, SHA256: a.SHA256})
+			}
 		}
 	}
 

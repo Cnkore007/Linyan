@@ -14,6 +14,7 @@ import (
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/localsource"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 const (
@@ -192,8 +193,11 @@ func (receipt weeklyReceipt) conflictsWith(other weeklyReceipt) bool {
 // weeklyReportRows reconstructs facts from raw inputs only. Author and reviewer
 // build their own rows from the same input snapshot without passing author links.
 func weeklyReportRows(task core.Task, asOf time.Time, commits, receipts, localRaw []string) []weeklyReportRow {
+	return weeklyReportRowsInWindow(task, weekly.EvidenceWindow(task, asOf), commits, receipts, localRaw)
+}
+
+func weeklyReportRowsInWindow(task core.Task, window weekly.Window, commits, receipts, localRaw []string) []weeklyReportRow {
 	project := weeklyProjectID(task)
-	since := asOf.AddDate(0, 0, -7)
 	changes := make(map[string]weeklyChange)
 	seenChanges := make(map[string]weeklyChange)
 	ambiguousChanges := make(map[string]bool)
@@ -207,10 +211,10 @@ func weeklyReportRows(task core.Task, asOf time.Time, commits, receipts, localRa
 				ambiguousChanges[change.SourceID] = true
 			}
 			seenChanges[change.SourceID] = change
-			if !change.MergedAt.Before(since) && !change.MergedAt.After(asOf) {
+			if window.Contains(change.MergedAt) {
 				changes[change.SourceID] = change
 			}
-		} else if allowLegacy && !strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		} else if allowLegacy && !window.Exclusive && !strings.HasPrefix(strings.TrimSpace(raw), "{") {
 			legacy = append(legacy, raw)
 		}
 	}
@@ -250,7 +254,7 @@ func weeklyReportRows(task core.Task, asOf time.Time, commits, receipts, localRa
 	for _, change := range changes {
 		row := weeklyReportRow{Summary: change.Summary, Sources: []string{change.SourceID}, Changes: []weeklyChange{change}}
 		if !ambiguousChanges[change.SourceID] {
-			row.Receipts = attachedWeeklyReceipts(change, asOf, receiptVariants)
+			row.Receipts = attachedWeeklyReceipts(change, window, receiptVariants)
 		} else {
 			row.Summary = "变更记录有冲突"
 			row.Changes[0].SourceURL = ""
@@ -297,13 +301,13 @@ func deduplicateWeeklyMerges(rows []weeklyReportRow) []weeklyReportRow {
 	return grouped
 }
 
-func attachedWeeklyReceipts(change weeklyChange, asOf time.Time, variants map[string][]weeklyReceipt) []weeklyReceipt {
+func attachedWeeklyReceipts(change weeklyChange, window weekly.Window, variants map[string][]weeklyReceipt) []weeklyReceipt {
 	var successes []weeklyReceipt
 	var revoked = make(map[string]time.Time)
 	var lastRollback time.Time
 	for _, records := range variants {
 		for _, receipt := range records {
-			if receipt.ReleasedAt.Before(change.MergedAt) || receipt.ReleasedAt.After(asOf) {
+			if receipt.ReleasedAt.Before(change.MergedAt) || !window.Contains(receipt.ReleasedAt) {
 				continue
 			}
 			if receipt.Result == "success" {

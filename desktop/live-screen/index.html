@@ -1,0 +1,173 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>灵衍 · 实时看屏 · 通用操控</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#163c38;background:radial-gradient(ellipse at 50% 25%,#deefeb,transparent 53%),#f8f9f5;font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;margin:auto;padding:25px 5%;font-weight:600;letter-spacing:.06em}header small{font-weight:400;letter-spacing:.02em;color:#587470}
+main{max-width:660px;padding:0 24px 24px;margin:auto;text-align:center}h1{font-size:clamp(25px,4vw,32px);margin:8px 0}p{margin:0;color:#54736e}canvas{width:160px;height:160px;display:block;margin:0 auto}button{font:inherit;border-radius:40px;border:1px solid #c1d7ce;padding:12px 25px;background:#ffffffaa;color:#184941;cursor:pointer}button:disabled{opacity:.45;cursor:default}button:hover{filter:brightness(.95)}.primary{background:#155b50;color:white;border-color:#155b50}.buttons{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:25px 0 14px}#desc{font-size:14px;max-width:480px;margin:auto}#tips{font-size:14px;padding-top:22px}#history{display:flex;flex-direction:column;max-height:26vh;overflow:auto;gap:10px;font-size:17px;margin:15px auto;text-align:left}#history div{border-radius:18px;padding:9px 18px;max-width:95%;background:#ffffffb3}#history .mine{align-self:flex-end;background:#daebe5}#history small{font-size:12px;display:block;color:#4a796e}#stats{font-size:13px;min-height:20px;color:#4c776b}[hidden]{display:none!important}#error{color:#924927;margin-top:10px}body.live canvas{width:150px;height:150px}body.live #tips{display:none}
+
+header{max-width:1600px;padding:18px 4%}main{display:grid;grid-template-columns:minmax(340px,380px) 1fr;gap:28px;align-items:start;padding:0 4%;max-width:1600px}h1{font-size:25px;margin:0}canvas,body.live canvas{width:100px;height:100px}#history{max-height:33vh;font-size:15px;margin:6px 0;overflow-wrap:anywhere}#stats:empty{display:none}#hint{font-size:14px}#panel{margin-top:17px;text-align:left;font-size:14px}label{display:block;line-height:2.25;cursor:pointer}input{accent-color:#155b50}label:has(input:disabled){opacity:.5}label.sub{margin-left:21px;font-size:13px}button{padding:10px 17px;font-size:15px}.buttons{margin:16px auto}#desc{font-size:12px}aside{background:#ffffffde;border:1px solid #ccded8;border-radius:22px;text-align:left;overflow:hidden;box-shadow:0 16px 50px #224d4410;min-width:0}#bar,footer{padding:14px 24px;font-size:14px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}footer{color:#54736e;white-space:normal;font-size:13px}#display{aspect-ratio:1000/740;display:grid;place-items:center;background:white;border-block:1px solid #dce9e4}#screen{display:block;width:100%}#guide{padding:18px 6%;width:100%;max-width:560px}h2{font-size:22px;font-weight:600;margin:0 0 16px}article{padding:14px 0;border-top:1px solid #e8efec}article p{font-size:14px;margin-top:5px}article b{font-size:16px;font-weight:500}em{color:#38836c;font-style:normal;margin-right:16px;font-size:13px}#error{font-size:14px}
+@media(max-width:860px){main{grid-template-columns:1fr;max-width:660px}body.live #history{max-height:18vh}body.live canvas{width:62px;height:62px}#guide{padding:18px}header{font-size:14px}}
+
+#hands{width:100%;padding:14px;font-weight:600}#start{gap:7px}#start p{font-size:13px;line-height:1.55;margin:0 4px 6px}#start button:not(.primary){font-size:13px;padding:7px 15px}
+#screen.pad{width:auto;max-width:100%;max-height:min(57vh,550px);margin:10px auto;border-radius:16px}#display:has(.pad:not([hidden])){background:#f1f6f3}
+#panel summary{cursor:pointer} #panel>details>summary{font-size:14px;font-weight:500}#history{max-height:28vh}
+#frame{position:relative;max-width:100%;width:fit-content;overflow:hidden}#frame #screen{width:auto;max-width:100%;max-height:62vh;margin:auto}
+#mark{position:absolute;width:32px;height:32px;border:3px solid #e25e20;box-shadow:0 0 0 2px white;border-radius:50%;transform:translate(-50%,-50%);pointer-events:none}#usage{font-size:13px;padding:4px 0}
+</style>
+<header><span>灵衍　<span style="font-weight:300;opacity:.4">/</span>　实时看屏</span><small id="tag">麦克风已关闭</small></header>
+<main><div><canvas width="480" height="480"></canvas>
+<h1 id="status">边看边说，随时打断</h1><p id="hint">说出目标，看它操作。中途可以直接插话。</p>
+<section id="history" aria-live="polite"></section><div id="stats"></div>
+<section id="panel" style="padding:12px 18px;border:1px solid #accfc1;border-radius:20px;background:#ffffff90">
+<details><summary>普通对话的可选工具</summary><label><input type="checkbox" id="visual"> <b>看屏幕</b> · 把前台窗口截图发给 DeepSeek</label>
+<label class="sub"><input type="checkbox" id="pointer" disabled> 允许滚动和语音确认后的鼠标点击</label>
+<p style="font-size:12px">看屏提问或定位时发送单帧，关联 60 秒后失效。请避开隐私窗口。</p>
+<details><summary>网页搜索及其他工具</summary>
+<label><input type="checkbox" id="web"> 网页搜索和浏览 · 关键词发给必应</label>
+<label class="sub"><input type="checkbox" id="share" disabled> 提问时让 DeepSeek 阅读可见网页文字</label>
+<label><input type="checkbox" id="control"> 语音切换 Mac 应用 · 55 个</label>
+<label class="sub"><input type="checkbox" id="native" disabled> 本机读屏、滚动和有限按键</label>
+<label class="sub"><input type="checkbox" id="ocr" disabled> 按指令截取前台窗口并在本机识字</label>
+<label class="sub"><input type="checkbox" id="extra" disabled> 允许切换终端等 21 个扩展应用</label></details></details>
+</section>
+<div id="start" class="buttons"><button class="primary" id="hands">开始通用操控</button>
+<p>允许切换应用、点击和滚动。灵衍会在本机预读当前窗口控件，优先在本机定位。需要理解画面时，指令和窗口截图会经 Magpie 发给 StepFun 的 DeepSeek。请避开隐私窗口。</p>
+<button id="cloud">开始普通对话</button><button id="local">不用云端对话</button></div>
+<div id="controls" class="buttons" hidden><button id="cut">立即停止</button><button id="end" class="primary">结束对话</button></div>
+<p id="desc">中英文由本机 Qwen3-ASR 识别。云端对话经 Magpie 把提问与近期对话文字发给 StepFun。测试不限制调用次数，云端用量按服务商规则计费。网页摘录需单独勾选。开启看屏后，窗口截图也会通过 Magpie 发送至 StepFun。每次对话最多 10 分钟。</p>
+<p id="usage"></p><p id="error" role="alert"></p><button id="retry" hidden>重新检查连接</button></div>
+<aside><div id="bar">灵衍　/　窗口视觉体验</div>
+<div id="display"><div id="frame" hidden><span id="mark" hidden></span><img hidden id="screen" alt="最近一次观察的窗口画面"></div><div id="guide"><h2>可以这样试</h2>
+<article><b><em>01</em>「打开时钟，点击秒表」</b><p>说出控件名称，灵衍会先在本机定位。也可以先切到要操作的窗口，再直接说目标。</p></article>
+<article><b><em>02</em>「点击顶部的放大镜」</b><p>窗口画面会显示在这里。遇到需要确认的目标，先核对标记，再说「确认点击」。</p></article>
+<article><b><em>03</em>「往下滚，找到我要看的内容」</b><p>随时插话中断。自己接管时移动鼠标或切换窗口。已经完成的点击不会撤销。</p></article></div></div>
+<footer>每轮操作只针对一个前台窗口。请保留此页可见，网页使用另一个窗口。结束后关闭麦克风并清除画面。</footer></aside></main>
+<script>
+
+const $=id=>document.getElementById(id),token=location.hash.slice(1),ctx=document.querySelector('canvas').getContext('2d');
+let vol=0,running=false,stream,ac,ws,proc,source,reply,gen=0,session=0,residual=[],timer,cloud,waiting=0;
+let particles=Array.from({length:1500},(_,i)=>[Math.acos(1-2*(i+.5)/1500),i*2.39996]);
+function draw(t){ctx.clearRect(0,0,480,480);for(let [p,q] of particles){q+=t*.00033;let radius=156+16*Math.sin(p*4+q*3+t*.001)+Math.sin(5*q+t*.002)*10+vol*35, z=Math.sin(p)*Math.sin(q);ctx.fillStyle='rgba(12,108,92,'+(.56+z*.4)+')';ctx.beginPath();ctx.arc(240+radius*Math.sin(p)*Math.cos(q),240+radius*Math.cos(p),2+z,0,7);ctx.fill()}vol*=.94;requestAnimationFrame(draw)}requestAnimationFrame(draw);
+function state(title,hint=''){ $('status').textContent=title;$('hint').textContent=hint }
+function note(s,user=false){let line=document.createElement('div'),name=document.createElement('small');line.className=user?'mine':'';name.textContent=user?'你':'灵衍';line.append(name,document.createTextNode(s));$('history').append(line);$('history').scrollTop=$('history').scrollHeight}
+let nodes=new Set(),until=0,ready=false,lastVoice=0,line=null;
+function stopAudio(){for(const n of nodes){n.onended=null;n.stop();n.disconnect()}nodes.clear();ready=false;until=0;reply=null;line=null}
+const flags=['visual','pointer','control','native','ocr','extra','web','share'];
+function sync(){$("local").disabled=$("visual").checked;for(let [child,parent] of [['pointer','visual'],['native','control'],['extra','control'],['ocr','native'],['share','web']]){let e=$(child);e.disabled=!$(parent).checked;if(e.disabled)e.checked=false}}
+for(let f of flags){$(f).checked=false;$(f).onchange=sync}sync();
+function clearPanel(){$('frame').hidden=true;$('mark').hidden=true;$('screen').hidden=true;$('screen').removeAttribute('src');$('guide').hidden=false;$('bar').textContent='灵衍　/　窗口视觉体验'}
+function finish(msg=''){clearPanel();for(let f of flags)$(f).checked=false;sync(); $('panel').hidden=false;$('control').checked=false;session++;running=false;clearTimeout(timer);stopAudio();if(proc){proc.onaudioprocess=null;proc.disconnect();proc=null}if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}if(ac){ac.close().catch(()=>{});ac=null}if(ws){ws.onclose=null;ws.onmessage=null;ws.close();ws=null}document.body.className='';$('controls').hidden=true;$('start').hidden=false;$('desc').hidden=false;$('tag').textContent='麦克风已关闭';$('error').textContent=msg;$('stats').textContent='';$('history').replaceChildren();state('边看边说，随时打断','说出目标，看它操作。中途可以直接插话。')}
+function send(d){if(ws&&ws.readyState===1)ws.send(d)}
+function listen(){state('在听',$('tag').textContent.startsWith('通用操控')?'请直接说目标，随时插话或接管。':cloud&&$('visual').checked?'切到目标窗口后说「看屏幕」。':$('web').checked?'可以搜索、打开链接、读页面，随时插话。':$('control').checked?'试说「打开计算器」「打开词典」「回到浏览器」。':'可以接着说，不用按键。')}
+const offline='本机语音服务暂时不可用。如果连接没有恢复，请双击「启动灵衍.command」打开新页面。';
+const expired='这个页面的连接已过期。请使用「启动灵衍.command」新打开的页面。';
+let checking=0, retryTimer;
+async function health(){
+ if(!token)return {error:expired};
+ try{
+   const r=await fetch('/health',{cache:'no-store',redirect:'error',signal:AbortSignal.timeout(2300)});
+   if(!r.ok)return {error:offline};
+   const info=await r.json();
+   const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token)));
+   const fingerprint=Array.from(digest,n=>n.toString(16).padStart(2,'0')).join('');
+   return info.instance===fingerprint?info:{error:expired};
+ }catch{return {error:offline}}
+}
+function usage(n){$('usage').textContent=n==null?'':('本次服务已请求云端 '+n+' 次 · 测试不限次数')}
+function showConnection(info) {
+ usage(info.calls);
+ clearTimeout(retryTimer);
+ $('retry').hidden=!info.error;
+ $('tag').textContent=(info.error?'连接不可用':info.busy?'已有会话':'服务就绪')+' · 麦克风已关闭';
+ if(info.error){
+   $('error').textContent=info.error;
+   if(info.error===offline)retryTimer=setTimeout(refresh,3500);
+ }else if([expired,offline].includes($('error').textContent)){
+   $('error').textContent='';
+ }
+}
+async function refresh(){
+ if(running)return;
+ const id=++checking,info=await health();
+ if(!running&&checking===id)showConnection(info);
+}
+$('retry').onclick=refresh;
+window.addEventListener('focus',refresh);
+refresh();
+async function start(mode,general=false){
+ if(running)return;let control=$('control').checked;$('panel').hidden=true;running=true;let sid=++session;cloud=mode;waiting=0;gen=0;residual=[];document.body.className='live';$('start').hidden=true;$('controls').hidden=false;$('desc').hidden=true;$('error').textContent='';state('准备中','请允许使用麦克风。');
+ try{
+ ++checking; clearTimeout(retryTimer);$('retry').hidden=true;
+ state('正在检查本机服务');
+ const info=await health();
+ if(sid!==session)return;
+ if(info.error){finish(info.error);showConnection(info);return}
+ if(info.busy){finish('已有会话，请先结束另一页的对话。');return}
+ if((general||$('visual').checked)&&!info.capture){finish('当前服务缺少 macOS 录屏权限。可先使用语音对话。');return}
+ if((general||$('pointer').checked)&&!info.pointer){finish('当前服务缺少 macOS 辅助功能权限。可只勾选看屏幕。');return}
+ state('准备中','请允许使用麦克风。');
+ ac=new AudioContext({sampleRate:16000,latencyHint:'interactive'});await ac.resume();if(sid!==session)return;
+ const mic=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+ if(sid!==session){mic.getTracks().forEach(t=>t.stop());return}stream=mic;
+ mic.getAudioTracks()[0].onended=()=>{if(sid===session)finish('麦克风已断开')};
+ const socket=ws=new WebSocket('ws://'+location.host+'/live');socket.binaryType='arraybuffer';
+ ws.onclose=(e)=>{
+   if(sid!==session)return;
+   const errors={4001:'已离开获准应用或锁屏，收音已停止。',4003:expired,4008:'这次对话已超时，可以开始新对话。',1011:'语音服务发生错误，请重新开始。'};
+   finish(errors[e.code]||'语音连接中断，麦克风已关闭。请重新开始对话。');
+   refresh();
+ };
+ ws.onopen=()=>{if(sid===session)send(JSON.stringify({token,cloud,general,...Object.fromEntries(flags.map(f=>[f,$(f).checked]))}))};
+ ws.onmessage=ev=>{
+ if(sid!==session)return;
+ if(typeof ev.data!=='string'){
+ if(!reply||reply.gen!==gen)return;
+ let pcm=new Float32Array(ev.data),buf=ac.createBuffer(1,pcm.length,16000);buf.copyToChannel(pcm,0);
+ let item=reply;reply=null;
+ let node=ac.createBufferSource();node.buffer=buf;node.connect(ac.destination);node.connect(join,0,1);nodes.add(node);
+ let at=Math.max(until,ac.currentTime+0.008);until=at+buf.duration;
+ node.onended=()=>{node.disconnect();nodes.delete(node);if(session===sid&&gen===item.gen){send('played:'+item.gen+':'+item.part);if(!nodes.size&&ready)listen()}};
+ node.start(at);
+ if(item.part===0){note(item.text);line=$('history').lastChild;state('正在说话','现在可以插话。');
+ if(gen>0){const ms=Math.round(performance.now()-lastVoice+1000*(at-ac.currentTime));send('play:'+gen+':'+ms);
+ const d=item.metrics;$('stats').textContent='末次人声到安排播放约 '+(ms/1000).toFixed(2)+' 秒'+(d.cloud_first!=null?'　·　云端首字 '+d.cloud_first+' 毫秒':'');}}
+ else if(line){line.append(document.createTextNode(item.text));$('history').scrollTop=$('history').scrollHeight}
+ return}
+ let m=JSON.parse(ev.data);if(m.gen<gen)return;gen=m.gen;
+ switch(m.kind){
+ case 'target':state('已定位',m.label+' · 说「确认点击」执行');break;
+ case 'resetview':stopAudio();clearPanel();state('窗口已切换','上一轮已停下。');break;
+ case 'unbound':clearPanel();state('已解除窗口关联');break;
+ case 'scrolling':state('滚动中','直接插话即可停下。');break;
+ case 'scene':
+ case 'picture':
+   $('frame').hidden=false;$('screen').classList.remove('pad');
+   $('bar').textContent=m.title;$('screen').src='data:image/jpeg;base64,'+m.image;$('screen').hidden=false;$('guide').hidden=true;
+   $('mark').hidden=!m.point;
+   if(m.point){$('mark').style.left=(m.point[0]/10)+'%';$('mark').style.top=(m.point[1]/10)+'%'}
+   if(m.kind==='scene')state(m.title.startsWith('本机')?'本机操作':'正在看屏操作','可以插话或移动鼠标接管。');break;
+ case 'ready':usage(m.calls);$('tag').textContent=(general?'通用操控中 · ':$('visual').checked?'看屏已开启 · ':control?'控机中 · ':$('web').checked?'网页 · 收音中 · ':'收音中 · ')+(cloud?'DeepSeek':'本机语音');listen();break;
+ case 'onset':$('mark').hidden=true;stopAudio();waiting=0;state('在听你说','说完稍停一下即可。');$('stats').textContent='';break;
+ case 'decode':lastVoice=performance.now()-m.ms;state('正在听懂这句话');$('stats').textContent='检测到停顿 '+m.ms+' 毫秒';break;
+ case 'user':note(m.text,true);waiting=performance.now();break;
+ case 'waiting':usage(m.calls);state(general?'DeepSeek 正在看屏':'正在想','仍在收音，可以继续补充。');$('stats').textContent='';break;
+ case 'voice':reply=m;break;
+ case 'done':ready=true;if(!nodes.size)listen();break;
+ case 'local':cloud=false;clearPanel();$('web').checked=false;sync();$('tag').textContent='收音中 · 已切换到本机';break;
+ case 'listen':listen();break;
+ case 'notice':state('在听',m.text);break;
+ case 'end':finish();break;
+ case 'busy':finish('已有会话，请先结束另一页的对话。');break;
+ }}
+ const join=ac.createChannelMerger(2);ac.createMediaStreamSource(mic).connect(join,0,0);
+ proc=ac.createScriptProcessor(1024,2,1);join.connect(proc);proc.connect(ac.destination);
+ let x=new Float32Array(1280),n=0;
+ proc.onaudioprocess=e=>{if(sid!==session||socket.readyState!==1)return;
+ let u=e.inputBuffer.getChannelData(0),ref=e.inputBuffer.getChannelData(1);
+ if(socket.bufferedAmount>180000){finish('收音积压，请重新开始。');return}
+ for(let i=0;i<u.length;i++){x[n]=u[i];x[640+n]=ref[i];vol=Math.min(1,Math.max(vol,3*Math.abs(u[i]),Math.abs(ref[i])));if(++n===640){send(x.buffer);n=0}}};
+ timer=setTimeout(()=>finish('已达到十分钟体验时长。'),600000);
+ }catch(e){if(sid!==session)return;finish(e.name==='NotAllowedError'?'请在浏览器和系统设置中允许麦克风。':e.name==='NotFoundError'?'没有可用的麦克风，请连接后重试。':'无法启动收音，请检查设备或重新打开体验页。')}
+}
+$('hands').onclick=()=>start(true,true);$('local').onclick=()=>start(false);$('cloud').onclick=()=>start(true);$('cut').onclick=()=>{gen++;stopAudio();send('cut');listen()};$('end').onclick=()=>finish();
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&running)finish('切换页面，已停止收音。')});window.addEventListener('keydown',e=>{if(e.key==='Escape'&&running)finish()});window.addEventListener('pagehide',()=>finish());
+</script></html>

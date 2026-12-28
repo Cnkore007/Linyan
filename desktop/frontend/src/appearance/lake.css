@@ -160,6 +160,9 @@ svg {
 #orb[data-voice="transcribing"]::after {
   border-style: dashed;
 }
+#orb[data-voice="speaking"]::after {
+  border-style: solid;
+}
 aside {
   position: absolute;
   top: 343px;

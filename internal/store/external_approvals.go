@@ -59,7 +59,6 @@ func (s *Store) FreezeTaskDispatch(ctx context.Context, taskID string) error {
 	// A pause invalidates a provider response that has yet to reach the workbench.
 	_, err := s.db.ExecContext(ctx, `DELETE FROM external_action_results WHERE action_id IN (
 		SELECT actions.id FROM actions WHERE actions.task_id = ? AND actions.operation = 'external_inference'
-		AND actions.id = 'external-inference:' || actions.task_id || ':' || actions.task_revision
 		AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.id = actions.run_id))`, taskID)
 	return err
 }
@@ -78,6 +77,11 @@ func (s *Store) SaveExternalResult(ctx context.Context, actionID string, receipt
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO external_action_results (action_id, receipt_json) VALUES (?, ?)`, actionID, data)
+	return err
+}
+
+func (s *Store) DeleteExternalResult(ctx context.Context, actionID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM external_action_results WHERE action_id = ?`, actionID)
 	return err
 }
 

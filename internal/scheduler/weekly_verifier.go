@@ -8,9 +8,11 @@ import (
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
-var weeklyHeading = regexp.MustCompile(`^#{1,6}[ \t]+`)
+var weeklyHeading = regexp.MustCompile(`^#{1,6}([ \t]+|$)`)
+var weeklySetext = regexp.MustCompile(`^(?:=+|-+)$`)
 
 var weeklyReleaseClaim = regexp.MustCompile(`(?i)已经上线|已确认上线|已上线|正式上线|上线成功|上线了|已正式发布|已发布|发布成功|已部署|部署成功|已投产|已合并并关联发布回执|\b(?:shipped|went live|is live|(?:was|has been|already) (?:released|deployed))\b`)
 
@@ -88,27 +90,39 @@ func weeklySummary(summary string, forbidden []string) string {
 }
 
 func verifyWeeklyIntent(in BlindReviewInput, evidence *core.Evidence) {
-	if riskFirst, explicit := weeklyRiskOrder(in.Task.Goal); explicit {
+	riskFirst, layoutRequired := weekly.RequestedRiskOrder(in.Task.Goal)
+	if in.WeeklyIntent != nil {
+		riskFirst, layoutRequired = in.WeeklyIntent.RiskFirst, true
+	}
+	if layoutRequired {
 		want := "## 本周变更"
 		if riskFirst {
 			want = "## 风险与待确认"
 		}
 		want = weeklyRedact(want, in.ForbiddenTerms)
 		var firstSection string
-		for i, raw := range strings.Split(strings.TrimSpace(in.Artifact.Content), "\n") {
+		var previous string
+		for i, raw := range strings.Split(strings.Trim(in.Artifact.Content, "\r\n"), "\n") {
 			line := strings.TrimSpace(raw)
-			if i == 0 && strings.HasPrefix(line, "# ") {
+			if i == 0 && strings.HasPrefix(raw, "# ") {
 				continue
 			}
-			if weeklyHeading.MatchString(line) || strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			indent := len(raw) - len(strings.TrimLeft(raw, " "))
+			if indent >= 4 || strings.HasPrefix(raw, "\t") || strings.HasPrefix(line, "<") ||
+				strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") ||
+				(previous != "" && weeklySetext.MatchString(line)) {
+				break
+			}
+			if weeklyHeading.MatchString(line) {
 				firstSection = line
 				break
 			}
+			previous = line
 		}
 		if firstSection != want || firstSection == "" {
 			evidence.Verdict = "fail"
 			evidence.Findings = append(evidence.Findings, core.EvidenceFinding{
-				Severity: "error", Code: "WEEKLY_SECTION_ORDER", Message: "草稿首节与本次要求的顺序不符",
+				Severity: "error", Code: "WEEKLY_SECTION_ORDER", Message: "草稿首节与本次确认的顺序不符",
 				Recommendation: "将本次要求优先的章节移到正文开头",
 			})
 		} else {
@@ -132,7 +146,8 @@ func verifyWeeklyClaims(in BlindReviewInput, evidence *core.Evidence, repaired s
 	if asOf.IsZero() {
 		asOf = in.Artifact.CreatedAt
 	}
-	rows := weeklyReportRows(in.Task, asOf, in.RawCommits, in.ReleaseReceipts, in.LocalSourceInput)
+	window := weekly.ReviewWindow(in.Task, asOf, in.WeeklyIntent)
+	rows := weeklyReportRowsInWindow(in.Task, window, in.RawCommits, in.ReleaseReceipts, in.LocalSourceInput)
 	if len(rows) == 0 {
 		evidence.UnverifiedItems = append(evidence.UnverifiedItems, "未找到可逐项核对的本期变更记录")
 		if evidence.Verdict == "pass" {
@@ -303,13 +318,13 @@ func weeklyReportFraming(line string, in BlindReviewInput, localSources bool) bo
 		return false
 	}
 	switch line {
-	case "- 未读取到符合条件的文本文件。", "- 过去七天无提交记录。", "- 已达到本地读取上限，仅列出已读取部分。":
+	case "- 未读取到符合条件的文本文件。", "- 过去七天无提交记录。", "- 本期无提交记录。", "- 已达到本地读取上限，仅列出已读取部分。":
 		return true
 	}
 	for _, ref := range in.Artifact.Sources {
 		ref = weeklyRedact(ref, in.ForbiddenTerms)
 		if (strings.HasPrefix(ref, "local-folder-") && line == "### 文件夹摘录（"+ref+"）") ||
-			(strings.HasPrefix(ref, "local-git-") && line == "### Git 提交记录 · 过去七天（"+ref+"）") {
+			(strings.HasPrefix(ref, "local-git-") && (line == "### Git 提交记录 · 过去七天（"+ref+"）" || line == "### Git 提交记录 · 本期（"+ref+"）")) {
 			return true
 		}
 	}

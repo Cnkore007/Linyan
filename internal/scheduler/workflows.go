@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 // CommitEntry represents a single change record deduplicated locally before drafting.
@@ -63,6 +64,9 @@ const (
 )
 
 func weeklyScopeLine(task core.Task, timeRange string) string {
+	if label := weekly.PeriodLabel(task); label != "" && timeRange == "" {
+		timeRange = label
+	}
 	if timeRange == "" {
 		timeRange = "本周"
 	}

@@ -59,9 +59,10 @@ type DraftPreview struct {
 }
 
 type DraftVersion struct {
-	Version   int       `json:"version"`
-	Content   string    `json:"content"`
-	CreatedAt time.Time `json:"created_at"`
+	Version       int       `json:"version"`
+	Content       string    `json:"content"`
+	ContentSHA256 string    `json:"content_sha256"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 type DraftHistory struct {
@@ -205,7 +206,8 @@ func (s *Store) GetDraftHistory(ctx context.Context, taskID, artifactID string) 
 		if err != nil {
 			return err
 		}
-		history.Versions = []DraftVersion{{artifact.Version, artifact.Content, artifact.CreatedAt}}
+		history.Versions = []DraftVersion{{Version: artifact.Version, Content: artifact.Content,
+			ContentSHA256: artifact.ContentSHA256, CreatedAt: artifact.CreatedAt}}
 		rows, err := tx.db.QueryContext(ctx, `SELECT version, content, created_at, undoable FROM artifact_edit_history
 			WHERE artifact_id = ? ORDER BY version DESC`, artifactID)
 		if err != nil {
@@ -220,6 +222,8 @@ func (s *Store) GetDraftHistory(ctx context.Context, taskID, artifactID string) 
 				return err
 			}
 			version.CreatedAt = parseTime(created)
+			digest := sha256.Sum256([]byte(version.Content))
+			version.ContentSHA256 = hex.EncodeToString(digest[:])
 			history.Versions = append(history.Versions, version)
 			history.CanUndo = history.CanUndo || (undoable && !artifact.Accepted)
 		}
@@ -257,6 +261,29 @@ func (s *Store) editableDraft(ctx context.Context, taskID, artifactID string, ve
 	if artifact.Accepted {
 		return artifact, ErrDraftAccepted
 	}
+	return artifact, nil
+}
+
+// GetDraftVersion returns the recorded bytes for an exact artifact version.
+// Historical versions keep the artifact's scope, title, and source references.
+func (s *Store) GetDraftVersion(ctx context.Context, taskID, artifactID string, version int) (core.Artifact, error) {
+	artifact, err := s.readDraft(ctx, taskID, artifactID)
+	if err != nil || artifact.Version == version {
+		return artifact, err
+	}
+	var created string
+	err = s.db.QueryRowContext(ctx, `SELECT content, created_at FROM artifact_edit_history
+		WHERE artifact_id = ? AND version = ?`, artifactID, version).Scan(&artifact.Content, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.Artifact{}, ErrDraftNotFound
+	}
+	if err != nil {
+		return core.Artifact{}, err
+	}
+	artifact.Version = version
+	artifact.CreatedAt = parseTime(created)
+	sum := sha256.Sum256([]byte(artifact.Content))
+	artifact.ContentSHA256 = hex.EncodeToString(sum[:])
 	return artifact, nil
 }
 

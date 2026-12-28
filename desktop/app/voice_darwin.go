@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -33,7 +34,7 @@ func newDesktopVoice() *DesktopVoice {
 	if !filepath.IsAbs(models) {
 		models = ""
 	}
-	return &DesktopVoice{platform: localVoice{models: models}}
+	return &DesktopVoice{platform: localVoice{models: models}, continuousEnabled: voiceAcceptanceBuild}
 }
 
 func (p localVoice) asrReady() bool {
@@ -64,13 +65,15 @@ func (p localVoice) modelsExist(files ...string) bool {
 }
 
 func (p localVoice) status() VoiceStatus {
-	status := VoiceStatus{Supported: true, Ready: p.asrReady(), FeedbackReady: p.ttsReady(), State: "idle"}
+	status := VoiceStatus{Supported: true, Ready: p.asrReady(), FeedbackReady: p.ttsReady(), State: "idle", MicrophoneState: voiceaudio.MicrophoneState()}
 	if !status.Ready {
 		status.State = "unavailable"
 		status.Message = "请先安装本机语音模型。"
 	}
 	return status
 }
+
+func (localVoice) microphoneAvailable() bool { return voiceaudio.MicrophoneState() == "available" }
 
 func (localVoice) epoch() uint64                   { return voiceaudio.Epoch() }
 func (localVoice) start(token, epoch uint64) error { return voiceaudio.Start(token, epoch) }
@@ -85,6 +88,46 @@ func (localVoice) play(token, epoch uint64, samples []float32, rate int) error {
 func (localVoice) isPlaying(token uint64) bool { return voiceaudio.IsPlaying(token) }
 func (localVoice) stopPlayback()               { voiceaudio.StopPlayback() }
 
+func (localVoice) startContinuous(token, epoch uint64) error {
+	return voiceaudio.StartContinuous(token, epoch)
+}
+func (localVoice) readContinuous(token uint64, dst []float32) (int, error) {
+	return voiceaudio.ReadContinuous(token, dst)
+}
+
+func (p localVoice) silero(maximum float32) *sherpa.VoiceActivityDetector {
+	return sherpa.NewVoiceActivityDetector(&sherpa.VadModelConfig{
+		SileroVad: sherpa.SileroVadModelConfig{
+			Model: filepath.Join(p.models, "silero_vad_v5.onnx"), Threshold: 0.5,
+			MinSilenceDuration: 0.55, MinSpeechDuration: 0.10, WindowSize: speechFrameSize, MaxSpeechDuration: maximum,
+		},
+		SampleRate: speechSampleRate, NumThreads: 1, Provider: "cpu",
+	}, 32)
+}
+
+type localVoiceDetector struct{ vad *sherpa.VoiceActivityDetector }
+
+func (p localVoice) newDetector() (voiceDetector, error) {
+	vad := p.silero(15)
+	if vad == nil {
+		return nil, errors.New("无法加载本机语音检测模型。")
+	}
+	return localVoiceDetector{vad: vad}, nil
+}
+
+func (d localVoiceDetector) frame(samples []float32) (bool, []float32) {
+	d.vad.AcceptWaveform(samples)
+	speaking := d.vad.IsSpeech()
+	if d.vad.IsEmpty() {
+		return speaking, nil
+	}
+	segment := d.vad.Front()
+	d.vad.Pop()
+	return speaking, segment.Samples
+}
+
+func (d localVoiceDetector) close() { sherpa.DeleteVoiceActivityDetector(d.vad) }
+
 func (p localVoice) transcribe(samples []float32) (string, error) {
 	if len(samples) < speechFrameSize {
 		return "", errors.New("录音过短，请重新按住说话。")
@@ -92,13 +135,7 @@ func (p localVoice) transcribe(samples []float32) (string, error) {
 	if !p.asrReady() {
 		return "", errors.New("本机转写模型不可用，请检查模型安装。")
 	}
-	vad := sherpa.NewVoiceActivityDetector(&sherpa.VadModelConfig{
-		SileroVad: sherpa.SileroVadModelConfig{
-			Model: filepath.Join(p.models, "silero_vad_v5.onnx"), Threshold: 0.5,
-			MinSilenceDuration: 0.55, MinSpeechDuration: 0.10, WindowSize: speechFrameSize, MaxSpeechDuration: 30,
-		},
-		SampleRate: speechSampleRate, NumThreads: 1, Provider: "cpu",
-	}, 32)
+	vad := p.silero(30)
 	if vad == nil {
 		return "", errors.New("无法加载本机语音检测模型。")
 	}
@@ -119,6 +156,10 @@ func (p localVoice) transcribe(samples []float32) (string, error) {
 		return "", errors.New("未检测到清晰的人声，请重试。")
 	}
 
+	return p.decodeSpeech(samples)
+}
+
+func (p localVoice) decodeSpeech(samples []float32) (string, error) {
 	path := filepath.Join(p.models, senseVoiceDir)
 	recognizer := sherpa.NewOfflineRecognizer(&sherpa.OfflineRecognizerConfig{
 		FeatConfig: sherpa.FeatureConfig{SampleRate: speechSampleRate, FeatureDim: 80},
@@ -148,6 +189,10 @@ func (p localVoice) transcribe(samples []float32) (string, error) {
 }
 
 func (p localVoice) synthesize(text string) ([]float32, int, error) {
+	return p.synthesizeContext(context.Background(), text)
+}
+
+func (p localVoice) synthesizeContext(ctx context.Context, text string) ([]float32, int, error) {
 	if !p.ttsReady() {
 		return nil, 0, errors.New("本机朗读模型不可用，请检查模型安装。")
 	}
@@ -168,7 +213,16 @@ func (p localVoice) synthesize(text string) ([]float32, int, error) {
 		return nil, 0, errors.New("无法加载本机朗读模型。")
 	}
 	defer sherpa.DeleteOfflineTts(tts)
-	generated := tts.Generate(text, 0, 1)
+	if ctx.Err() != nil {
+		return nil, 0, ctx.Err()
+	}
+	generated := tts.GenerateWithCallback(text, 0, 1, func([]float32) bool { return ctx.Err() == nil })
+	if ctx.Err() != nil {
+		if generated != nil {
+			clear(generated.Samples)
+		}
+		return nil, 0, ctx.Err()
+	}
 	if generated == nil || len(generated.Samples) == 0 {
 		return nil, 0, errors.New("暂时无法生成语音反馈。")
 	}

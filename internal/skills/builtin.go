@@ -14,7 +14,7 @@ var builtinSkillMarkdowns = []builtinSkillDef{
 		scope: string(core.ScopePersonal),
 		content: `---
 name: 客户周报
-version: 1.0.0
+version: 1.1.0
 description: 根据本周提交、验收记录和客户上期口径整理本地周报草稿，无发布回执时保留待确认状态。
 triggers: 周报, 客户周报, 本周改动, 交付报告, weekly report, report
 anti_triggers: 视频, 短片, 报销, 发票
@@ -23,6 +23,8 @@ offline_capable: true
 ---
 
 # 客户周报 · 执行步骤
+
+默认周报顺序：变更优先
 
 1. 先定位当前项目范围与该客户上期已采纳的终稿；找不到终稿就明确标注缺项，绝不借用其他客户报告。
 2. 遵循该客户已确认的版式偏好（例如「先列风险，再列变更」）。

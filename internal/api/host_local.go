@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/eval"
 	"github.com/Cnkore007/Linyan/internal/scheduler"
 )
 
@@ -74,6 +75,9 @@ func visibleTasks(tasks []core.Task) []core.Task {
 func (s *Server) visibleWaiting(ctx context.Context, items []core.WaitingItem) []core.WaitingItem {
 	visible := make([]core.WaitingItem, 0, len(items))
 	for _, item := range items {
+		if item.Kind == eval.ReplayWaitingKind {
+			continue
+		}
 		task, err := s.store.GetTask(ctx, item.TaskID)
 		if err == nil && (task == nil || !scheduler.HasLocalSources(*task)) {
 			visible = append(visible, item)

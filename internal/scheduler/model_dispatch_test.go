@@ -14,6 +14,7 @@ import (
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/localsource"
 	"github.com/Cnkore007/Linyan/internal/runtime"
+	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
 )
 
@@ -400,11 +401,17 @@ func TestCloudStepApprovalBindsPurposeAndTaskBudget(t *testing.T) {
 		t.Fatalf("planning consent claimed a draft: %v", err)
 	}
 	opts.ExternalStep = externalPlanning
+	encodedGraph, err := json.Marshal(defaultExecutionGraph(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.resultText = string(encodedGraph)
 	plan, err := sc.RunTask(ctx, task.ID, opts)
 	if err != nil || plan.ExternalStepResult == nil || plan.ExternalStepResult.OperationID != preview.OperationID ||
 		plan.Artifact.ID != "" || adapter.prompt != preview.Prompt {
 		t.Fatalf("invalid planning result: %+v, %v", plan, err)
 	}
+	adapter.resultText = ""
 	preview, err = sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 24, externalDraft)
 	if err != nil {
 		t.Fatal(err)
@@ -416,6 +423,122 @@ func TestCloudStepApprovalBindsPurposeAndTaskBudget(t *testing.T) {
 	}
 	if _, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 24, externalReview); err == nil || adapter.calls.Load() != 2 {
 		t.Fatalf("review exceeded the cumulative cap: %v", err)
+	}
+}
+
+func TestCloudPlannerRejectsUnsupportedGraphAndKeepsLocalFallback(t *testing.T) {
+	for _, variant := range []string{"unknown field", "duplicate step", "external capability", "invalid dependency", "unlisted skill"} {
+		t.Run(variant, func(t *testing.T) {
+			sc, st, _ := newTestScheduler(t)
+			defer st.Close()
+			ctx := context.Background()
+			task, err := sc.CreateTask(ctx, core.Task{Title: "draft", Goal: "Summarize the task", BudgetCapCents: 24})
+			if err != nil {
+				t.Fatal(err)
+			}
+			graph := defaultExecutionGraph("")
+			switch variant {
+			case "duplicate step":
+				graph.Steps[1].ID = graph.Steps[0].ID
+			case "external capability":
+				graph.Steps[1].Capabilities = []string{"publish"}
+			case "invalid dependency":
+				graph.Steps[1].DependsOn = []string{"verify"}
+			case "unlisted skill":
+				graph.SkillID = "unlisted"
+			}
+			encoded, err := json.Marshal(graph)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if variant == "unknown field" {
+				encoded = append([]byte(`{"tools":["send"],`), encoded[1:]...)
+			}
+			adapter := &externalDispatchFixture{LocalDeterministicAdapter: runtime.NewLocalDeterministicAdapter("fixture"), resultText: string(encoded)}
+			sc.router.SetConfiguredModel(adapter)
+			preview, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 24, externalPlanning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := RunOptions{PreferredEngineID: runtime.ConfiguredExternalID, ExpectedModelSettingsRevision: "approved-fixture",
+				ExternalApprovalToken: preview.ApprovalToken, ExternalStep: externalPlanning, AllowUpload: true, AllowPaidCall: true, BudgetCapCents: 24}
+			if _, err := sc.RunTask(ctx, task.ID, opts); !errors.Is(err, errInvalidExecutionGraph) {
+				t.Fatalf("invalid graph error = %v", err)
+			}
+			if saved, err := st.GetExternalResult(ctx, preview.OperationID); err != nil || saved != nil {
+				t.Fatalf("invalid planner body reached durable results: %v, %v", saved != nil, err)
+			}
+			if graph, err := sc.ExecutionGraphStatus(ctx, task.ID); err != nil || graph.Status != "unplanned" {
+				t.Fatalf("invalid plan changed graph status: %+v, %v", graph, err)
+			}
+			if result, err := sc.RunTask(ctx, task.ID, RunOptions{}); err != nil || result.Artifact.ID == "" || adapter.calls.Load() != 1 {
+				t.Fatalf("local fallback failed: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestCloudApprovedWriterLoadsOnlySelectedSkill(t *testing.T) {
+	sc, st, _ := newTestScheduler(t)
+	defer st.Close()
+	ctx := context.Background()
+	const body = "Use a two-column comparison followed by a decision."
+	registry := skills.NewRegistry(st, nil)
+	for _, skill := range []skills.Skill{
+		{ID: "comparison", Name: "comparison", Scope: "project:fixture", Description: "Compare choices", Body: body},
+		{ID: "other-comparison", Name: "comparison", Scope: "project:other", Description: "Other scope metadata", Body: "Other scope body"},
+	} {
+		skill.Enabled, skill.ScriptsDisabled, skill.OfflineCapable = true, true, true
+		if err := registry.Upsert(ctx, skill); err != nil {
+			t.Fatal(err)
+		}
+	}
+	encoded, err := json.Marshal(defaultExecutionGraph("comparison"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &externalDispatchFixture{LocalDeterministicAdapter: runtime.NewLocalDeterministicAdapter("fixture"), resultText: string(encoded)}
+	sc.router.SetConfiguredModel(adapter)
+	task, err := sc.CreateTask(ctx, core.Task{Title: "comparison", Goal: "Compare choices", Scope: "project:fixture", BudgetCapCents: 36})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planPreview, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 36, externalPlanning)
+	if err != nil || !strings.Contains(planPreview.Prompt, "Compare choices") || strings.Contains(planPreview.Prompt, body) || strings.Contains(planPreview.Prompt, "Other scope") {
+		t.Fatalf("wrong planning projection: %+v, %v", planPreview, err)
+	}
+	opts := RunOptions{PreferredEngineID: runtime.ConfiguredExternalID, ExpectedModelSettingsRevision: "approved-fixture", ExternalApprovalToken: planPreview.ApprovalToken,
+		ExternalStep: externalPlanning, AllowUpload: true, AllowPaidCall: true, BudgetCapCents: 36}
+	if _, err := sc.RunTask(ctx, task.ID, opts); err != nil {
+		t.Fatal(err)
+	}
+	draftPreview, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 36, externalDraft)
+	if err != nil || !strings.Contains(draftPreview.Prompt, body) || strings.Contains(draftPreview.Prompt, "Other scope") {
+		t.Fatalf("wrong writer projection: %+v, %v", draftPreview, err)
+	}
+	opts.ExternalStep, opts.ExternalApprovalToken = externalDraft, draftPreview.ApprovalToken
+	adapter.resultText = "A comparison with a proposed decision."
+	result, err := sc.RunTask(ctx, task.ID, opts)
+	if err != nil || result.Artifact.ID == "" || adapter.prompt != draftPreview.Prompt {
+		t.Fatalf("approved writer failed: %+v, %v", result, err)
+	}
+	if replay, err := sc.RunTask(ctx, task.ID, opts); err != nil || replay.Artifact.ID != result.Artifact.ID || adapter.calls.Load() != 2 {
+		t.Fatalf("writer replay did not reuse durable result: %+v, %v", replay, err)
+	}
+	if _, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 36, externalPlanning); err == nil {
+		t.Fatal("planning should not replace an executed graph")
+	}
+	status, err := sc.ExecutionGraphStatus(ctx, task.ID)
+	if err != nil || len(status.Steps) != 4 || status.Steps[2].SkillID != "comparison" || status.Steps[2].Status != "completed" {
+		t.Fatalf("wrong writer checkpoint: %+v, %v", status, err)
+	}
+	evidence := result.Evidence
+	evidence.ArtifactVersion++
+	if err := st.InsertEvidence(ctx, evidence); err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := sc.RunTask(ctx, task.ID, opts); !errors.Is(err, errGraphInputsChanged) || replay.Artifact.ID != "" || adapter.calls.Load() != 2 {
+		t.Fatalf("writer replay accepted mismatched evidence: %+v, %v", replay, err)
 	}
 }
 
@@ -511,7 +634,8 @@ func TestCloudWeeklyBindsSelectedEvidenceAndPublishesVerifiedDraft(t *testing.T)
 		t.Fatal(err)
 	}
 	task, err := sc.CreateCloudWeeklyTask(ctx, core.Task{Title: "项目周报", Goal: "风险放最前面，先给我看，别发。",
-		Scope: "project:example", Kind: core.TaskKindWeeklyReport, BudgetCapCents: 36}, selected)
+		Scope: "project:example", Kind: core.TaskKindWeeklyReport, BudgetCapCents: 36,
+		Metadata: map[string]any{"customer_id": "customer-b"}}, selected)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,9 +651,32 @@ func TestCloudWeeklyBindsSelectedEvidenceAndPublishesVerifiedDraft(t *testing.T)
 	if strings.Contains(preview.Prompt, "must stay local") || strings.Contains(preview.Prompt, root) || !strings.Contains(preview.Prompt, "增加周报功能") {
 		t.Fatal("preview did not isolate structured evidence")
 	}
-	writeChange("更新周报功能")
 	opts := RunOptions{PreferredEngineID: runtime.ConfiguredExternalID, ExpectedModelSettingsRevision: "approved-fixture",
 		ExternalApprovalToken: preview.ApprovalToken, ExternalStep: externalDraft, AllowUpload: true, AllowPaidCall: true, BudgetCapCents: 36}
+	tokenDigest := digestString(preview.ApprovalToken)
+	preview.ApprovalToken = ""
+	binding := preview.binding()
+	if pending, err := st.HasExternalApproval(ctx, tokenDigest, task.ID, task.Revision, binding); err != nil || !pending {
+		t.Fatalf("customer B preview did not save a pending approval: %v", err)
+	}
+	customerA := "customer-a"
+	revised, _, err := sc.ReviseTaskRevision(ctx, task.ID, "", false, nil, task.Revision, &customerA)
+	if err != nil || revised.Revision != task.Revision+1 || revised.Metadata["customer_id"] != customerA {
+		t.Fatalf("customer A revision failed: %+v, %v", revised, err)
+	}
+	if pending, err := st.HasExternalApproval(ctx, tokenDigest, task.ID, task.Revision, binding); err != nil || pending {
+		t.Fatalf("customer B approval survived the revision: %v", err)
+	}
+	if _, err := sc.RunTask(ctx, task.ID, opts); !errors.Is(err, errExternalApproval) || adapter.calls.Load() != 0 {
+		t.Fatalf("customer B approval was reusable after revision: %v", err)
+	}
+	task = revised
+	preview = newPreview()
+	if preview.TaskRevision != task.Revision {
+		t.Fatalf("new preview bound revision %d, want %d", preview.TaskRevision, task.Revision)
+	}
+	opts.ExternalApprovalToken = preview.ApprovalToken
+	writeChange("更新周报功能")
 	if _, err := sc.RunTask(ctx, task.ID, opts); err == nil || adapter.calls.Load() != 0 {
 		t.Fatalf("changed evidence reached the provider: %v", err)
 	}
@@ -543,6 +690,14 @@ func TestCloudWeeklyBindsSelectedEvidenceAndPublishesVerifiedDraft(t *testing.T)
 	result, err := sc.RunTask(ctx, task.ID, opts)
 	if err != nil || result.Artifact.ID == "" || !cloudWeeklyDraftVerified(result.Evidence) || !strings.Contains(result.Artifact.Content, "更新周报功能") {
 		t.Fatalf("verified weekly draft missing: %+v, %v", result, err)
+	}
+	const missingTemplateWarning = "未找到该客户上期已采纳终稿，当前使用通用结构，版式待确认"
+	if result.Evidence.Verdict != "warn" || !strings.Contains(strings.Join(result.Evidence.UnverifiedItems, "\n"), missingTemplateWarning) {
+		t.Fatalf("missing template warning was not verified: %+v", result.Evidence)
+	}
+	inputs, err := st.GetWeeklyReviewInputs(ctx, result.Artifact.ID)
+	if err != nil || inputs == nil || !inputs.MissingTemplate {
+		t.Fatalf("missing template was not saved for review replay: %+v, %v", inputs, err)
 	}
 	review, err := sc.PreviewExternalStep(ctx, task.ID, "approved-fixture", 36, externalReview)
 	if err != nil || !strings.Contains(review.Prompt, result.Artifact.Content) {

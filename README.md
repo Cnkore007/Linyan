@@ -56,6 +56,31 @@ go run ./cmd/linyan-daemon --static-dir desktop/frontend/dist
 - **推理模型**　在「系统」选择离线、本机 Ollama / MLX 或外部 API。外部 API 密钥保存于系统钥匙串，每次使用外部服务前确认服务、上传范围及付费授权。
 - **备份与恢复**　在「备份附件」添加本机文件，在「离线备份与换机」预览并恢复 `.linyan` 归档。定期加密备份的口令保存在系统钥匙串。
 
+### 实时语音与通用控屏（Apple Silicon Mac）
+
+[独立模块源码](desktop/live-screen)可单独运行，尚未集成到桌面安装包。需要 Google Chrome、Xcode 命令行工具和 Python 3.12。本机负责语音识别、语音合成、辅助功能控件定位和 OCR。通用操控需要麦克风、屏幕录制和辅助功能权限，支持插话停止。已经发出的点击无法通过停止撤销。
+
+在模块目录准备以下本机资源。模型需要自行按各自许可获取，仓库不包含权重、录音或服务凭据。
+
+| 相对位置 | 内容 |
+|---|---|
+| `models/qasr/` | Qwen3-ASR-0.6B 的 MLX 8 位模型，包括配置、权重和分词器 |
+| `models/matcha-icefall-zh-en/` | Matcha 中英模型包，包括 `model-steps-3.onnx`、词典、音素表、中文 FST 和 `espeak-ng-data` |
+| `models/english/` | Piper 的 `en_US-lessac-medium.onnx` 和配套 `tokens.txt` |
+| `models/` | `vocos-16khz-univ.onnx` 和 `silero_vad_v5.onnx` |
+| 模块根目录 | `duplexturn_nano_v21_eou_int8.onnx` 和 `duplexturn_nano_v21_duplex_int8.onnx` |
+
+```bash
+cd desktop/live-screen
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python make_lex.py
+./build-screen.command
+./启动灵衍.command
+```
+
+构建脚本编译 Swift 工具并在本机生成应用清单。选择「不用云端对话」可先测试本机语音。启用云端前，需配置本机 Magpie 的 `127.0.0.1:3425/v1/chat/completions` 和 StepFun 的 `stepfun-cn/deepseek-v4.1-flash`。普通云端对话会发送问题和近期对话文本。选择「开始通用操控」后，视觉推理还会按需发送当前前台窗口截图和操作进度。请避开隐私窗口。测试服务不限制累计请求次数，先在服务商侧确认费用与预算。
+
 ### 命令行（CLI）
 
 ```bash

@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/localsource"
+	"github.com/Cnkore007/Linyan/internal/store"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 const cloudWeeklyMetadata = "cloud_weekly_stages"
@@ -40,12 +43,15 @@ type cloudWeeklyInput struct {
 	AsOf     time.Time `json:"as_of"`
 	Changes  []string  `json:"changes"`
 	Receipts []string  `json:"receipts"`
+
+	readerOutputs map[string]string
+	sourceCount   int
 }
 
 // collectCloudWeeklyInput snapshots only validated evidence in the current project.
 // Directory paths, generic excerpts, remembered rules and history stay local.
-func collectCloudWeeklyInput(ctx context.Context, task core.Task, step string) (*cloudWeeklyInput, error) {
-	if !allowsCloudWeekly(task) || step != externalDraft && step != "" {
+func collectCloudWeeklyInput(ctx context.Context, task core.Task, step string, graph executionGraph) (*cloudWeeklyInput, error) {
+	if !allowsCloudWeekly(task) || step != externalPlanning && step != externalDraft && step != "" {
 		return nil, nil
 	}
 	selections, err := taskLocalSources(task)
@@ -53,13 +59,38 @@ func collectCloudWeeklyInput(ctx context.Context, task core.Task, step string) (
 		return nil, err
 	}
 	asOf := task.CreatedAt.UTC()
-	snapshots, err := localsource.Collect(ctx, selections, asOf.AddDate(0, 0, -7))
+	readers := graph.readers()
+	window := weekly.EvidenceWindow(task, asOf)
+	var snapshots []localsource.Snapshot
+	var readerOutputs map[string]string
+	if len(readers) != 0 && len(readers[0].SourceIndexes) != 0 {
+		if !validGraphReaderGroups(readers, len(selections)) {
+			return nil, errGraphInputsChanged
+		}
+		groups := make([][]int, 0, len(readers))
+		for _, reader := range readers {
+			groups = append(groups, reader.SourceIndexes)
+		}
+		snapshots, err = localsource.CollectGroups(ctx, selections, groups, window.Start, window.EndExclusive())
+		if err == nil {
+			readerOutputs = make(map[string]string, len(readers))
+			for _, reader := range readers {
+				group := make([]localsource.Snapshot, 0, len(reader.SourceIndexes))
+				for _, index := range reader.SourceIndexes {
+					group = append(group, snapshots[index-1])
+				}
+				readerOutputs[reader.ID] = graphDigest(group)
+			}
+		}
+	} else {
+		snapshots, err = localsource.CollectWindow(ctx, selections, window.Start, window.EndExclusive())
+	}
 	if err != nil {
 		return nil, err
 	}
 	_, raw, _ := localEvidence(snapshots)
-	rows := weeklyReportRows(task, asOf, nil, nil, raw)
-	input := &cloudWeeklyInput{AsOf: asOf}
+	rows := weeklyReportRowsInWindow(task, window, nil, nil, raw)
+	input := &cloudWeeklyInput{AsOf: asOf, readerOutputs: readerOutputs, sourceCount: len(selections)}
 	seenReceipts := make(map[string]bool)
 	for _, row := range rows {
 		if row.Conflict {
@@ -84,17 +115,22 @@ func collectCloudWeeklyInput(ctx context.Context, task core.Task, step string) (
 			input.Receipts = append(input.Receipts, string(data))
 		}
 	}
-	if len(input.Changes) == 0 {
-		return nil, errors.New("当前项目最近七天没有可预览的结构化合并记录")
+	if len(input.Changes) == 0 && step != externalPlanning {
+		return nil, errors.New("当前项目所选范围没有可预览的结构化合并记录")
 	}
 	return input, nil
 }
 
-func (input cloudWeeklyInput) addDraftFields(preview *ExternalApprovalPreview, task core.Task) {
+func (input cloudWeeklyInput) addDraftFields(preview *ExternalApprovalPreview, task core.Task, intent *store.WeeklyIntentSnapshot) {
 	rows := weeklyReportRows(task, input.AsOf, input.Changes, input.Receipts, nil)
 	const instruction = "按下列已核对的 Markdown 结构起草中文版周报。保留每条记录的状态、来源链接和风险节顺序，只调整叙述。没有正式上线回执的变更只能写为已合并，待确认上线。只生成草稿。"
 	riskFirst, _, _ := resolveWeeklyRiskOrder(task, nil, false)
-	layout := buildWeeklyReportDraft(task, rows, riskFirst, false, "", nil, "", "")
+	hasTemplate := false
+	if intent != nil {
+		riskFirst = intent.RiskFirst
+		hasTemplate = !slices.Contains(intent.MissingInputs, "adopted_weekly_template")
+	}
+	layout := buildWeeklyReportDraft(task, rows, riskFirst, hasTemplate, "", nil, "", "")
 	preview.Fields = append(preview.Fields,
 		ExternalInputField{Name: "instructions", Value: instruction},
 		ExternalInputField{Name: "evidence_layout", Value: layout},

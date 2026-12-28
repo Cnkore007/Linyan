@@ -15,7 +15,9 @@ import (
 
 // SetModelSettings registers host-local settings routes before serving requests.
 func (s *Server) SetModelSettings(settings *modelsettings.Service) {
+	s.evolutionProposals.settings = settings
 	s.registerSetupActions(settings)
+	s.registerModelComparison(settings)
 	s.registerExternalPreview(settings)
 	s.mux.HandleFunc("POST /api/device/connectivity", func(w http.ResponseWriter, r *http.Request) {
 		if !requireHostLocalRequest(w, r) {

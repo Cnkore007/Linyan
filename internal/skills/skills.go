@@ -73,6 +73,8 @@ type SelectCandidate struct {
 type SelectionResult struct {
 	SelectedID          string            `json:"selected_id"` // "none" when no skill is needed
 	SelectedName        string            `json:"selected_name,omitempty"`
+	SelectedVersion     string            `json:"selected_version,omitempty"`
+	SelectedDigest      string            `json:"selected_digest,omitempty"`
 	Body                string            `json:"body,omitempty"`
 	Candidates          []SelectCandidate `json:"candidates"`
 	FullInjectionBytes  int               `json:"full_injection_bytes"`
@@ -104,7 +106,17 @@ func (r *Registry) SeedBuiltins(ctx context.Context) error {
 			return err
 		}
 		if existing != nil {
-			// Only upgrade the two unmodified bundled texts. Retain local edits and toggles.
+			// Upgrade the prior bundled weekly body while preserving local edits and toggles.
+			if sk.ID == "weekly-report" && existing.SourcePath == sk.SourcePath && existing.Version == "1.0.0" {
+				digest := fmt.Sprintf("%x", sha256.Sum256([]byte(existing.Description+"\n"+existing.Body)))
+				if digest == "1e74833bcb54c7718bd13b422611951096c9675d15a62bb851c3712bf99e3f0c" {
+					existing.Version, existing.Body, existing.UpdatedAt = sk.Version, sk.Body, time.Now().UTC()
+					if err := r.Upsert(ctx, *existing); err != nil {
+						return err
+					}
+				}
+			}
+			// Upgrade only the two unmodified bundled short-video texts.
 			if sk.ID == "short-video-plan" && existing.SourcePath == sk.SourcePath && existing.Version == "1.0.0" {
 				digest := fmt.Sprintf("%x", sha256.Sum256([]byte(existing.Description+"\n"+existing.Body)))
 				switch digest {
@@ -266,6 +278,30 @@ func (r *Registry) Upsert(ctx context.Context, sk Skill) error {
 	if sk.Version == "" {
 		sk.Version = "1.0.0"
 	}
+	return r.store.AssetTransaction(ctx, func(tx *store.Store) error {
+		reg := NewRegistry(tx, r.ranker)
+		previous, err := reg.Get(ctx, sk.ID)
+		if err != nil {
+			return err
+		}
+		next := NewRevision(sk, "")
+		if previous != nil {
+			parent := NewRevision(*previous, "")
+			if _, err := reg.saveRevision(ctx, parent); err != nil {
+				return err
+			}
+			if parent.Digest != next.Digest {
+				next.ParentDigest = parent.Digest
+			}
+		}
+		if _, err := reg.saveRevision(ctx, next); err != nil {
+			return err
+		}
+		return reg.writeSkill(ctx, sk)
+	})
+}
+
+func (r *Registry) writeSkill(ctx context.Context, sk Skill) error {
 	trig, _ := json.Marshal(sk.Triggers)
 	anti, _ := json.Marshal(sk.AntiTriggers)
 	caps, _ := json.Marshal(sk.RequiredCapabilities)
@@ -293,7 +329,7 @@ func (r *Registry) Get(ctx context.Context, id string) (*Skill, error) {
 	var sk Skill
 	var trig, anti, caps, grts, upd string
 	var off, en, sd int
-	err := r.store.DB().QueryRowContext(ctx, `
+	err := r.store.Queries().QueryRowContext(ctx, `
 		SELECT id, name, version, scope, description, triggers_json, anti_triggers_json,
 			required_capabilities_json, required_grants_json, offline_capable, enabled, scripts_disabled,
 			body, source_path, previous_version, updated_at
@@ -375,9 +411,30 @@ func (r *Registry) ListSummaries(ctx context.Context, scope string) ([]Summary, 
 
 // SetEnabled toggles a skill's enabled state. Disabled skills are never selected even when @mentioned.
 func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) error {
-	_, err := r.store.DB().ExecContext(ctx, `UPDATE skill_versions SET enabled = ?, updated_at = ? WHERE id = ?`,
-		bInt(enabled), time.Now().UTC().Format(time.RFC3339Nano), id)
-	return err
+	return r.store.AssetTransaction(ctx, func(tx *store.Store) error {
+		if enabled {
+			reg := NewRegistry(tx, r.ranker)
+			current, err := reg.Get(ctx, id)
+			if err != nil {
+				return err
+			}
+			if current != nil && !current.Enabled && current.SourcePath == "" && current.ScriptsDisabled {
+				var imported bool
+				err := tx.Queries().QueryRowContext(ctx, `SELECT v.imported AND NOT EXISTS (
+					SELECT 1 FROM skill_activation_history h WHERE h.skill_id = v.skill_id AND h.current_digest = v.digest)
+					FROM skill_revision_history v WHERE v.skill_id = ? AND v.digest = ?`, id, NewRevision(*current, "").Digest).Scan(&imported)
+				if err != nil && err != sql.ErrNoRows {
+					return err
+				}
+				if imported {
+					return ErrReviewRequired
+				}
+			}
+		}
+		_, err := tx.Queries().ExecContext(ctx, `UPDATE skill_versions SET enabled = ?, updated_at = ? WHERE id = ?`,
+			bInt(enabled), time.Now().UTC().Format(time.RFC3339Nano), id)
+		return err
+	})
 }
 
 // Select implements 3-stage progressive loading:
@@ -487,6 +544,8 @@ func (r *Registry) Select(ctx context.Context, req SelectRequest) (SelectionResu
 		winner := pool[0].skill
 		res.SelectedID = winner.ID
 		res.SelectedName = winner.Name
+		res.SelectedVersion = winner.Version
+		res.SelectedDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(winner.Body)))
 		res.Body = winner.Body
 		res.BodyBytes = len(winner.Body)
 		for i := range res.Candidates {

@@ -16,7 +16,7 @@ import {
   saveLocalSourcePreferences,
 } from "./api/localSourcePreferences";
 import { GovernorView } from "./components/GovernorView";
-import { useDesktopVoice, VoiceControls } from "./components/DesktopVoice";
+import { useDesktopVoice } from "./components/DesktopVoice";
 import { completeGuide, initialGuide, Onboarding } from "./components/Onboarding";
 import { HomeView } from "./components/HomeView";
 import { LegacyView } from "./components/LegacyView";
@@ -38,6 +38,7 @@ import type {
   Overview,
   Skill,
   TaskDetail,
+  WeeklyPeriod,
 } from "./types/linyan";
 
 type Tab =
@@ -139,15 +140,31 @@ export function App() {
     }
   }, []);
 
+  const openTaskID = activeDetail?.task.id;
   useEffect(() => {
     void loadOverview();
     const es = new EventSource("/api/events");
-    const refresh = () => void loadOverview();
+    let detailRequest: AbortController | undefined;
+    const refreshOverview = () => void loadOverview();
+    const refresh = () => {
+      refreshOverview();
+      if (!openTaskID) return;
+      detailRequest?.abort();
+      const request = new AbortController();
+      detailRequest = request;
+      void api.getTask(openTaskID, request.signal).then((detail) => {
+        if (request.signal.aborted) return;
+        setActiveDetail((current) => current?.task.id === openTaskID && detail.task.revision >= current.task.revision ? detail : current);
+      }).catch(() => {});
+    };
     es.addEventListener("ready", refresh);
     es.addEventListener("update", refresh);
-    es.addEventListener("governor", refresh);
-    return () => es.close();
-  }, [loadOverview]);
+    es.addEventListener("governor", refreshOverview);
+    return () => {
+      detailRequest?.abort();
+      es.close();
+    };
+  }, [loadOverview, openTaskID]);
 
   useEffect(() => {
     void loadTabData(tab);
@@ -192,6 +209,8 @@ export function App() {
     localOnly: boolean,
     sources: LocalSourceSelection[] = [],
     externalBudgetCents?: number,
+    customerID?: string,
+    weeklyPeriod?: WeeklyPeriod,
   ) {
     if (externalBudgetCents !== undefined) {
       const cloudWeekly = /周报|\bweekly report\b/i.test(goal) && scope !== "personal" &&
@@ -225,6 +244,8 @@ export function App() {
         budget_cap_cents: externalBudgetCents,
         auto_run: false,
         cloud_stages: cloudWeekly || undefined,
+        customer_id: customerID,
+        weekly_period: weeklyPeriod,
         local_sources: cloudWeekly ? sources : undefined,
       });
       if (!("id" in task) || !task.id) throw new Error("后台未返回任务编号。");
@@ -235,9 +256,12 @@ export function App() {
     const result = await api.createTask({
       goal,
       scope,
+      kind: customerID || weeklyPeriod ? "weekly_report" : undefined,
       local_only: localOnly || sources.length > 0,
       budget_cap_cents: 0,
       auto_run: true,
+      customer_id: customerID,
+      weekly_period: weeklyPeriod,
       local_sources: sources.length ? sources : undefined,
     });
     const taskId = "task" in result ? result.task.id : result.id;
@@ -265,10 +289,14 @@ export function App() {
     (voiceTask.status === "completed" && activeDetail && hasCurrentExternalDraft(activeDetail))
   ));
   const voice = useDesktopVoice(`${tab}:${voiceTask?.id ?? ""}:${voiceTask?.revision ?? ""}`, canPauseVoiceTask && voiceTask ? async () => {
-    const paused = await api.pauseTask(voiceTask.id);
+    const paused = await api.pauseTask(voiceTask.id, voiceTask.revision);
     setActiveDetail((current) => current?.task.id === paused.id && current.task.revision === paused.revision
       ? { ...current, task: paused } : current);
     await refreshDetailIfOpen(voiceTask.id).catch(() => {});
+  } : undefined, voiceTask ? {
+    id: voiceTask.id,
+    revision: voiceTask.revision,
+    refreshAfterPause: () => refreshDetailIfOpen(voiceTask.id),
   } : undefined);
   const saveSources = (sources: LocalSourceSelection[]) => {
     saveLocalSourcePreferences(sources);
@@ -281,9 +309,6 @@ export function App() {
   return (
     <div className="shell">
       <div className="topbar">
-        {tab === "home" && overview && (
-          <VoiceControls voice={voice} canInterrupt={canPauseVoiceTask} disabled={voiceTask?.status === "cancelled"} taskPaused={voiceTask?.status === "paused"} />
-        )}
         <nav className="nav-tabs" aria-label="主导航">
           {Object.entries(pages).map(([id, label]) => (
             <button
@@ -357,8 +382,10 @@ export function App() {
           <div className="card empty-state">正在连接本机后台服务…</div>
         ) : tab === "home" && activeDetail ? (
           <TaskWorkbench
+            key={activeDetail.task.id}
             detail={activeDetail}
             voice={voice}
+            canPauseVoiceTask={canPauseVoiceTask}
             onBack={() => setActiveDetail(null)}
             onRefresh={() => refreshDetailIfOpen(activeDetail.task.id)}
             externalSettingsRevision={externalSettingsRevision}
@@ -374,9 +401,9 @@ export function App() {
               await api.cancelTask(id);
               await refreshDetailIfOpen(id);
             }}
-            onRevise={async (id, goal, localOnly, forbidSending) => {
-              await api.reviseTask(id, goal, localOnly, forbidSending);
-              await refreshDetailIfOpen(id);
+            onRevise={async (...args) => {
+              await api.reviseTask(...args);
+              await refreshDetailIfOpen(args[0]);
             }}
             onCorrection={async (id, payload) => {
               await api.recordCorrection(id, payload);
@@ -477,6 +504,7 @@ export function App() {
           <LegacyView onRestored={loadOverview} />
         ) : (
           <SystemView
+            voice={voice}
             profile={sysData.profile}
             benchmarks={sysData.benchmarks}
             mcpTools={sysData.mcpTools}

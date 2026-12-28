@@ -9,7 +9,9 @@ package voiceaudio
 #include <stdint.h>
 #include <stddef.h>
 uint64_t LinyanVoiceEpoch(void);
-int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch);
+int LinyanVoiceMicrophoneState(void);
+int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous);
+int LinyanVoiceReadStream(uint64_t token, float *output, size_t capacity);
 int LinyanVoiceFinish(uint64_t token, uint64_t expectedEpoch, float **samples, size_t *count);
 void LinyanVoiceFreeSamples(float *samples);
 void LinyanVoiceCancel(uint64_t token);
@@ -28,8 +30,25 @@ import (
 
 func Epoch() uint64 { return uint64(C.LinyanVoiceEpoch()) }
 
-func Start(token, epoch uint64) error {
-	switch C.LinyanVoiceStart(C.uint64_t(token), C.uint64_t(epoch)) {
+func MicrophoneState() string {
+	switch C.LinyanVoiceMicrophoneState() {
+	case 1:
+		return "available"
+	case 2:
+		return "permission_required"
+	case 3:
+		return "permission_denied"
+	default:
+		return "device_missing"
+	}
+}
+
+func Start(token, epoch uint64) error { return start(token, epoch, false) }
+
+func StartContinuous(token, epoch uint64) error { return start(token, epoch, true) }
+
+func start(token, epoch uint64, continuous bool) error {
+	switch C.LinyanVoiceStartMode(C.uint64_t(token), C.uint64_t(epoch), C.bool(continuous)) {
 	case 0:
 		return nil
 	case 1:
@@ -45,6 +64,17 @@ func Start(token, epoch uint64) error {
 	default:
 		return errors.New("无法开启麦克风，请检查输入设备。")
 	}
+}
+
+func ReadContinuous(token uint64, output []float32) (int, error) {
+	if len(output) == 0 {
+		return 0, nil
+	}
+	read := int(C.LinyanVoiceReadStream(C.uint64_t(token), (*C.float)(unsafe.Pointer(&output[0])), C.size_t(len(output))))
+	if read < 0 {
+		return 0, errors.New("连续收音已停止，请重新开启。")
+	}
+	return read, nil
 }
 
 func Finish(token, epoch uint64) ([]float32, error) {

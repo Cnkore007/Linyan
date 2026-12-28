@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import { LocalSourceSettings } from "./LocalSourceSettings";
 import { ModelSettingsView } from "./ModelSettingsView";
+import { type DesktopVoiceState, VoiceSettings } from "./DesktopVoice";
 import { MCPSettings } from "./MCPSettings";
 import type {
   BaselineMatrix,
@@ -21,6 +22,7 @@ import type {
 } from "../types/linyan";
 
 interface SystemViewProps {
+  voice?: DesktopVoiceState;
   profile: DeviceProfile | null;
   benchmarks: DeviceBenchmark[];
   mcpTools: MCPToolSummary[];
@@ -74,7 +76,7 @@ function renderMatrixMetric(metric: MatrixMetric) {
   );
 }
 
-export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh, onDetect, localSources = [], onSaveSources, onSaveModels }: SystemViewProps) {
+export function SystemView({ voice, profile, benchmarks, mcpTools, evalCases, onRefresh, onDetect, localSources = [], onSaveSources, onSaveModels }: SystemViewProps) {
   const [evalReport, setEvalReport] = useState<EvalSuiteReport | null>(null);
   const [consReport, setConsReport] = useState<ConsolidationReport | null>(null);
   const [notice, setNotice] = useState("");
@@ -223,6 +225,7 @@ export function SystemView({ profile, benchmarks, mcpTools, evalCases, onRefresh
     <div className="stack">
       {onDetect && <div><button className="btn" type="button" onClick={onDetect}>重新检测本机</button></div>}
       <ModelSettingsView onSaved={onSaveModels} />
+      {voice && <VoiceSettings voice={voice} />}
       {onSaveSources && <LocalSourceSettings sources={localSources} onSave={onSaveSources} />}
       <section className="card stack">
         <div className="row">

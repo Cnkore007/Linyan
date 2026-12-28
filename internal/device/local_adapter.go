@@ -28,6 +28,12 @@ func (a *LocalModelAdapter) ID() string {
 	return runtime.ConfiguredOllamaID
 }
 
+func (a *LocalModelAdapter) ConfiguredModelIdentity() string { return a.cfg.Model }
+
+func (a *LocalModelAdapter) ConfiguredRequestIdentity() string {
+	return a.cfg.Runtime + "\n" + a.cfg.Endpoint
+}
+
 func (*LocalModelAdapter) Version() string  { return "1.0.0" }
 func (*LocalModelAdapter) Locality() string { return "local" }
 func (a *LocalModelAdapter) LocalityVerified() bool {

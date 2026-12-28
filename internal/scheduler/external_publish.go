@@ -4,18 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/policy"
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/store"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 // publishExternalResult finishes local delivery from the durable provider response.
 func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, action core.Action, receipt core.ExecutionReceipt) (RunResult, bool, error) {
 	var result RunResult
 	published := false
+	currentWeekly, weeklyErr := collectExecutionWeekly(ctx, s.store, task, externalDraft)
 	err := s.store.Transaction(ctx, func(tx *store.Store) error {
 		current, err := tx.GetTask(ctx, task.ID)
 		if err != nil {
@@ -38,24 +41,44 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 		result.Task = *current
 		for _, run := range runs {
 			if run.ID == action.RunID {
-				result.Run = run
+				if current.ActiveRunID != action.RunID {
+					return errGraphInputsChanged
+				}
+				var publishedArtifact core.Artifact
 				for _, artifact := range arts {
 					if artifact.RunID == run.ID {
-						result.Artifact = artifact
+						if artifact.ContentSHA256 != digestString(artifact.Content) || artifact.ContentSHA256 != digestString(receipt.ArtifactContent) {
+							return errGraphInputsChanged
+						}
+						allowed, err := weekly.OutputAllowed(ctx, tx, *current, artifact)
+						if err != nil {
+							return err
+						}
+						if !allowed {
+							return errGraphInputsChanged
+						}
+						if err := checkExternalOutput(ctx, tx, *current, artifact.Content); err != nil {
+							return err
+						}
+						publishedArtifact = artifact
 						break
 					}
+				}
+				if publishedArtifact.ID == "" {
+					return errGraphInputsChanged
 				}
 				evidence, err := tx.ListEvidencesByTask(ctx, task.ID)
 				if err != nil {
 					return err
 				}
 				for _, ev := range evidence {
-					if ev.RunID == run.ID {
-						result.Evidence = ev
-						break
+					if ev.RunID == run.ID && ev.ArtifactID == publishedArtifact.ID &&
+						ev.ArtifactVersion == publishedArtifact.Version && ev.ArtifactContentSHA256 == publishedArtifact.ContentSHA256 {
+						result.Run, result.Artifact, result.Evidence = run, publishedArtifact, ev
+						return nil
 					}
 				}
-				return nil
+				return errGraphInputsChanged
 			}
 		}
 		saved, err := tx.GetExternalResult(ctx, action.ID)
@@ -66,12 +89,19 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 			return errExternalApproval
 		}
 		receipt = *saved
+		graph, writer, err := loadCloudPublication(ctx, tx, *current, action, receipt, currentWeekly)
+		if err != nil {
+			return err
+		}
+		if allowsCloudWeekly(*current) && (weeklyErr != nil || currentWeekly == nil || graphDigest(currentWeekly) != graph.snapshot.EvidenceDigest) {
+			return errGraphInputsChanged
+		}
 		if err := checkExternalOutput(ctx, tx, *current, receipt.ArtifactContent); err != nil {
 			return err
 		}
 		now := time.Now().UTC()
 		artifact := core.Artifact{
-			ID: store.NewID("art"), TaskID: task.ID, RunID: action.RunID, Version: len(arts) + 1,
+			ID: store.NewID("art"), TaskID: task.ID, RunID: action.RunID, Version: nextArtifactVersion(arts),
 			Scope: task.Scope, Kind: "markdown_draft", Title: task.Title + " · 草稿",
 			Content: receipt.ArtifactContent, ContentSHA256: digestString(receipt.ArtifactContent), Sources: receipt.Sources,
 			CreatedAt: now,
@@ -99,6 +129,23 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 			artifact.Sources = safeWeeklySources(artifact.Sources, review.ForbiddenTerms)
 			review.Artifact = artifact
 			review.RawCommits, review.ReleaseReceipts, review.EvidenceAsOf = input.Changes, input.Receipts, input.AsOf
+			intentData, _ := receipt.Data["weekly_intent"].(string)
+			var intent store.WeeklyIntentSnapshot
+			if err := json.Unmarshal([]byte(intentData), &intent); err != nil {
+				return errGraphInputsChanged
+			}
+			prefData, _ := receipt.Data["weekly_preferences"].(string)
+			var prefs []string
+			if err := json.Unmarshal([]byte(prefData), &prefs); err != nil {
+				return errGraphInputsChanged
+			}
+			review.WeeklyIntent = &intent
+			review.MissingTemplate = slices.Contains(intent.MissingInputs, "adopted_weekly_template")
+			if err := bindWeeklyInputs(&review, graph.snapshot.AllowedActions, prefs); err != nil {
+				return err
+			}
+			artifact.Sources = safeWeeklySources(append(artifact.Sources, prefs...), review.ForbiddenTerms)
+			review.Artifact = artifact
 			if err := loadWeeklyActionAudit(ctx, tx, &review); err != nil {
 				return err
 			}
@@ -122,6 +169,16 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 			if err := tx.UpsertWaitingItem(ctx, waiting); err != nil {
 				return err
 			}
+			writer.Status, writer.OutputDigest = "completed", artifact.ContentSHA256
+			if err := tx.SaveStepCheckpoint(ctx, graph.record, action.RunID, writer); err != nil {
+				return err
+			}
+			if err := saveVerifierCheckpoint(ctx, tx, *current, graph, action.RunID, evidence, nil); err != nil {
+				return err
+			}
+			if err := tx.DeleteExternalResult(ctx, action.ID); err != nil {
+				return err
+			}
 			current.Status = core.TaskStatusWaitingUser
 			result.Task, result.Waiting = *current, &waiting
 			return tx.UpsertTask(ctx, *current)
@@ -142,6 +199,19 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 			ExecutorID: runtime.ConfiguredExternalID, Epoch: int64(len(runs) + 1), Status: status, CostCents: receipt.CostCents,
 			ContextStats: receipt.ContextStats, StartedAt: action.CreatedAt, FinishedAt: &now,
 		}
+		writer.Status, writer.OutputDigest = "completed", artifact.ContentSHA256
+		condition := ""
+		if review.WeeklyIntent != nil {
+			condition = review.WeeklyIntent.SkillCondition
+		} else if graph.selection.Body != "" {
+			condition = "skill_body_in_prompt"
+		}
+		if err := saveWriterAttribution(ctx, tx, *current, graph, action.RunID, writer, condition, artifact.Sources); err != nil {
+			return err
+		}
+		if err := saveVerifierCheckpoint(ctx, tx, *current, graph, action.RunID, evidence, artifact.Sources); err != nil {
+			return err
+		}
 		if err := tx.UpsertArtifact(ctx, artifact); err != nil {
 			return err
 		}
@@ -149,6 +219,9 @@ func (s *Scheduler) publishExternalResult(ctx context.Context, task core.Task, a
 			return err
 		}
 		if err := tx.UpsertGrant(ctx, reviewGrant); err != nil {
+			return err
+		}
+		if err := ApplyWeeklyEvolutionTrial(ctx, tx, review, &evidence); err != nil {
 			return err
 		}
 		if err := tx.InsertEvidence(ctx, evidence); err != nil {

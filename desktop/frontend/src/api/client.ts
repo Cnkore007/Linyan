@@ -37,7 +37,11 @@ import type {
   Task,
   TaskDetail,
   WaitingItem,
+  WeeklyPeriod,
+  WeeklyRevision,
 } from "../types/linyan";
+
+import type { ForgetImpact, MemoryMatchReason } from "./longTermAssets";
 
 export function hasCurrentExternalDraft({ task, actions }: TaskDetail): boolean {
   return Boolean(task.active_run_id) && actions.some((action) =>
@@ -47,7 +51,7 @@ export function hasCurrentExternalDraft({ task, actions }: TaskDetail): boolean 
   );
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+export async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...init,
@@ -116,6 +120,8 @@ export const api = {
     auto_run: boolean;
     has_template?: boolean;
     cloud_stages?: boolean;
+    customer_id?: string;
+    weekly_period?: WeeklyPeriod;
     local_sources?: LocalSourceSelection[];
   }) => req<{ id: string } | { task: { id: string } }>("/api/tasks", { method: "POST", body: JSON.stringify(payload) }),
   runLocalSourcesTask: (id: string) => req<unknown>(`/api/tasks/${encodeURIComponent(id)}/run`, { method: "POST", body: "{}" }),
@@ -138,7 +144,7 @@ export const api = {
         external_step: preview.step,
       }),
     }),
-  getTask: (id: string) => req<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`),
+  getTask: (id: string, signal?: AbortSignal) => req<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`, { signal }),
   previewDraftEdits: (id: string, payload: DraftEditRequest) =>
     req<DraftEditPreview>(`/api/tasks/${encodeURIComponent(id)}/draft-edits/preview`, {
       method: "POST", body: JSON.stringify(payload),
@@ -161,15 +167,20 @@ export const api = {
     req<unknown>(`/api/tasks/${encodeURIComponent(id)}/actions/${encodeURIComponent(actionId)}/reconcile`, {
       method: "POST", body: JSON.stringify({ outcome, receipt }),
     }),
-  pauseTask: (id: string) => req<Task>(`/api/tasks/${encodeURIComponent(id)}/pause`, { method: "POST", body: "{}" }),
+  pauseTask: (id: string, taskRevision?: number) => req<Task>(`/api/tasks/${encodeURIComponent(id)}/pause`, {
+    method: "POST", body: taskRevision === undefined ? undefined : JSON.stringify({ task_revision: taskRevision }),
+  }),
   resumeExternalTask: (id: string, revision: number) => req<Task>(`/api/tasks/${encodeURIComponent(id)}/resume`, {
     method: "POST", body: JSON.stringify({ task_revision: revision }),
   }),
   cancelTask: (id: string) => req<unknown>(`/api/tasks/${id}/cancel`, { method: "POST", body: "{}" }),
-  reviseTask: (id: string, goal: string, localOnly: boolean, forbidSending = localOnly) =>
+  reviseTask: (id: string, goal: string, localOnly: boolean, forbidSending = localOnly, weekly?: WeeklyRevision) =>
     req<unknown>(`/api/tasks/${id}/revise`, {
       method: "POST",
-      body: JSON.stringify({ goal, local_only: localOnly, forbidden_actions: localOnly || forbidSending ? ["send_email", "publish"] : [] }),
+      body: JSON.stringify({
+        goal, local_only: localOnly, forbidden_actions: localOnly || forbidSending ? ["send_email", "publish"] : [],
+        customer_id: weekly?.id, weekly_period: weekly?.weeklyPeriod, expected_revision: weekly?.revision,
+      }),
     }),
   recordCorrection: (
     taskId: string,
@@ -181,14 +192,15 @@ export const api = {
     req<{ nodes: MemoryNode[]; edges: MemoryEdge[]; tombstones: MemoryTombstone[] }>(
       `/api/memory${scope ? `?scope=${encodeURIComponent(scope)}` : ""}`
     ),
-  searchMemory: (scope: string, query: string) =>
-    req<{ all_nodes: MemoryNode[]; edges: MemoryEdge[] }>("/api/memory/search", {
+  searchMemory: (scope: string, query: string, signal?: AbortSignal) =>
+    req<{ all_nodes: MemoryNode[]; edges: MemoryEdge[]; reasons?: Record<string, MemoryMatchReason> }>("/api/memory/search", {
+      signal,
       method: "POST",
       body: JSON.stringify({ scope, query, include_personal: true }),
     }),
   addMemory: (payload: { scope: string; kind: string; title: string; text: string }) =>
     req<MemoryNode>("/api/memory", { method: "POST", body: JSON.stringify({ ...payload, confirmed: true }) }),
-  forgetMemory: (id: string) => req<{ forgotten: string }>(`/api/memory/${id}`, { method: "DELETE" }),
+  forgetMemory: (id: string) => req<{ forgotten: string; impact?: ForgetImpact }>(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listSkills: () => req<Skill[]>("/api/skills"),
   selectSkill: (scope: string, query: string, useAdaptive = true) =>
     req<SkillSelection>("/api/skills/select", {
@@ -220,7 +232,7 @@ export const api = {
       body: JSON.stringify({ directory }),
     }),
   exportLegacy: (passphrase: string, outputPath = "", excludeAttachments = false) =>
-    req<{ output_path: string; snapshot_id: string; encrypted: boolean; bytes: number; file_count: number; warnings?: string[] }>(
+    req<{ output_path: string; snapshot_id: string; encrypted: boolean; bytes: number; file_count: number; excluded_attachment_count?: number; warnings?: string[] }>(
       "/api/legacy/export",
       { method: "POST", body: JSON.stringify({ passphrase, output_path: outputPath, exclude_attachments: excludeAttachments }) }
     ),
@@ -229,10 +241,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ archive_path: archivePath, passphrase }),
     }),
-  restoreLegacy: (archivePath: string, passphrase: string) =>
-    req<{ snapshot_id: string; skipped_duplicate_snapshot: boolean; restored_nodes: number; paused_items: number; pending_actions: number; restored_attachments?: number }>(
+  restoreLegacy: (archivePath: string, passphrase: string, expectedSnapshotID?: string) =>
+    req<{ snapshot_id: string; skipped_duplicate_snapshot: boolean; restored_nodes: number; paused_items: number; pending_actions: number; restored_attachments?: number; restored_evolution_replays?: number }>(
       "/api/legacy/restore",
-      { method: "POST", body: JSON.stringify({ archive_path: archivePath, passphrase, preserve_conflicts: true }) }
+      { method: "POST", body: JSON.stringify({ archive_path: archivePath, passphrase, preserve_conflicts: true, expected_snapshot_id: expectedSnapshotID }) }
     ),
   checkConnectivity: (signal: AbortSignal) =>
     req<{ github: boolean; ollama: boolean }>("/api/device/connectivity", { method: "POST", signal, body: "{}" }),

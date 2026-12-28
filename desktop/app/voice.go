@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -14,11 +15,14 @@ var errVoiceUnavailable = errors.New("此设备暂不支持本地语音。")
 var errVoiceCancelled = errors.New("本次录音已结束，请重新按住说话。")
 
 type VoiceStatus struct {
-	Supported     bool   `json:"supported"`
-	Ready         bool   `json:"ready"`
-	FeedbackReady bool   `json:"feedbackReady"`
-	State         string `json:"state"`
-	Message       string `json:"message"`
+	Supported         bool   `json:"supported"`
+	Ready             bool   `json:"ready"`
+	FeedbackReady     bool   `json:"feedbackReady"`
+	ContinuousReady   bool   `json:"continuousReady"`
+	ContinuousMessage string `json:"continuousMessage"`
+	MicrophoneState   string `json:"microphoneState,omitempty"`
+	State             string `json:"state"`
+	Message           string `json:"message"`
 }
 
 type voiceSession struct {
@@ -44,7 +48,14 @@ type voicePlatform interface {
 // DesktopVoice is a local Wails binding. Only final text and safe status cross
 // the webview boundary. Audio never enters the loopback daemon or webview.
 type DesktopVoice struct {
-	platform voicePlatform
+	platform          voicePlatform
+	lifetime          context.Context
+	daemon            voiceDaemon
+	continuousEnabled bool
+	continuous        *continuousSession
+	playbackID        string
+	playbackEpoch     uint64
+	playbackCancel    context.CancelFunc
 
 	mu            sync.Mutex
 	inference     sync.Mutex
@@ -65,6 +76,18 @@ func (v *DesktopVoice) GetVoiceStatus() VoiceStatus {
 	}
 	status := v.platform.status()
 	switch {
+	case !v.continuousEnabled:
+		status.ContinuousMessage = "连续语音需通过真机扬声器、回声和打断验证。"
+	case status.MicrophoneState == "device_missing":
+		status.ContinuousMessage = "本地语音验收候选未找到麦克风。"
+	case status.MicrophoneState == "permission_denied":
+		status.ContinuousMessage = "本地语音验收候选需要麦克风访问权限。"
+	case !status.Ready || !status.FeedbackReady:
+		status.ContinuousMessage = "请先安装本地语音验收所需模型。"
+	default:
+		status.ContinuousReady = true
+	}
+	switch {
 	case v.transcribing:
 		status.State = "transcribing"
 	case v.capture.token != 0 && v.platform.isCapturing(v.capture.token):
@@ -73,6 +96,20 @@ func (v *DesktopVoice) GetVoiceStatus() VoiceStatus {
 		status.State = "speaking"
 	}
 	return status
+}
+
+func (v *DesktopVoice) lifetimeContext() context.Context {
+	if v.lifetime != nil {
+		return v.lifetime
+	}
+	return context.Background()
+}
+
+func (v *DesktopVoice) microphoneAvailable() bool {
+	if p, ok := v.platform.(interface{ microphoneAvailable() bool }); ok {
+		return p.microphoneAvailable()
+	}
+	return true
 }
 
 func validVoiceSession(id string) bool {
@@ -87,6 +124,10 @@ func (v *DesktopVoice) retire(id string) {
 }
 
 func (v *DesktopVoice) cancelCapture() {
+	if v.continuous != nil {
+		v.continuous.cancel()
+		v.continuous = nil
+	}
 	if v.capture.token != 0 {
 		v.platform.cancel(v.capture.token)
 		v.retire(v.capture.id)
@@ -127,7 +168,7 @@ func (v *DesktopVoice) FinishVoiceCapture(id string) (string, error) {
 		v.mu.Unlock()
 		return "", errVoiceUnavailable
 	}
-	if v.capture.token == 0 || v.capture.id != id || v.transcribing {
+	if v.capture.token == 0 || v.capture.id != id || v.transcribing || v.continuous != nil {
 		v.retire(id)
 		v.mu.Unlock()
 		return "", errVoiceCancelled
@@ -145,7 +186,7 @@ func (v *DesktopVoice) FinishVoiceCapture(id string) (string, error) {
 
 	v.inference.Lock()
 	v.mu.Lock()
-	current := v.capture == session && v.platform.epoch() == session.epoch
+	current := v.capture == session && v.platform.epoch() == session.epoch && v.microphoneAvailable()
 	v.mu.Unlock()
 	var text string
 	if current {
@@ -159,7 +200,7 @@ func (v *DesktopVoice) FinishVoiceCapture(id string) (string, error) {
 		return "", errVoiceCancelled
 	}
 	v.cancelCapture()
-	if !current || v.platform.epoch() != session.epoch {
+	if !current || v.platform.epoch() != session.epoch || !v.microphoneAvailable() {
 		return "", errVoiceCancelled
 	}
 	text = strings.TrimSpace(text)
@@ -185,6 +226,13 @@ func (v *DesktopVoice) CancelVoiceCapture(id string) error {
 func (v *DesktopVoice) stopPlayback() {
 	v.feedback = voiceSession{}
 	v.playback = 0
+	v.playbackEpoch = 0
+	v.retire(v.playbackID)
+	v.playbackID = ""
+	if v.playbackCancel != nil {
+		v.playbackCancel()
+		v.playbackCancel = nil
+	}
 	if v.platform != nil {
 		v.platform.stopPlayback()
 	}
@@ -216,6 +264,7 @@ func (v *DesktopVoice) SpeakVoiceFeedback(code string) error {
 	v.serial++
 	token := v.serial
 	v.playback = token
+	v.playbackEpoch = epoch
 	v.mu.Unlock()
 	defer func() {
 		v.mu.Lock()

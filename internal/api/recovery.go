@@ -91,8 +91,13 @@ func (s *Server) handleDraftHistory(w http.ResponseWriter, r *http.Request) {
 	if !s.allowTaskAccess(w, r, taskID) {
 		return
 	}
-	history, err := s.store.GetDraftHistory(r.Context(), taskID, r.PathValue("artifact_id"))
+	artifactID := r.PathValue("artifact_id")
+	history, err := s.store.GetDraftHistory(r.Context(), taskID, artifactID)
 	if err != nil {
+		writeDraftError(w, err)
+		return
+	}
+	if err := scheduler.CheckWeeklyDraftHistory(r.Context(), s.store, taskID, artifactID, history); err != nil {
 		writeDraftError(w, err)
 		return
 	}

@@ -1,0 +1,14 @@
+/models
+/.venv
+/apps.json
+/voice.url*
+/voice.state*
+/*.lock
+/*.err
+/ax
+/desk
+/screen
+/vision
+/inventory
+/*.next
+/checks/

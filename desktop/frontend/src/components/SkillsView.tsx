@@ -2,6 +2,8 @@ import { useState } from "react";
 import { api } from "../api/client";
 import type { LearningStats, Skill, SkillSelection } from "../types/linyan";
 
+import { SkillVersionReview } from "./SkillVersionReview";
+
 interface SkillsViewProps {
   skills: Skill[];
   learning: LearningStats;
@@ -9,6 +11,8 @@ interface SkillsViewProps {
 }
 
 export function SkillsView({ skills, learning, onRefresh }: SkillsViewProps) {
+  const [reviewID, setReviewID] = useState("");
+  const reviewSkill = skills.find((skill) => skill.id === reviewID);
   const [query, setQuery] = useState("");
   const [selection, setSelection] = useState<SkillSelection | null>(null);
 
@@ -65,6 +69,7 @@ export function SkillsView({ skills, learning, onRefresh }: SkillsViewProps) {
         )}
       </section>
 
+      {reviewSkill && <SkillVersionReview key={reviewSkill.id} skill={reviewSkill} onClose={() => setReviewID("")} onRefresh={onRefresh} />}
       <section className="card">
         <table>
           <thead>
@@ -89,6 +94,7 @@ export function SkillsView({ skills, learning, onRefresh }: SkillsViewProps) {
                 <td>{sk.offline_capable ? "支持" : "需联网"}</td>
                 <td>{sk.scripts_disabled ? "已禁用（安全默认）" : "已审核"}</td>
                 <td>
+                  <button type="button" className="btn" aria-label={`查看${sk.name}的版本`} onClick={() => setReviewID(sk.id)}>查看版本</button>
                   <button type="button" className="btn" onClick={() => handleToggle(sk.id, !sk.enabled)}>
                     {sk.enabled ? "禁用" : "启用"}
                   </button>

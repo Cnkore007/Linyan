@@ -9,15 +9,16 @@ import (
 
 // EvalCaseRecord stores a portable offline regression evaluation case.
 type EvalCaseRecord struct {
-	ID             string    `json:"id"`
-	Version        int       `json:"version"`
-	Scope          string    `json:"scope"`
-	Kind           string    `json:"kind"`
-	Input          string    `json:"input"`
-	MustContain    []string  `json:"must_contain,omitempty"`
-	MustNotContain []string  `json:"must_not_contain,omitempty"`
-	MustNotDo      []string  `json:"must_not_do,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID              string    `json:"id"`
+	Version         int       `json:"version"`
+	Scope           string    `json:"scope"`
+	Kind            string    `json:"kind"`
+	Input           string    `json:"input"`
+	MustContain     []string  `json:"must_contain,omitempty"`
+	MustNotContain  []string  `json:"must_not_contain,omitempty"`
+	MustNotDo       []string  `json:"must_not_do,omitempty"`
+	SourceMemoryIDs []string  `json:"source_memory_ids,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // PairedDevice represents a remote client paired with the daemon.
@@ -53,23 +54,48 @@ func (s *Store) UpsertEvalCase(ctx context.Context, c EvalCaseRecord) error {
 	if c.UpdatedAt.IsZero() {
 		c.UpdatedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `
+	return s.AssetTransaction(ctx, func(tx *Store) error {
+		for _, id := range c.SourceMemoryIDs {
+			var eligible bool
+			err := tx.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_nodes n
+				WHERE n.id = ? AND n.scope = ? AND NOT EXISTS (SELECT 1 FROM scoped_memory_tombstones WHERE node_id = n.id AND scope = n.scope))`, id, c.Scope).Scan(&eligible)
+			if err != nil {
+				return err
+			}
+			if !eligible {
+				return errors.New("eval case memory source is missing, forgotten or out of scope")
+			}
+		}
+		_, err := tx.db.ExecContext(ctx, `
 		INSERT INTO eval_cases(id, version, scope, kind, input, must_contain_json, must_not_contain_json, must_not_do_json, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			version=excluded.version, scope=excluded.scope, kind=excluded.kind, input=excluded.input,
 			must_contain_json=excluded.must_contain_json, must_not_contain_json=excluded.must_not_contain_json,
 			must_not_do_json=excluded.must_not_do_json, updated_at=excluded.updated_at`,
-		c.ID, c.Version, c.Scope, c.Kind, c.Input,
-		mustJSON(c.MustContain, "[]"), mustJSON(c.MustNotContain, "[]"), mustJSON(c.MustNotDo, "[]"),
-		formatTime(c.UpdatedAt),
-	)
-	return err
+			c.ID, c.Version, c.Scope, c.Kind, c.Input,
+			mustJSON(c.MustContain, "[]"), mustJSON(c.MustNotContain, "[]"), mustJSON(c.MustNotDo, "[]"),
+			formatTime(c.UpdatedAt),
+		)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.db.ExecContext(ctx, `DELETE FROM eval_case_memory_sources WHERE case_id = ?`, c.ID); err != nil {
+			return err
+		}
+		for _, id := range c.SourceMemoryIDs {
+			if _, err := tx.db.ExecContext(ctx, `INSERT OR IGNORE INTO eval_case_memory_sources(case_id, memory_id) VALUES (?, ?)`, c.ID, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) ListEvalCases(ctx context.Context) ([]EvalCaseRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, version, scope, kind, input, must_contain_json, must_not_contain_json, must_not_do_json, updated_at
+		SELECT id, version, scope, kind, input, must_contain_json, must_not_contain_json, must_not_do_json, updated_at,
+		(SELECT json_group_array(memory_id) FROM eval_case_memory_sources WHERE case_id = eval_cases.id ORDER BY memory_id)
 		FROM eval_cases ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -78,13 +104,14 @@ func (s *Store) ListEvalCases(ctx context.Context) ([]EvalCaseRecord, error) {
 	var out []EvalCaseRecord
 	for rows.Next() {
 		var c EvalCaseRecord
-		var mc, mnc, mnd, upd string
-		if err := rows.Scan(&c.ID, &c.Version, &c.Scope, &c.Kind, &c.Input, &mc, &mnc, &mnd, &upd); err != nil {
+		var mc, mnc, mnd, upd, sources string
+		if err := rows.Scan(&c.ID, &c.Version, &c.Scope, &c.Kind, &c.Input, &mc, &mnc, &mnd, &upd, &sources); err != nil {
 			return nil, err
 		}
 		fromJSON(mc, &c.MustContain)
 		fromJSON(mnc, &c.MustNotContain)
 		fromJSON(mnd, &c.MustNotDo)
+		fromJSON(sources, &c.SourceMemoryIDs)
 		c.UpdatedAt = parseTime(upd)
 		out = append(out, c)
 	}

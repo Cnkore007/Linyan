@@ -27,7 +27,7 @@ var (
 	commitID       = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
-func readGit(ctx context.Context, root *os.File, since time.Time, snapshot *Snapshot) error {
+func readGit(ctx context.Context, root *os.File, since, untilExclusive time.Time, snapshot *Snapshot) error {
 	git, err := exec.LookPath("git")
 	if err != nil {
 		return errors.New("读取 Git 来源需要本机已安装 Git")
@@ -53,6 +53,10 @@ func readGit(ctx context.Context, root *os.File, since time.Time, snapshot *Snap
 		fmt.Sprintf("--max-count=%d", maxCommits+1)}
 	if !since.IsZero() {
 		args = append(args, "--since="+since.Format(time.RFC3339))
+	}
+	if !untilExclusive.IsZero() {
+		// Git's upper bound is inclusive and commit timestamps have second precision.
+		args = append(args, "--until="+untilExclusive.Add(-time.Second).Format(time.RFC3339))
 	}
 	args = append(args, "HEAD", "--")
 	cmd := exec.CommandContext(ctx, git, args...)
