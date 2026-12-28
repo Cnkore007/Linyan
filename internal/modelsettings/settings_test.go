@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -63,7 +64,7 @@ func TestSettingsPersistWithoutAPIKey(t *testing.T) {
 	}
 	reloadedRouter := routing.NewRouter(nil, nil)
 	restore, err := Open(dir, keys, reloadedRouter)
-	if err != nil || restore.Get() != view || reloadedRouter.AdapterByID(runtime.ConfiguredExternalID) == nil {
+	if err != nil || !reflect.DeepEqual(restore.Get(), view) || reloadedRouter.AdapterByID(runtime.ConfiguredExternalID) == nil {
 		t.Fatalf("restart failed to restore model settings: %+v, %v", restore, err)
 	}
 	ctx := context.Background()
@@ -154,10 +155,18 @@ func TestLocalModelSettingsRouteTaskTextToExistingLoopbackRuntime(t *testing.T) 
 			}
 			if runtimeKind == "ollama" {
 				settings.Local.Model = "remote-alias"
-				if _, err := svc.Save(settings); err != nil {
+				if _, err := svc.Save(settings); err == nil {
+					t.Fatal("an existing model could be replaced outside comparison")
+				}
+				freshRouter := routing.NewRouter(nil, nil)
+				fresh, err := Open(t.TempDir(), fixtureKeychain(nil), freshRouter)
+				if err != nil {
 					t.Fatal(err)
 				}
-				_, adapter = router.Plan(ctx, req)
+				if _, err := fresh.Save(settings); err != nil {
+					t.Fatal(err)
+				}
+				_, adapter = freshRouter.Plan(ctx, req)
 				if _, err := adapter.Execute(ctx, req, core.ContextGrant{}); err == nil || prompts.Load() != 1 {
 					t.Fatal("loopback cloud alias received the task prompt")
 				}

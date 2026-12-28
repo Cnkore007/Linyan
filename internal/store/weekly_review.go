@@ -17,14 +17,40 @@ CREATE TABLE IF NOT EXISTS weekly_review_inputs (
 // WeeklyReviewInputs holds the allowed source snapshot from one report run.
 // Report edits recheck the same source versions and cutoff without reopening files.
 type WeeklyReviewInputs struct {
-	Scope            string    `json:"scope"`
-	AsOf             time.Time `json:"as_of"`
-	RawCommits       []string  `json:"raw_commits,omitempty"`
-	LocalSourceInput []string  `json:"local_source_input,omitempty"`
-	ReleaseReceipts  []string  `json:"release_receipts,omitempty"`
-	ForbiddenTerms   []string  `json:"forbidden_terms,omitempty"`
-	TimeRangeLabel   string    `json:"time_range_label,omitempty"`
-	MissingTemplate  bool      `json:"missing_template,omitempty"`
+	Intent           *WeeklyIntentSnapshot `json:"intent,omitempty"`
+	Scope            string                `json:"scope"`
+	Goal             *string               `json:"goal,omitempty"`
+	TaskRevision     int                   `json:"task_revision,omitempty"`
+	AsOf             time.Time             `json:"as_of"`
+	RawCommits       []string              `json:"raw_commits,omitempty"`
+	LocalSourceInput []string              `json:"local_source_input,omitempty"`
+	ReleaseReceipts  []string              `json:"release_receipts,omitempty"`
+	ForbiddenTerms   []string              `json:"forbidden_terms,omitempty"`
+	TimeRangeLabel   string                `json:"time_range_label,omitempty"`
+	MissingTemplate  bool                  `json:"missing_template,omitempty"`
+}
+
+// WeeklyIntentSnapshot records the conditions the local author and independent
+// reviewer share. It carries no authorization that can be used to dispatch work.
+type WeeklyIntentSnapshot struct {
+	ProjectID          string    `json:"project_id,omitempty"`
+	CustomerID         string    `json:"customer_id,omitempty"`
+	Start              time.Time `json:"start"`
+	End                time.Time `json:"end"`
+	TimeZone           string    `json:"time_zone"`
+	EndExclusive       bool      `json:"end_exclusive,omitempty"`
+	AcceptanceCriteria []string  `json:"acceptance_criteria,omitempty"`
+	AllowedActions     []string  `json:"allowed_actions,omitempty"`
+	MissingInputs      []string  `json:"missing_inputs,omitempty"`
+	SourceDigest       string    `json:"source_digest,omitempty"`
+	PreferenceSources  []string  `json:"preference_sources,omitempty"`
+	RiskFirst          bool      `json:"risk_first"`
+	OrderSource        string    `json:"order_source"`
+	ReviewOnly         bool      `json:"review_only"`
+	SkillID            string    `json:"skill_id,omitempty"`
+	SkillVersion       string    `json:"skill_version,omitempty"`
+	SkillDigest        string    `json:"skill_digest,omitempty"`
+	SkillCondition     string    `json:"skill_condition,omitempty"`
 }
 
 func (s *Store) InsertWeeklyReviewInputs(ctx context.Context, artifactID string, inputs WeeklyReviewInputs) error {

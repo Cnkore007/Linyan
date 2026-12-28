@@ -30,8 +30,10 @@ type LocalModelCheckpoint struct {
 
 // LocalModelResult contains the original routing evidence and the response to publish.
 type LocalModelResult struct {
-	Plan    core.ExecutionPlan    `json:"plan"`
-	Receipt core.ExecutionReceipt `json:"receipt"`
+	Plan              core.ExecutionPlan    `json:"plan"`
+	Receipt           core.ExecutionReceipt `json:"receipt"`
+	Model             string                `json:"model,omitempty"`
+	ModelConfigDigest string                `json:"model_config_digest,omitempty"`
 }
 
 func (s *Store) GetLocalModelCheckpoint(ctx context.Context, task core.Task) (*LocalModelCheckpoint, error) {

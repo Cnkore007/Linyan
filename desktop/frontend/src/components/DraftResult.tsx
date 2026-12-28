@@ -4,6 +4,40 @@ import type { Artifact, DraftHistory, Task } from "../types/linyan";
 import { LargeTextPreview } from "./LargeTextPreview";
 import { boundedError } from "./PathField";
 
+const evidenceLinkPattern = /\[([^\]\n[]+)\]\((https:\/\/[^\s<>()\]\\[]+)\)/g;
+
+function evidenceDestination(raw: string) {
+  try {
+    const url = new URL(raw);
+    if (url.protocol === "https:" && url.hostname && !url.username && !url.password) return url.href;
+  } catch {
+    // Keep invalid links as text.
+  }
+}
+
+function renderEvidenceLinks(text: string, approvedSources: ReadonlySet<string>) {
+  const parts = [];
+  let offset = 0;
+  for (const match of text.matchAll(evidenceLinkPattern)) {
+    const [source, label, rawURL] = match;
+    const href = approvedSources.has(source) ? evidenceDestination(rawURL) : undefined;
+    if (!href) continue;
+    parts.push(text.slice(offset, match.index));
+    parts.push(
+      <a key={match.index} href={href} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+        const native = (window as Window & { runtime?: { BrowserOpenURL?: (url: string) => void } }).runtime;
+        if (native?.BrowserOpenURL) {
+          event.preventDefault();
+          native.BrowserOpenURL(href);
+        }
+      }}>{label}</a>,
+    );
+    offset = match.index + source.length;
+  }
+  parts.push(text.slice(offset));
+  return parts;
+}
+
 export function DraftComparison({ before, after }: { before: string; after: string }) {
   const oldLines = before.split("\n");
   const newLines = after.split("\n");
@@ -48,6 +82,9 @@ export function DraftResult({ task, artifact, adopted, onRefresh }: Props) {
   const stale = editing && (editing.version !== artifact.version || editing.revision !== task.revision);
   const editTarget = { artifact_id: artifact.id, expected_version: artifact.version };
   const editable = !artifact.accepted && task.status !== "cancelled";
+  const approvedSources = task.kind === "weekly_report" ? new Set(artifact.sources) : undefined;
+  const displayedSources = (artifact.sources ?? []).filter((source) =>
+    !approvedSources || (!source.startsWith("artifact:") && !source.startsWith("memory:")));
   const nativeClipboard = (window as Window & { runtime?: { ClipboardSetText?: (text: string) => Promise<boolean> } }).runtime;
 
   async function copyDraft() {
@@ -99,7 +136,8 @@ export function DraftResult({ task, artifact, adopted, onRefresh }: Props) {
             onChange={(event) => setEditing({ ...editing, content: event.target.value })} />
         </label>
       ) : (
-        <LargeTextPreview text={artifact.content} emptyText="草稿为空" ariaLabel="任务结果预览" />
+        <LargeTextPreview text={artifact.content} emptyText="草稿为空" ariaLabel="任务结果预览"
+          renderText={approvedSources ? (text) => renderEvidenceLinks(text, approvedSources) : undefined} />
       )}
       <div className="row-left">
         {editing ? (
@@ -129,12 +167,12 @@ export function DraftResult({ task, artifact, adopted, onRefresh }: Props) {
       {stale && <p className="alert warn" role="status">任务或草稿已更新。可复制当前编辑的文字，再打开最新版本。</p>}
       {message && <p className="alert" role="status">{message}</p>}
       {error && <p className="alert danger" role="alert">{error}</p>}
-      {artifact.sources?.length ? (
+      {displayedSources.length ? (
         <details className="advanced">
-          <summary>资料来源（{artifact.sources.length}）</summary>
-          <ul className="draft-sources">{artifact.sources.map((source, index) => <li key={`${source}:${index}`}>{source}</li>)}</ul>
+          <summary>资料来源（{displayedSources.length}）</summary>
+          <ul className="draft-sources">{displayedSources.map((source, index) => <li key={`${source}:${index}`}>{approvedSources ? renderEvidenceLinks(source, approvedSources) : source}</li>)}</ul>
         </details>
-      ) : <p className="muted">本稿无已记录的资料来源。</p>}
+      ) : !approvedSources && <p className="muted">本稿无已记录的资料来源。</p>}
       {(!!history?.versions?.length || historyResult?.error) && (
         <details className="advanced">
           <summary>版本记录</summary>

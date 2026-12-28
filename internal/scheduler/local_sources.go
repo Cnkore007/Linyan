@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/localsource"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 const localSourcesKey = "local_sources"
@@ -60,6 +62,27 @@ func localEvidence(snapshots []localsource.Snapshot) (sources, raw []string, siz
 	return sources, raw, size
 }
 
+func filterWeeklyPeriodSnapshots(task core.Task, window weekly.Window, snapshots []localsource.Snapshot) {
+	if !window.Exclusive {
+		return
+	}
+	project := weeklyProjectID(task)
+	for index := range snapshots {
+		snapshots[index].Entries = slices.DeleteFunc(snapshots[index].Entries, func(entry localsource.Entry) bool {
+			switch {
+			case strings.HasSuffix(entry.Reference, weeklyChangeSuffix):
+				change, valid := readWeeklyChange(entry.Text)
+				return !valid || change.ProjectID != project || !window.Contains(change.MergedAt)
+			case strings.HasSuffix(entry.Reference, weeklyReleaseSuffix):
+				receipt, valid := readWeeklyReceipt(entry.Text)
+				return !valid || receipt.ProjectID != project || !window.Contains(receipt.ReleasedAt)
+			default:
+				return false
+			}
+		})
+	}
+}
+
 func renderLocalSources(snapshots []localsource.Snapshot, forbiddenTerms []string, weekly bool) string {
 	if len(snapshots) == 0 {
 		return ""
@@ -72,8 +95,8 @@ func renderLocalSources(snapshots []localsource.Snapshot, forbiddenTerms []strin
 			label = "Git 提交记录"
 			empty = "未读取到可用的提交记录。"
 			if weekly {
-				label += " · 过去七天"
-				empty = "过去七天无提交记录。"
+				label += " · 本期"
+				empty = "本期无提交记录。"
 			}
 		}
 		lines = append(lines, fmt.Sprintf("### %s（%s）", label, redactTerms(snapshot.Reference, forbiddenTerms)), "")

@@ -10,11 +10,13 @@ import (
 
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/store"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 // RecallQuery specifies a scope-bounded FluxMem retrieval request.
 type RecallQuery struct {
 	Scope            string
+	CustomerID       string
 	Query            string
 	IncludePersonal  bool
 	IncludeUnconfirm bool
@@ -31,6 +33,7 @@ type RecallResult struct {
 	Procedural []core.MemoryNode `json:"procedural"`
 	Edges      []core.MemoryEdge `json:"edges"`
 	AllNodes   []core.MemoryNode `json:"all_nodes"`
+	Reasons    map[string]string `json:"reasons,omitempty"`
 }
 
 // Service implements FluxMem three-layer memory with strict scope filtering,
@@ -90,6 +93,8 @@ func (s *Service) AddEdge(ctx context.Context, e core.MemoryEdge) (core.MemoryEd
 	return e, nil
 }
 
+var ErrWeeklyCorrectionRestricted = errors.New("周报修正不符合当前资料边界")
+
 // RecordUserCorrection logs an episodic correction. It promotes the correction
 // into an active long-term semantic rule ONLY when explicitUserConfirm is true;
 // otherwise it places a suggestion in the "等你处理" queue.
@@ -111,11 +116,54 @@ func (s *Service) RecordUserCorrection(
 		ruleBody = episodeText
 	}
 	err = s.store.Transaction(ctx, func(tx *store.Store) error {
+		task, err := tx.GetTask(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		var metadata map[string]any
+		if task != nil && task.Kind == core.TaskKindWeeklyReport {
+			metadata = map[string]any{"customer_id": weekly.CustomerID(*task)}
+			var inputs *store.WeeklyReviewInputs
+			if artifactID != "" {
+				artifacts, err := tx.ListArtifactsByTask(ctx, task.ID)
+				if err != nil {
+					return err
+				}
+				index := slices.IndexFunc(artifacts, func(artifact core.Artifact) bool { return artifact.ID == artifactID })
+				if index < 0 {
+					return ErrWeeklyCorrectionRestricted
+				}
+				artifact := artifacts[index]
+				if riskFirst, applies := weekly.RequestedRiskOrder(episodeText); applies && scope == task.Scope && artifact.ContentSHA256 != "" {
+					metadata["correction_revision"] = task.Revision
+					metadata["correction_artifact_digest"] = artifact.ContentSHA256
+					metadata["correction_layout"] = "changes_first"
+					if riskFirst {
+						metadata["correction_layout"] = "risks_first"
+					}
+				}
+				inputs, err = tx.GetWeeklyReviewInputs(ctx, artifactID)
+				if err != nil {
+					return err
+				}
+				if !weekly.InputsMatchTask(*task, inputs) {
+					return ErrWeeklyCorrectionRestricted
+				}
+			}
+			terms, err := weekly.ForbiddenTerms(ctx, tx, *task, inputs)
+			if err != nil {
+				return err
+			}
+			for _, text := range []string{episodeText, ruleBody, sourceRef, artifactID} {
+				if weekly.RestrictedText(text, terms) {
+					return ErrWeeklyCorrectionRestricted
+				}
+			}
+		}
 		svc := New(tx)
-		var err error
 		episode, err = svc.AddNode(ctx, core.MemoryNode{
 			Kind: core.MemoryEpisodic, Scope: scope, Title: "用户修正记录", Text: episodeText,
-			Source: sourceRef, ArtifactID: artifactID, Confirmed: true, Result: "user_corrected",
+			Source: sourceRef, ArtifactID: artifactID, Confirmed: true, Result: "user_corrected", Metadata: metadata,
 		})
 		if err != nil {
 			return err
@@ -140,12 +188,23 @@ func (s *Service) RecordUserCorrection(
 
 // Forget removes a memory node, its edges, FTS5 index entries, and derived feedback.
 func (s *Service) Forget(ctx context.Context, nodeID, reason string) error {
-	return s.store.ForgetMemoryNode(ctx, nodeID, reason)
+	_, err := s.ForgetWithImpact(ctx, nodeID, reason)
+	return err
 }
 
 // Recall retrieves memories strictly bounded by scope, excluding revoked,
 // superseded, expired, and tombstoned nodes, then expands GroundEdge and DistillEdge.
 func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, error) {
+	var result RecallResult
+	err := s.store.AssetTransaction(ctx, func(tx *store.Store) error {
+		var err error
+		result, err = New(tx).recall(ctx, q)
+		return err
+	})
+	return result, err
+}
+
+func (s *Service) recall(ctx context.Context, q RecallQuery) (RecallResult, error) {
 	now := q.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -173,7 +232,21 @@ func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, erro
 	blocked := make(map[string]struct{})
 	for _, e := range allEdges {
 		if e.Type == core.EdgeSupersedes || e.Type == core.EdgeRevokes {
-			blocked[e.ToID] = struct{}{}
+			from, err := s.store.GetMemoryNode(ctx, e.FromID)
+			if err != nil {
+				return RecallResult{}, err
+			}
+			to, err := s.store.GetMemoryNode(ctx, e.ToID)
+			if err != nil {
+				return RecallResult{}, err
+			}
+			if from != nil && to != nil && from.Scope == to.Scope {
+				fromCustomer, _ := from.Metadata["customer_id"].(string)
+				toCustomer, _ := to.Metadata["customer_id"].(string)
+				if fromCustomer == toCustomer {
+					blocked[e.ToID] = struct{}{}
+				}
+			}
 		}
 	}
 
@@ -182,10 +255,11 @@ func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, erro
 		return RecallResult{}, err
 	}
 	for _, t := range tombstones {
-		blocked[t.NodeID] = struct{}{}
+		blocked[t.Scope+"\x00"+t.NodeID] = struct{}{}
 	}
 
-	// Collect all nodes within authorized scopes first (hard scope gate).
+	// Apply customer boundaries before keyword search and provenance expansion.
+	queryTask := core.Task{Scope: q.Scope, Metadata: map[string]any{"customer_id": q.CustomerID}}
 	nodeByID := make(map[string]core.MemoryNode)
 	for _, sc := range allowedScopes {
 		list, err := s.store.ListMemoryNodes(ctx, sc)
@@ -193,37 +267,50 @@ func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, erro
 			return RecallResult{}, err
 		}
 		for _, n := range list {
-			if _, isBlocked := blocked[n.ID]; isBlocked {
+			if !weekly.MemoryMatchesCustomer(queryTask, n) {
+				continue
+			}
+			if customer, _ := n.Metadata["customer_id"].(string); customer != "" && n.Scope != q.Scope {
+				continue
+			}
+			_, nodeBlocked := blocked[n.ID]
+			_, tombstoned := blocked[n.Scope+"\x00"+n.ID]
+			if nodeBlocked || tombstoned {
 				continue
 			}
 			if n.RevokedAt != nil || n.SupersededBy != "" {
 				continue
 			}
-			if n.ExpiresAt != nil && now.After(*n.ExpiresAt) {
+			if n.ExpiresAt != nil && !now.Before(*n.ExpiresAt) {
 				continue
 			}
 			if !q.IncludeUnconfirm && !n.Confirmed {
-				continue
-			}
-			if q.SkipRules && isExplicitRule(n) {
 				continue
 			}
 			nodeByID[n.ID] = n
 		}
 	}
 
-	selectedIDs := make(map[string]struct{})
+	filterUnavailableSources(nodeByID, allEdges)
+	if q.SkipRules {
+		for id, node := range nodeByID {
+			if isExplicitRule(node) {
+				delete(nodeByID, id)
+			}
+		}
+	}
+	selectedIDs := make(map[string]string)
 	var selectedOrder []string
-	selectID := func(id string) {
+	selectID := func(id, reason string) {
 		if _, exists := selectedIDs[id]; !exists {
-			selectedIDs[id] = struct{}{}
+			selectedIDs[id] = reason
 			selectedOrder = append(selectedOrder, id)
 		}
 	}
 	if strings.TrimSpace(q.Query) == "" {
 		ids := slices.Sorted(maps.Keys(nodeByID))
 		for _, id := range ids[:min(len(ids), limit)] {
-			selectID(id)
+			selectID(id, "scope")
 		}
 	} else {
 		hits, err := s.store.SearchMemoryFTSFiltered(ctx, allowedScopes, q.Query, limit, func(id string) bool {
@@ -234,7 +321,7 @@ func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, erro
 			return RecallResult{}, err
 		}
 		for _, id := range hits {
-			selectID(id)
+			selectID(id, "keyword")
 		}
 	}
 
@@ -247,7 +334,7 @@ func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, erro
 			}
 			fromN, fromOK := nodeByID[e.FromID]
 			toN, toOK := nodeByID[e.ToID]
-			if !fromOK || !toOK {
+			if !fromOK || !toOK || fromN.Scope != toN.Scope {
 				continue
 			}
 			if _, ok := scopeSet[fromN.Scope]; !ok {
@@ -259,14 +346,14 @@ func (s *Service) Recall(ctx context.Context, q RecallQuery) (RecallResult, erro
 			_, fromSel := selectedIDs[e.FromID]
 			_, toSel := selectedIDs[e.ToID]
 			if fromSel || toSel {
-				selectID(e.FromID)
-				selectID(e.ToID)
+				selectID(e.FromID, "relation")
+				selectID(e.ToID, "relation")
 				usedEdges = appendUniqueEdge(usedEdges, e)
 			}
 		}
 	}
 
-	var res RecallResult
+	res := RecallResult{Reasons: selectedIDs}
 	for _, id := range selectedOrder {
 		n := nodeByID[id]
 		res.AllNodes = append(res.AllNodes, n)

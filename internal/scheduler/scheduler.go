@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/Cnkore007/Linyan/internal/runtime"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 // RunOptions customizes a single execution attempt without mutating task ownership.
@@ -27,6 +29,7 @@ type RunOptions struct {
 	PreferredEngineID             string
 	ExpectedModelSettingsRevision string
 	ExternalApprovalToken         string
+	ExternalStep                  string `json:"external_step"`
 	RawCommits                    []string
 	ReleaseReceipts               []string
 	HasTemplate                   bool
@@ -43,20 +46,28 @@ type RunOptions struct {
 
 // RunResult returns everything needed by the UI, CLI, and acceptance gates.
 type RunResult struct {
-	Task        core.Task              `json:"task"`
-	Run         core.Run               `json:"run"`
-	Plan        core.ExecutionPlan     `json:"plan"`
-	SkillSelect skills.SelectionResult `json:"skill_selection"`
-	Artifact    core.Artifact          `json:"artifact"`
-	Evidence    core.Evidence          `json:"evidence"`
-	AuthorGrant core.ContextGrant      `json:"author_grant"`
-	ReviewGrant core.ContextGrant      `json:"review_grant"`
-	Recalled    memory.RecallResult    `json:"recalled"`
-	Waiting     *core.WaitingItem      `json:"waiting_item,omitempty"`
+	Task               core.Task              `json:"task"`
+	Run                core.Run               `json:"run"`
+	Plan               core.ExecutionPlan     `json:"plan"`
+	SkillSelect        skills.SelectionResult `json:"skill_selection"`
+	Artifact           core.Artifact          `json:"artifact"`
+	Evidence           core.Evidence          `json:"evidence"`
+	AuthorGrant        core.ContextGrant      `json:"author_grant"`
+	ReviewGrant        core.ContextGrant      `json:"review_grant"`
+	Recalled           memory.RecallResult    `json:"recalled"`
+	Waiting            *core.WaitingItem      `json:"waiting_item,omitempty"`
+	ExternalStepResult *ExternalStepResult    `json:"external_step_result,omitempty"`
+}
+
+type ExternalStepResult struct {
+	Step        string `json:"step"`
+	OperationID string `json:"operation_id"`
+	Content     string `json:"content"`
 }
 
 // TaskDetail bundles a task with its complete history for the expanded multi-pane workbench.
 type TaskDetail struct {
+	WeeklyReuse           []WeeklyReuse       `json:"weekly_reuse,omitempty"`
 	UnverifiedArtifactIDs []string            `json:"unverified_artifact_ids"`
 	Task                  core.Task           `json:"task"`
 	Runs                  []core.Run          `json:"runs"`
@@ -131,19 +142,29 @@ func (s *Scheduler) CreateTask(ctx context.Context, t core.Task) (core.Task, err
 
 // RunTask executes one complete, isolated, evidence-verified attempt for taskID.
 func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions) (RunResult, error) {
-	t, err := s.store.GetTask(ctx, taskID)
-	if err != nil || t == nil {
-		return RunResult{}, fmt.Errorf("scheduler: task %s not found", taskID)
+	var t *core.Task
+	var dispatchEpoch int64
+	var startingArtifactBase string
+	err := s.store.Transaction(ctx, func(tx *store.Store) error {
+		var err error
+		t, err = getControlledTask(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		dispatchEpoch, err = tx.TaskDispatchEpoch(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		startingArtifactBase, err = artifactBase(ctx, tx, taskID)
+		return err
+	})
+	if err != nil {
+		return RunResult{}, err
 	}
 	if t.Status == core.TaskStatusCancelled {
 		return RunResult{}, errors.New("scheduler: task is cancelled")
 	}
 	initialStatus := t.Status
-	if t.Status == core.TaskStatusPaused {
-		if result, found, err := s.resumeExternalResult(ctx, *t); found || err != nil {
-			return result, err
-		}
-	}
 
 	if t.Kind == core.TaskKindExpenseAudit && len(opts.ExpenseItems) == 0 {
 		return RunResult{}, errors.New("未提供费用明细，无法核算")
@@ -154,16 +175,26 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	}
 	sourceBacked := HasLocalSources(*t)
 	externalRequested := opts.PreferredEngineID == runtime.ConfiguredExternalID
-	if externalRequested && (sourceBacked || t.Kind != core.TaskKindGeneral || t.LocalOnly ||
-		!opts.AllowUpload || !opts.AllowPaidCall || opts.ExternalApprovalToken == "" || t.BudgetCapCents <= 0 || opts.BudgetCapCents <= 0) {
-		return RunResult{}, errors.New("外部模型仅适用于明确授权上传及付费的普通任务，并需要正数费用上限")
+	if opts.ExternalStep != "" && !externalRequested {
+		return RunResult{}, errExternalApproval
 	}
-	if sourceBacked {
-		t.LocalOnly = true
+	if externalRequested && t.Status == core.TaskStatusPaused {
+		return RunResult{}, errExternalPaused
+	}
+	if externalRequested && ((sourceBacked || t.Kind != core.TaskKindGeneral) && !allowsCloudWeekly(*t) || t.LocalOnly ||
+		!opts.AllowUpload || !opts.AllowPaidCall || opts.ExternalApprovalToken == "" || t.BudgetCapCents <= 0 || opts.BudgetCapCents <= 0) {
+		return RunResult{}, errors.New("云端步骤需要符合范围的任务、明确授权上传及付费，以及正数费用上限")
+	}
+	localExecutionOnly := t.LocalOnly || sourceBacked && !externalRequested
+	if sourceBacked && !externalRequested {
 		opts.PreferredEngineID = ""
 	}
 
 	now := time.Now().UTC()
+	evidenceAsOf := now
+	if t.Kind == core.TaskKindWeeklyReport && !t.CreatedAt.IsZero() {
+		evidenceAsOf = t.CreatedAt.UTC()
+	}
 	runID := store.NewID("run")
 
 	var localCheckpoint *store.LocalModelCheckpoint
@@ -187,41 +218,69 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		}
 	}
 
-	// Resolve effective policy across personal -> scope -> task (stricter always wins).
-	polList, _ := s.store.ListPolicies(ctx, string(core.ScopePersonal), t.Scope, "task:"+t.ID)
+	// Resolve effective policy across personal, project and task.
+	polList, err := s.store.ListPolicies(ctx, string(core.ScopePersonal), t.Scope, "task:"+t.ID)
+	if err != nil {
+		return RunResult{}, err
+	}
 	effPol := policy.ResolveEffectivePolicy(append(polList, core.Policy{
 		Scope:          "task:" + t.ID,
-		AllowUpload:    opts.AllowUpload && !t.LocalOnly,
+		AllowUpload:    opts.AllowUpload && !localExecutionOnly,
 		AllowPaidCall:  opts.AllowPaidCall,
 		AllowDownload:  false,
-		LocalOnly:      t.LocalOnly,
+		LocalOnly:      localExecutionOnly,
 		BudgetCapCents: minCap(t.BudgetCapCents, opts.BudgetCapCents),
 	}))
 
-	// Resolve mandatory rules before retrieving ordinary memories.
-	rules, err := s.mem.ScopedRules(ctx, t.Scope, now)
-	if err != nil {
-		return RunResult{}, err
-	}
-	recalled, err := s.mem.Recall(ctx, memory.RecallQuery{
-		Scope: t.Scope, Query: t.Title + " " + t.Goal, IncludePersonal: true, SkipRules: true, Limit: 20, Now: now,
-	})
-	if err != nil {
-		return RunResult{}, err
-	}
-	recalled.Rules = rules
-
-	// Stage-1/2/3 progressive skill selection.
-	sel, err := s.skills.Select(ctx, skills.SelectRequest{
-		Scope:             t.Scope,
-		TaskKind:          string(t.Kind),
-		Query:             t.Title + " " + t.Goal,
-		AvailableGrants:   []string{"read_local", "draft_local"},
-		UseAdaptiveRanker: opts.UseAdaptiveRanker,
-		AllowNoSkill:      true,
-	})
-	if err != nil {
-		return RunResult{}, err
+	var recalled memory.RecallResult
+	var sel skills.SelectionResult
+	var execution preparedExecutionGraph
+	var weeklyPrefs weeklyExecutionPreferences
+	var snapshots []localsource.Snapshot
+	if !externalRequested {
+		rules, err := s.mem.ScopedRules(ctx, t.Scope, now)
+		if err != nil {
+			return RunResult{}, err
+		}
+		recalled, err = s.mem.Recall(ctx, memory.RecallQuery{
+			Scope: t.Scope, CustomerID: weekly.CustomerID(*t), Query: t.Title + " " + t.Goal,
+			IncludePersonal: true, SkipRules: true, Limit: 20, Now: now,
+		})
+		if err != nil {
+			return RunResult{}, err
+		}
+		recalled.Rules = slices.DeleteFunc(rules, func(rule core.MemoryNode) bool { return !weekly.MemoryMatchesCustomer(*t, rule) })
+		var window weekly.Window
+		if t.Kind == core.TaskKindWeeklyReport {
+			window = weekly.EvidenceWindow(*t, evidenceAsOf)
+			if label := weekly.PeriodLabel(*t); label != "" {
+				opts.TimeRangeLabel = label
+			}
+			weeklyPrefs, err = weeklyGraphPreferences(ctx, s.store, *t, now)
+			if err != nil {
+				return RunResult{}, err
+			}
+			recalled.Rules = weeklyPrefs.rules
+		}
+		if sourceBacked {
+			snapshots, err = localsource.CollectWindow(ctx, selections, window.Start, window.EndExclusive())
+			if err != nil {
+				return RunResult{}, err
+			}
+			filterWeeklyPeriodSnapshots(*t, window, snapshots)
+		}
+		snapshot := executionSnapshot(*t, graphEvidenceForLocal(snapshots, opts), graphDigest(polList))
+		if !executionPermitted(snapshot, effPol.ForbiddenActions) {
+			return RunResult{}, errors.New("当前策略禁止执行此任务所需的本机步骤")
+		}
+		if t.Kind == core.TaskKindWeeklyReport {
+			snapshot.PreferenceDigest = weeklyPrefs.digest()
+		}
+		execution, err = prepareExecutionGraph(ctx, s.store, *t, snapshot, true)
+		if err != nil {
+			return RunResult{}, err
+		}
+		sel = execution.selection
 	}
 
 	// Build CapabilityRequest and route via unified router.
@@ -239,12 +298,13 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		PreferredEngineID: opts.PreferredEngineID,
 		Deterministic:     sourceBacked || t.Kind == core.TaskKindExpenseAudit || t.Kind == core.TaskKindWeeklyReport || t.Kind == core.TaskKindShortVideo,
 	}
-	if t.Kind == core.TaskKindGeneral && !sourceBacked {
-		prompt := externalTaskPrompt(*t)
-		capReq.Inputs = map[string]any{"prompt": prompt}
-		if externalRequested {
-			capReq.Inputs["external_settings_revision"] = opts.ExpectedModelSettingsRevision
-		}
+	if externalRequested {
+		capReq.Deterministic = false
+		capReq.Inputs = map[string]any{"external_settings_revision": opts.ExpectedModelSettingsRevision}
+	} else if t.Kind == core.TaskKindGeneral && !sourceBacked {
+		localInput := ExternalApprovalPreview{Step: externalDraft, Prompt: externalTaskPrompt(*t)}
+		addWriterFields(&localInput, *t, execution)
+		capReq.Inputs = map[string]any{"prompt": localInput.Prompt}
 	}
 	var plan core.ExecutionPlan
 	var adapter runtime.ExecutorAdapter
@@ -255,12 +315,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	}
 	if adapter == nil && localCheckpoint == nil {
 		t.Status = core.TaskStatusWaitingUser
-		if externalRequested {
-			t.ActiveRunID = ""
-			_ = s.store.SetRunStatusAtRevision(ctx, *t)
-		} else {
-			_ = s.store.UpsertTask(ctx, *t)
-		}
+		_ = s.store.SetRunStatusAtRevision(ctx, *t)
 		return RunResult{Task: *t, Plan: plan, SkillSelect: sel, Recalled: recalled}, errors.New(plan.Decision.WhyChosen)
 	}
 
@@ -278,45 +333,60 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 		ExpiresAt:      &exp,
 	}
 	if externalRequested && plan.EngineID == runtime.ConfiguredExternalID {
-		authorGrant.AllowedActions = append(authorGrant.AllowedActions, runtime.ExternalInferenceAction, externalUploadGrant, externalPaidGrant)
+		authorGrant.Role = runtime.ExternalModelExecutionRole
+		authorGrant.AllowedActions = []string{runtime.ExternalInferenceAction, externalUploadGrant, externalPaidGrant}
 	}
 	if !externalRequested {
+		if t.Kind == core.TaskKindWeeklyReport {
+			authorGrant.AllowedActions = slices.DeleteFunc(authorGrant.AllowedActions, func(action string) bool {
+				return slices.Contains(effPol.ForbiddenActions, action)
+			})
+		}
 		if err := s.store.UpsertGrant(ctx, authorGrant); err != nil {
 			return RunResult{}, err
 		}
 	}
 
 	var modelReceipt core.ExecutionReceipt
-	var snapshots []localsource.Snapshot
-	if sourceBacked {
-		var since time.Time
-		if t.Kind == core.TaskKindWeeklyReport {
-			since = now.AddDate(0, 0, -7)
-		}
-		snapshots, err = localsource.Collect(ctx, selections, since)
-		if err != nil {
-			return RunResult{}, err
-		}
-	} else if externalRequested {
+	if externalRequested {
 		if plan.EngineID != runtime.ConfiguredExternalID || plan.CostUpperCents <= 0 {
 			return RunResult{}, errors.New("外部模型当前不可用")
 		}
-		modelReceipt, err = s.executeExternalModel(ctx, *t, capReq, plan, adapter, authorGrant, opts)
+		action, receipt, err := s.executeExternalModel(ctx, *t, capReq, plan, adapter, authorGrant, opts)
 		if err != nil {
 			return RunResult{}, err
 		}
-		action, err := s.store.GetAction(ctx, externalModelActionID(*t))
-		if err != nil || action == nil {
-			return RunResult{}, errors.New("无法读取已保存的外部回执")
+		if opts.ExternalStep == externalPlanning || opts.ExternalStep == externalReview {
+			return s.externalAdvisoryResult(ctx, *t, action, opts, plan)
 		}
-		result, _, err := s.publishExternalResult(ctx, *t, *action, modelReceipt, false)
+		result, _, err := s.publishExternalResult(ctx, *t, action, receipt)
 		result.Plan, result.SkillSelect, result.Recalled = plan, sel, recalled
 		if action.RunID == authorGrant.RunID {
 			result.AuthorGrant = authorGrant
 		}
 		return result, err
-	} else if isLocalModel(plan.EngineID) {
-		runCtx, endLocalRun, err := s.beginLocalModelRun(ctx, *t, runID, plan.EstimatedMemMiB, localCheckpoint != nil)
+	}
+	writerStep := execution.graph.step(roleWriter)
+	writerAdapter := adapter
+	if localCheckpoint != nil {
+		writerAdapter = s.router.AdapterByID(plan.EngineID)
+	}
+	model := localWriterModel(writerAdapter, plan)
+	var requestIdentity string
+	if configured, ok := writerAdapter.(interface{ ConfiguredRequestIdentity() string }); ok {
+		requestIdentity = digestString(configured.ConfiguredRequestIdentity())
+	}
+	if localCheckpoint != nil && writerAdapter == nil && localCheckpoint.Result.Model != "" {
+		model = localCheckpoint.Result.Model
+		requestIdentity = localCheckpoint.Result.ModelConfigDigest
+	}
+	writerCheckpoint := store.StepCheckpoint{StepID: writerStep.ID, Role: writerStep.Role, Status: "running",
+		Condition: writerStep.Accept, Model: model, InputDigest: localWriterInput(execution, capReq, plan, model, requestIdentity), ArtifactBase: startingArtifactBase}
+	if err := startLocalGraph(ctx, s.store, *t, execution, runID, dispatchEpoch, writerCheckpoint, localCheckpoint != nil); err != nil {
+		return RunResult{}, err
+	}
+	if isLocalModel(plan.EngineID) {
+		runCtx, endLocalRun, err := s.beginLocalModelRun(ctx, *t, runID, dispatchEpoch, plan.EstimatedMemMiB, localCheckpoint != nil)
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -332,7 +402,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 			}
 			localCheckpoint = &store.LocalModelCheckpoint{
 				RunID: runID, EngineID: plan.EngineID, StartedAt: now,
-				Result: store.LocalModelResult{Plan: plan, Receipt: modelReceipt},
+				Result: store.LocalModelResult{Plan: plan, Receipt: modelReceipt, Model: model, ModelConfigDigest: requestIdentity},
 			}
 			persisted, err := s.checkpointLocalModel(runCtx, *t, *localCheckpoint)
 			if err != nil {
@@ -343,7 +413,7 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 			}
 		}
 		modelReceipt = localCheckpoint.Result.Receipt
-	} else {
+	} else if !sourceBacked {
 		_, _ = adapter.Execute(ctx, capReq, authorGrant)
 	}
 	localRefs, localRaw, localBytes := localEvidence(snapshots)
@@ -360,19 +430,18 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	hasExpectedTotal := false
 	hasTemplate := false
 	var weeklyPreferenceSources []string
+	var weeklyIntent *store.WeeklyIntentSnapshot
 	var waitingItem *core.WaitingItem
 
 	switch t.Kind {
 	case core.TaskKindWeeklyReport:
-		template, templateRiskFirst, err := s.mem.WeeklyTemplate(ctx, *t)
-		if err != nil {
-			return RunResult{}, err
-		}
+		template, templateRiskFirst := weeklyPrefs.template, weeklyPrefs.riskFirst
 		hasTemplate = template != nil
 		if template != nil {
 			weeklyPreferenceSources = append(weeklyPreferenceSources, template.Reference())
 		}
-		riskFirst, matched, conflict := resolveWeeklyRiskOrder(*t, recalled.Rules, templateRiskFirst)
+		intent, matched, conflict := compileWeeklyIntent(*t, safeWeeklyRules(recalled.Rules, effPol.ForbiddenTerms), hasTemplate, templateRiskFirst, sel)
+		weeklyIntent = &intent
 		for _, rule := range matched {
 			weeklyPreferenceSources = append(weeklyPreferenceSources, "memory:"+rule.ID)
 		}
@@ -383,10 +452,13 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 			}
 			waitingItem = &item
 		}
-		rows := weeklyReportRows(*t, now, opts.RawCommits, opts.ReleaseReceipts, localRaw)
+		rows := weeklyReportRows(*t, evidenceAsOf, opts.RawCommits, opts.ReleaseReceipts, localRaw)
 		sources = weeklyArtifactSources(rows)
+		for _, row := range rows {
+			sources = append(sources, weeklySourceLinks(row, effPol.ForbiddenTerms)...)
+		}
 		draftContent = buildWeeklyReportDraft(
-			*t, rows, riskFirst, hasTemplate, opts.TimeRangeLabel,
+			*t, rows, intent.RiskFirst, hasTemplate, opts.TimeRangeLabel,
 			effPol.ForbiddenTerms, opts.ForceUnsupportedPhrase, localSection,
 		)
 	case core.TaskKindExpenseAudit:
@@ -416,16 +488,48 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 	}
 	sources = append(sources, weeklyPreferenceSources...)
 	sources = append(sources, localRefs...)
+	if t.Kind == core.TaskKindWeeklyReport {
+		artifactTitle = weeklySafeDraft(artifactTitle, effPol.ForbiddenTerms)
+		sources = safeWeeklySources(sources, effPol.ForbiddenTerms)
+	}
 
 	var currentLocalTask *core.Task
 	persistRun := func(runStore *store.Store) (RunResult, error) {
+		if weeklyIntent != nil {
+			currentTerms, err := weeklyEditRestrictions(ctx, runStore, *t, &store.WeeklyReviewInputs{ForbiddenTerms: effPol.ForbiddenTerms})
+			if err != nil {
+				return RunResult{}, err
+			}
+			effPol.ForbiddenTerms = currentTerms
+			artifactTitle = weeklySafeDraft(artifactTitle, currentTerms)
+			draftContent = weeklySafeDraft(draftContent, currentTerms)
+			sources = safeWeeklySources(sources, currentTerms)
+			if slices.Contains(authorGrant.AllowedActions, "draft_local") {
+				trialID, trialSources, err := weeklyEvolutionLayout(ctx, runStore, *t, weeklyIntent, evidenceAsOf, opts.RawCommits, opts.ReleaseReceipts, localRaw, currentTerms)
+				if err != nil {
+					return RunResult{}, err
+				}
+				if trialID != "" {
+					before := draftContent
+					rows := weeklyReportRows(*t, evidenceAsOf, opts.RawCommits, opts.ReleaseReceipts, localRaw)
+					draftContent = buildWeeklyReportDraft(*t, rows, weeklyIntent.RiskFirst, hasTemplate, opts.TimeRangeLabel,
+						currentTerms, opts.ForceUnsupportedPhrase, localSection)
+					if err := recordWeeklyDraftTrial(ctx, runStore, *t, runID, trialID, before, draftContent, sources, trialSources); err != nil {
+						return RunResult{}, err
+					}
+				}
+			}
+		}
 		sum := sha256.Sum256([]byte(draftContent))
-		existingArts, _ := runStore.ListArtifactsByTask(ctx, t.ID)
+		existingArts, err := runStore.ListArtifactsByTask(ctx, t.ID)
+		if err != nil {
+			return RunResult{}, err
+		}
 		art := core.Artifact{
 			ID:            store.NewID("art"),
 			TaskID:        t.ID,
 			RunID:         runID,
-			Version:       len(existingArts) + 1,
+			Version:       nextArtifactVersion(existingArts),
 			Scope:         t.Scope,
 			Kind:          artifactKind,
 			Title:         artifactTitle,
@@ -451,12 +555,19 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 			RawCommits:       opts.RawCommits,
 			LocalSourceInput: localRaw,
 			ReleaseReceipts:  opts.ReleaseReceipts,
-			EvidenceAsOf:     now,
+			EvidenceAsOf:     evidenceAsOf,
 			ForbiddenTerms:   effPol.ForbiddenTerms,
 			ExpectedTotalCts: expectedTotal,
 			HasExpectedTotal: hasExpectedTotal,
 			TimeRangeLabel:   opts.TimeRangeLabel,
 			MissingTemplate:  t.Kind == core.TaskKindWeeklyReport && !hasTemplate,
+			WeeklyIntent:     weeklyIntent,
+		}
+		if err := bindWeeklyInputs(&reviewInput, authorGrant.AllowedActions, weeklyPreferenceSources); err != nil {
+			return RunResult{}, err
+		}
+		if err := loadWeeklyActionAudit(ctx, runStore, &reviewInput); err != nil {
+			return RunResult{}, err
 		}
 		ev, _, err := RunBlindVerification(reviewInput)
 		if err != nil {
@@ -475,6 +586,22 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 				Message:        incompleteDraft,
 				Recommendation: "检查已生成的草稿并补齐缺项。",
 			})
+		}
+		if err := ApplyWeeklyEvolutionTrial(ctx, runStore, reviewInput, &ev); err != nil {
+			return RunResult{}, err
+		}
+		writerCheckpoint.Status, writerCheckpoint.OutputDigest = "completed", art.ContentSHA256
+		condition := ""
+		if weeklyIntent != nil {
+			condition = weeklyIntent.SkillCondition
+		} else if isLocalModel(plan.EngineID) && sel.Body != "" {
+			condition = "skill_body_in_prompt"
+		}
+		if err := saveWriterAttribution(ctx, runStore, *t, execution, runID, writerCheckpoint, condition, sources); err != nil {
+			return RunResult{}, err
+		}
+		if err := saveVerifierCheckpoint(ctx, runStore, *t, execution, runID, ev, sources); err != nil {
+			return RunResult{}, err
 		}
 		if err := runStore.InsertEvidence(ctx, ev); err != nil {
 			return RunResult{}, err
@@ -586,6 +713,23 @@ func (s *Scheduler) RunTask(ctx context.Context, taskID string, opts RunOptions)
 			result = RunResult{Task: *current, Plan: plan, SkillSelect: sel, Recalled: recalled}
 			return nil
 		}
+		currentEpoch, err := tx.TaskDispatchEpoch(ctx, t.ID)
+		if err != nil {
+			return err
+		}
+		if currentEpoch != dispatchEpoch {
+			return errors.New("任务已冻结，已丢弃旧结果")
+		}
+		if err := validateLocalGraphInputs(ctx, tx, *current, execution, startingArtifactBase); err != nil {
+			return err
+		}
+		graph, err := tx.GetExecutionGraph(ctx, current.ID, current.Revision)
+		if err != nil {
+			return err
+		}
+		if graph == nil || graph.Digest != execution.record.Digest {
+			return errGraphInputsChanged
+		}
 		if isLocalModel(plan.EngineID) {
 			currentLocalTask = current
 		}
@@ -621,7 +765,7 @@ func (s *Scheduler) GetTaskDetail(ctx context.Context, taskID string) (*TaskDeta
 	if err != nil {
 		return nil, err
 	}
-	return &TaskDetail{
+	detail := &TaskDetail{
 		UnverifiedArtifactIDs: unverified,
 		Task:                  *t,
 		Runs:                  runs,
@@ -631,7 +775,11 @@ func (s *Scheduler) GetTaskDetail(ctx context.Context, taskID string) (*TaskDeta
 		Grants:                grants,
 		Waiting:               taskWait,
 		Adoptions:             adoptions,
-	}, nil
+	}
+	if err := weeklyDetailView(ctx, s.store, detail); err != nil {
+		return nil, err
+	}
+	return detail, nil
 }
 
 func minCap(a, b int64) int64 {

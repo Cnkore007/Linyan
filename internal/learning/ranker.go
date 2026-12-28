@@ -69,6 +69,8 @@ type FeedbackEvent struct {
 	Accepted       bool        `json:"accepted"`
 	Reworked       bool        `json:"reworked"`
 	LatencyMs      int64       `json:"latency_ms"`
+	ModelID        string      `json:"model_id,omitempty"`
+	ModelVersion   string      `json:"model_version,omitempty"`
 	SourceMemoryID string      `json:"source_memory_id,omitempty"`
 	Features       Features    `json:"features"`
 	NoRecord       bool        `json:"no_record,omitempty"` // "这次不记"
@@ -143,32 +145,7 @@ func (r *Ranker) ActiveWeights(ctx context.Context) (Weights, string, error) {
 // Only quality samples influence preference weights. Network,
 // permission, and quota failures are logged separately and NEVER penalize weights.
 func (r *Ranker) RecordFeedback(ctx context.Context, ev FeedbackEvent) error {
-	if ev.NoRecord {
-		return nil
-	}
-	if ev.ID == "" {
-		ev.ID = store.NewID("fb")
-	}
-	if ev.CreatedAt.IsZero() {
-		ev.CreatedAt = time.Now().UTC()
-	}
-	fbJSON, _ := json.Marshal(ev.Features)
-	acc := 0
-	if ev.Accepted {
-		acc = 1
-	}
-	rew := 0
-	if ev.Reworked {
-		rew = 1
-	}
-	_, err := r.store.Queries().ExecContext(ctx, `
-		INSERT OR REPLACE INTO routing_feedback(
-			id, task_kind, scope, chosen_id, rejected_id, attribution, accepted, reworked,
-			latency_ms, source_memory_id, features_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ev.ID, ev.TaskKind, ev.Scope, ev.ChosenID, ev.RejectedID, string(ev.Attribution),
-		acc, rew, ev.LatencyMs, ev.SourceMemoryID, string(fbJSON), ev.CreatedAt.Format(time.RFC3339Nano),
-	)
+	_, err := r.recordFeedback(ctx, ev, false)
 	return err
 }
 
@@ -177,9 +154,10 @@ func (r *Ranker) RecordFeedback(ctx context.Context, ev FeedbackEvent) error {
 func (r *Ranker) CandidateOverrideBoost(ctx context.Context, scope, taskKind, candidateID string) (float64, error) {
 	rows, err := r.store.DB().QueryContext(ctx, `
 		SELECT chosen_id, rejected_id, attribution, accepted, reworked
-		FROM routing_feedback
-		WHERE (attribution = ? AND scope = ? AND task_kind = ?)
-		   OR (attribution <> ? AND (scope = ? OR scope = 'personal') AND (task_kind = ? OR task_kind = ''))`,
+		FROM routing_feedback f
+		WHERE NOT EXISTS (SELECT 1 FROM portable_routing_feedback p WHERE p.event_id = f.id AND (p.imported = 1 OR p.model_id <> ''))
+		  AND ((attribution = ? AND scope = ? AND task_kind = ?)
+		   OR (attribution <> ? AND (scope = ? OR scope = 'personal') AND (task_kind = ? OR task_kind = '')))`,
 		AttrVerifiedAdoption, scope, taskKind, AttrVerifiedAdoption, scope, taskKind,
 	)
 	if err != nil {
@@ -211,17 +189,13 @@ func (r *Ranker) CandidateOverrideBoost(ctx context.Context, scope, taskKind, ca
 	return math.Max(-3.0, math.Min(5.0, boost)), rows.Err()
 }
 
-// FitAndPromote recomputes lightweight linear weights from stored quality samples,
-// validates them in shadow mode against holdout cases, and promotes only if hit rate
-// does not regress vs the current active version.
+// FitAndPromote records a shadow version for older callers. Technical holdouts
+// cannot activate weights without real adoption evidence from independent weeks.
 func (r *Ranker) FitAndPromote(ctx context.Context, holdout []HoldoutCase) (RankerVersion, bool, error) {
-	curW, _, err := r.ActiveWeights(ctx)
-	if err != nil {
-		return RankerVersion{}, false, err
-	}
-
 	rows, err := r.store.DB().QueryContext(ctx, `
-		SELECT attribution, accepted, reworked, features_json FROM routing_feedback ORDER BY created_at ASC`)
+		SELECT f.attribution, f.accepted, f.reworked, f.features_json FROM routing_feedback f
+		LEFT JOIN portable_routing_feedback p ON p.event_id = f.id
+		WHERE COALESCE(p.imported, 0) = 0 ORDER BY f.created_at ASC`)
 	if err != nil {
 		return RankerVersion{}, false, err
 	}
@@ -258,46 +232,29 @@ func (r *Ranker) FitAndPromote(ctx context.Context, holdout []HoldoutCase) (Rank
 		return RankerVersion{}, false, err
 	}
 
-	curHit := evaluateHitRate(r, curW, holdout)
+	if err := rows.Close(); err != nil {
+		return RankerVersion{}, false, err
+	}
 	newHit := evaluateHitRate(r, newW, holdout)
-
-	promoted := newHit >= curHit
 	ver := RankerVersion{
 		VersionID:      store.NewID("ranker"),
 		Weights:        newW,
 		SampleCount:    qualityCount,
 		HoldoutHitRate: newHit,
-		Active:         promoted,
+		Active:         false,
 		CreatedAt:      time.Now().UTC(),
 	}
 
-	tx, err := r.store.DB().BeginTx(ctx, nil)
+	wBytes, err := json.Marshal(ver.Weights)
 	if err != nil {
 		return RankerVersion{}, false, err
 	}
-	defer tx.Rollback()
-
-	if promoted {
-		if _, err := tx.ExecContext(ctx, `UPDATE ranker_versions SET active = 0`); err != nil {
-			return RankerVersion{}, false, err
-		}
-	}
-	wBytes, _ := json.Marshal(ver.Weights)
-	activeInt := 0
-	if promoted {
-		activeInt = 1
-	}
-	if _, err := tx.ExecContext(ctx, `
+	_, err = r.store.Queries().ExecContext(ctx, `
 		INSERT INTO ranker_versions(version_id, weights_json, sample_count, holdout_hit_rate, active, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		ver.VersionID, string(wBytes), ver.SampleCount, ver.HoldoutHitRate, activeInt, ver.CreatedAt.Format(time.RFC3339Nano),
-	); err != nil {
-		return RankerVersion{}, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return RankerVersion{}, false, err
-	}
-	return ver, promoted, nil
+		VALUES (?, ?, ?, ?, 0, ?)`,
+		ver.VersionID, string(wBytes), ver.SampleCount, ver.HoldoutHitRate, ver.CreatedAt.Format(time.RFC3339Nano),
+	)
+	return ver, false, err
 }
 
 func evaluateHitRate(r *Ranker, w Weights, cases []HoldoutCase) float64 {

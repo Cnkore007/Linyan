@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { VirtualList } from "./VirtualList";
 
 export interface LargeTextPreviewProps {
@@ -10,6 +10,7 @@ export interface LargeTextPreviewProps {
   lineHeight?: number;
   overscan?: number;
   isDiff?: boolean;
+  renderText?: (text: string) => ReactNode;
 }
 
 function formatByteSize(bytes: number): string {
@@ -60,6 +61,7 @@ export function LargeTextPreview({
   lineHeight = 22,
   overscan = 10,
   isDiff,
+  renderText,
 }: LargeTextPreviewProps) {
   const { lines, byteCount, diffMode } = useMemo(() => {
     if (!text) {
@@ -91,11 +93,11 @@ export function LargeTextPreview({
                 <span className="text-preview-ln" style={{ width: lineNoWidth }}>
                   {idx + 1}
                 </span>
-                <span className="text-preview-code">{line || " "}</span>
+                <span className="text-preview-code">{renderText ? renderText(line || " ") : line || " "}</span>
               </div>
             ))
           ) : (
-            text
+            renderText ? renderText(text) : text
           )}
         </div>
       </div>

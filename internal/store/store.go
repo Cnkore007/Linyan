@@ -69,7 +69,7 @@ func Open(path string) (*Store, error) {
 		}
 	}
 
-	if _, err := db.Exec(schemaSQL + draftEditSchema + externalRecoverySchema + localModelSchema + weeklyReviewSchema); err != nil {
+	if _, err := db.Exec(schemaSQL + draftEditSchema + externalRecoverySchema + localModelSchema + weeklyReviewSchema + executionGraphSchema + assetVersionSchema + evolutionSchema + archivedWeeklyInputsSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate schema: %w", err)
 	}
@@ -1015,70 +1015,12 @@ func (s *Store) ForgetMemoryNode(ctx context.Context, nodeID, reason string) err
 // ApplyMemoryTombstone merges a deletion record, including when the node has
 // yet to be imported. A colliding identifier in another scope is left alone.
 func (s *Store) ApplyMemoryTombstone(ctx context.Context, tomb core.MemoryTombstone) error {
-	if _, inTransaction := s.db.(*sql.Tx); !inTransaction {
-		return s.Transaction(ctx, func(tx *Store) error { return tx.ApplyMemoryTombstone(ctx, tomb) })
-	}
-	if tomb.NodeID == "" || tomb.Scope == "" {
-		return errors.New("store: tombstone requires a memory ID and scope")
-	}
-	var scope string
-	err := s.db.QueryRowContext(ctx, `SELECT scope FROM memory_nodes WHERE id = ?`, tomb.NodeID).Scan(&scope)
-	if err == nil && scope != tomb.Scope {
-		return nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if tomb.DeletedAt.IsZero() {
-		tomb.DeletedAt = time.Now().UTC()
-	}
-	rows, err := s.db.QueryContext(ctx, `
-		WITH RECURSIVE derived(id) AS (
-			VALUES (?)
-			UNION
-			SELECT n.id FROM memory_nodes n JOIN derived d
-			ON json_extract(n.metadata_json, '$.correction_episode_id') = d.id
-			WHERE n.scope = ? AND n.result = 'confirmed_rule'
-		)
-		SELECT id FROM derived`, tomb.NodeID, tomb.Scope)
-	if err != nil {
-		return err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, id := range ids {
-		for _, stmt := range []string{
-			`DELETE FROM memory_fts WHERE node_id = ?1`,
-			`DELETE FROM memory_edges WHERE from_id = ?1 OR to_id = ?1`,
-			`DELETE FROM routing_feedback WHERE source_memory_id = ?1`,
-			`DELETE FROM memory_nodes WHERE id = ?1`,
-		} {
-			if _, err := s.db.ExecContext(ctx, stmt, id); err != nil {
-				return err
-			}
-		}
-		derived := tomb
-		derived.NodeID = id
-		if err := s.InsertTombstone(ctx, derived); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := s.ApplyMemoryTombstoneWithImpact(ctx, tomb)
+	return err
 }
 
 func (s *Store) ListTombstones(ctx context.Context) ([]core.MemoryTombstone, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT node_id, scope, reason, deleted_at FROM memory_tombstones ORDER BY deleted_at DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id, scope, reason, deleted_at FROM scoped_memory_tombstones ORDER BY deleted_at DESC, node_id, scope`)
 	if err != nil {
 		return nil, err
 	}
@@ -1097,9 +1039,15 @@ func (s *Store) ListTombstones(ctx context.Context) ([]core.MemoryTombstone, err
 }
 
 func (s *Store) IsTombstoned(ctx context.Context, nodeID string) (bool, error) {
-	var c int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM memory_tombstones WHERE node_id = ?`, nodeID).Scan(&c)
-	return c > 0, err
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM scoped_memory_tombstones WHERE node_id = ?)`, nodeID).Scan(&exists)
+	return exists, err
+}
+
+func (s *Store) IsMemoryTombstoned(ctx context.Context, nodeID, scope string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM scoped_memory_tombstones WHERE node_id = ? AND scope = ?)`, nodeID, scope).Scan(&exists)
+	return exists, err
 }
 
 func (s *Store) InsertTombstone(ctx context.Context, t core.MemoryTombstone) error {
@@ -1107,7 +1055,7 @@ func (s *Store) InsertTombstone(ctx context.Context, t core.MemoryTombstone) err
 		t.DeletedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO memory_tombstones(node_id, scope, reason, deleted_at)
+		INSERT OR IGNORE INTO scoped_memory_tombstones(node_id, scope, reason, deleted_at)
 		VALUES (?, ?, ?, ?)`, t.NodeID, t.Scope, t.Reason, formatTime(t.DeletedAt))
 	return err
 }

@@ -4,7 +4,7 @@ package modelsettings
 func (s *Service) ActivateLocal(previous, tested Local) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.state.Mode != ModeOffline || s.state.Local != previous || tested.Model == "" {
+	if s.state.Mode != ModeOffline || s.state.Local != previous || tested.Model == "" || (previous.Model != "" && previous != tested) {
 		return ErrInvalidSettings
 	}
 	next := s.state
@@ -18,6 +18,7 @@ func (s *Service) ActivateLocal(previous, tested Local) error {
 		return err
 	}
 	s.state = next
+	s.invalidateComparisonLocked()
 	s.applyLocked()
 	return nil
 }

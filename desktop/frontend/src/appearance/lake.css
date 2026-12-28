@@ -143,6 +143,26 @@ svg {
 #orb:active {
   cursor: grabbing;
 }
+#orb[data-voice]::after {
+  content: "";
+  position: absolute;
+  inset: 16%;
+  border: 1px dotted var(--accent);
+  border-radius: 50%;
+  pointer-events: none;
+}
+#orb[data-voice="recording"]::after {
+  border: 2px solid #a93e39;
+}
+.night #orb[data-voice="recording"]::after {
+  border-color: #ffa99e;
+}
+#orb[data-voice="transcribing"]::after {
+  border-style: dashed;
+}
+#orb[data-voice="speaking"]::after {
+  border-style: solid;
+}
 aside {
   position: absolute;
   top: 343px;

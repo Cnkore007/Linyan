@@ -23,7 +23,7 @@ func (s *Scheduler) cancelLocalRunLocked(taskID string) {
 
 // beginLocalModelRun holds a single slot for a non-preemptible loopback backend.
 // The model process is user-owned and may keep running briefly after HTTP cancellation.
-func (s *Scheduler) beginLocalModelRun(ctx context.Context, task core.Task, runID string, memMiB int, resume bool) (context.Context, func(), error) {
+func (s *Scheduler) beginLocalModelRun(ctx context.Context, task core.Task, runID string, dispatchEpoch int64, memMiB int, resume bool) (context.Context, func(), error) {
 	s.localRunsMu.Lock()
 	defer s.localRunsMu.Unlock()
 	if s.localRuns[task.ID] != nil {
@@ -41,7 +41,16 @@ func (s *Scheduler) beginLocalModelRun(ctx context.Context, task core.Task, runI
 		}
 		stopInference = func() { s.gov.Release(runID) }
 	}
-	if err := s.store.SetLocalModelRunStatus(ctx, task, runID, core.TaskStatusRunning); err != nil {
+	if err := s.store.Transaction(ctx, func(tx *store.Store) error {
+		currentEpoch, err := tx.TaskDispatchEpoch(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if currentEpoch != dispatchEpoch {
+			return errors.New("任务已冻结，请明确继续")
+		}
+		return tx.SetLocalModelRunStatus(ctx, task, runID, core.TaskStatusRunning)
+	}); err != nil {
 		stopInference()
 		return nil, nil, err
 	}

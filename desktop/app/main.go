@@ -83,6 +83,16 @@ func makeAPIProxy(baseURL, token string) http.Handler {
 func main() {
 	cfg := wailshell.DefaultDaemonConfig()
 	cfg.BinaryPath = resolveDaemonBinary()
+	title, about := "灵衍 · Linyan", "灵衍桌面工作台"
+	if voiceAcceptanceBuild {
+		configDir, err := os.UserConfigDir()
+		if err != nil {
+			log.Fatalf("locate voice acceptance data directory: %v", err)
+		}
+		cfg.DataDir = filepath.Join(configDir, "Linyan", "VoiceAcceptance")
+		cfg.LoopbackAddr = "127.0.0.1:41932"
+		title, about = "灵衍 · 本地语音验收候选", "连续对话本地验收候选"
+	}
 	if envAddr := strings.TrimSpace(os.Getenv("LINYAN_DAEMON_ADDR")); envAddr != "" {
 		cfg.LoopbackAddr = envAddr
 	}
@@ -118,17 +128,20 @@ func main() {
 	}
 
 	dialogs := &DesktopDialogs{}
+	voice := newDesktopVoice()
+	voice.daemon = newVoiceDaemon(shellApp.DaemonURL(), cfg.DesktopToken)
 	menuContext, stopMenuActions := context.WithCancel(context.Background())
+	voice.lifetime = menuContext
 	defer stopMenuActions()
 	err = wails.Run(&options.App{
-		Title:             "灵衍 · Linyan",
+		Title:             title,
 		Width:             1452,
 		Height:            900,
 		MinWidth:          302,
 		MinHeight:         302,
 		Frameless:         true,
 		HideWindowOnClose: menu != nil,
-		Bind:              []interface{}{dialogs},
+		Bind:              []interface{}{dialogs, voice},
 		BackgroundColour:  &options.RGBA{},
 		AssetServer: &assetserver.Options{
 			Assets:  webFS,
@@ -137,6 +150,7 @@ func main() {
 		OnDomReady: configureSurface,
 		OnStartup: func(ctx context.Context) {
 			dialogs.setContext(ctx)
+			go voice.watchLifecycle(menuContext, func() { wailsruntime.EventsEmit(ctx, "linyan:voice-inactive") })
 			if menu != nil {
 				menu.start(func(action string) {
 					if menuContext.Err() == nil {
@@ -146,6 +160,10 @@ func main() {
 			}
 			if err := shellApp.Startup(menuContext); err != nil {
 				log.Printf("linyan desktop startup warning: %v", err)
+			}
+			if voiceAcceptanceBuild {
+				status := voice.GetVoiceStatus()
+				log.Printf("linyan voice acceptance: microphone=%s continuous_ready=%t", status.MicrophoneState, status.ContinuousReady)
 			}
 		},
 		OnShutdown: func(ctx context.Context) {
@@ -162,8 +180,8 @@ func main() {
 			WebviewIsTransparent: true,
 
 			About: &mac.AboutInfo{
-				Title:   "灵衍 · Linyan",
-				Message: "灵衍桌面工作台",
+				Title:   title,
+				Message: about,
 			},
 		},
 	})

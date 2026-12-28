@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 // CommitEntry represents a single change record deduplicated locally before drafting.
@@ -63,6 +64,9 @@ const (
 )
 
 func weeklyScopeLine(task core.Task, timeRange string) string {
+	if label := weekly.PeriodLabel(task); label != "" && timeRange == "" {
+		timeRange = label
+	}
 	if timeRange == "" {
 		timeRange = "本周"
 	}
@@ -91,13 +95,24 @@ func buildWeeklyReportDraft(
 
 	for _, row := range rows {
 		summary := weeklySummary(row.Summary, forbiddenTerms)
-		sources := strings.Join(row.Sources, ", ")
+		sources := row.changeReferences(forbiddenTerms)
+		for _, change := range row.Changes {
+			for _, check := range change.Checks {
+				line := check.line(change, forbiddenTerms)
+				switch check.Conclusion {
+				case "success", "neutral":
+					changeLines = append(changeLines, line)
+				default:
+					riskLines = append(riskLines, line)
+				}
+			}
+		}
 		if len(row.Receipts) == 0 {
 			riskLines = append(riskLines, fmt.Sprintf("- %s（%s｜来源：%s）", summary, weeklyPending, sources))
 			continue
 		}
 		changeLines = append(changeLines, fmt.Sprintf("- %s（%s｜来源：%s｜发布回执：%s）",
-			summary, weeklyReleased, sources, strings.Join(row.receiptIDs(), ", ")))
+			summary, weeklyReleased, sources, row.receiptReferences(forbiddenTerms)))
 	}
 	if len(rows) == 0 {
 		if localSection == "" {
@@ -129,7 +144,7 @@ func buildWeeklyReportDraft(
 		sections = append(sections, strings.TrimSpace(localSection))
 	}
 	sections = append(sections, footer)
-	return strings.Join(sections, "\n\n") + "\n"
+	return weeklySafeDraft(strings.Join(sections, "\n\n")+"\n", forbiddenTerms)
 }
 
 // ExpenseItem is a deterministic accounting row in integer cents.

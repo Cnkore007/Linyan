@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import { App } from "../App";
@@ -30,7 +30,11 @@ it("runs a local first-use task, edits without confirmation, undoes, and binds b
     overview.projects = [project];
     return project;
   });
-  const create = vi.spyOn(api, "createTask").mockResolvedValue({ task: { id: "report" } });
+  const period = { start: "2026-10-31", end: "2026-11-02", time_zone: "America/New_York" };
+  const create = vi.spyOn(api, "createTask").mockImplementation(async ({ weekly_period }) => {
+    detail.task.metadata = { weekly_period };
+    return { task: { id: "report" } };
+  });
   const original = "# 周报\n导出 已合并 · src-1";
   const initialArtifact: Artifact = { id: "draft", version: 1, scope: "personal", kind: "markdown", title: "本周草稿", content: original, content_sha256: "digest", accepted: false, sources: ["src-1"], created_at: "2026-12-27" };
   let artifact = initialArtifact;
@@ -56,7 +60,11 @@ it("runs a local first-use task, edits without confirmation, undoes, and binds b
     task_revision: request.task_revision,
     changes: request.edits.map((change) => ({ ...change, title: change.artifact_id, before: original, after: change.content })),
   }));
-  const revise = vi.spyOn(api, "reviseTask").mockImplementation(async () => { revision++; });
+  const revise = vi.spyOn(api, "reviseTask").mockImplementation(async (_id, goal, _local, _send, weekly) => {
+    detail.task.goal = goal;
+    if (weekly?.weeklyPeriod !== undefined) detail.task.metadata = { weekly_period: weekly.weeklyPeriod ?? undefined };
+    revision++;
+  });
 
   render(<App />);
   fireEvent.click(await screen.findByText("新建项目"));
@@ -70,9 +78,16 @@ it("runs a local first-use task, edits without confirmation, undoes, and binds b
   fireEvent.click(screen.getByRole("button", { name: "添加来源" }));
   fireEvent.click(screen.getByRole("checkbox", { name: "文件夹 · /local/reports" }));
   fireEvent.change(screen.getByLabelText("主对话输入框"), { target: { value: "写周报" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "指定日期和时区" }));
+  fireEvent.change(screen.getByLabelText("开始日期"), { target: { value: period.start } });
+  fireEvent.change(screen.getByLabelText("结束日期"), { target: { value: "2026-10-30" } });
+  expect(screen.getByRole("button", { name: "开始处理" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("结束日期"), { target: { value: period.end } });
+  fireEvent.change(screen.getByLabelText("周报时区"), { target: { value: period.time_zone } });
   fireEvent.click(screen.getByRole("button", { name: "开始处理" }));
   await screen.findByRole("button", { name: "编辑草稿" });
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ auto_run: true, local_only: true, scope: "project:fixture", local_sources: [{ kind: "folder", path: "/local/reports" }] }));
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ auto_run: true, local_only: true, scope: "project:fixture", weekly_period: period, local_sources: [{ kind: "folder", path: "/local/reports" }] }));
+  expect(screen.getByText(/2026-10-31 至 2026-11-02 · America\/New_York/)).toBeVisible();
   expect(screen.getByText("资料来源（1）")).toBeVisible();
 
   fireEvent.click(screen.getByRole("button", { name: "编辑草稿" }));
@@ -102,11 +117,45 @@ it("runs a local first-use task, edits without confirmation, undoes, and binds b
   fireEvent.change(screen.getByLabelText("修改任务目标"), { target: { value: "别发" } });
   fireEvent.click(screen.getByRole("button", { name: "保存目标并撤销旧授权" }));
   await screen.findByText(/新目标已保存/);
-  expect(revise).toHaveBeenCalledWith("report", "别发", true);
+  expect(revise).toHaveBeenCalledWith("report", "别发", true, true);
   expect(screen.queryByRole("button", { name: "确认覆盖所选草稿" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "预览替换" }));
   fireEvent.click(await screen.findByRole("button", { name: "确认覆盖所选草稿" }));
   expect(apply).toHaveBeenLastCalledWith("report", { task_revision: 2, preview_token: "token-1-2", edits: [{ artifact_id: "draft", expected_version: 3, content: "# 周报\n数据导出 已合并 · src-1" }] });
   expect(await screen.findByText("任务结果 · v4")).toBeVisible();
   expect(screen.getByText("已保存 1 份草稿的替换。")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("checkbox", { name: "指定日期和时区" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存修订并撤销旧授权" }));
+  await screen.findByText(/任务修订已保存/);
+  expect(revise).toHaveBeenLastCalledWith("report", "别发", true, true, { revision: 2, weeklyPeriod: null });
+  expect(screen.getByText("周报日期 · 最近七天（UTC）")).toBeVisible();
+});
+
+it("links only registered weekly evidence and keeps Markdown editable", async () => {
+  const { DraftResult } = await import("../components/DraftResult");
+  const browserOpen = vi.fn();
+  vi.stubGlobal("runtime", { BrowserOpenURL: browserOpen });
+  vi.spyOn(api, "getDraftHistory").mockResolvedValue({ versions: [{version: 1, content: "周报", created_at: ""}], can_undo: false });
+  const task: TaskDetail["task"] = {
+    id: "report", revision: 1, scope: "personal", title: "周报", goal: "先列风险", kind: "weekly_report",
+    status: "completed", budget_cap_cents: 0, local_only: true, created_at: "", updated_at: "",
+  };
+  const evidence = "[PR17](https://github.com/example/repo/pull/17)";
+  const unsafe = "[其他](https://example.org/wrong) [脚本](javascript:alert(1))";
+  const artifact: Artifact = {
+    id: "draft", version: 1, scope: task.scope, kind: "markdown_draft", title: "周报草稿", accepted: false,
+    sources: [evidence], content: `# 周报\n## 风险与待确认\n${evidence}\n${unsafe}`, content_sha256: "digest", created_at: "",
+  };
+  render(<DraftResult task={task} artifact={artifact} adopted={false} onRefresh={async () => {}} />);
+  await screen.findByText("版本记录");
+  const preview = screen.getByRole("region", { name: "任务结果预览" });
+  const link = within(preview).getByRole("link", { name: "PR17" });
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  fireEvent.click(link);
+  expect(browserOpen).toHaveBeenCalledWith("https://github.com/example/repo/pull/17");
+  expect(within(preview).getAllByRole("link")).toHaveLength(1);
+  expect(preview).toHaveTextContent(unsafe);
+  fireEvent.click(screen.getByRole("button", { name: "编辑草稿" }));
+  expect(screen.getByLabelText("编辑草稿正文")).toHaveValue(artifact.content);
 });

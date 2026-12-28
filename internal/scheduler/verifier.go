@@ -17,18 +17,21 @@ import (
 // BlindReviewInput deliberately contains NO author self-claims, author reasoning,
 // or author chat history. Reviewers verify artifacts strictly against raw evidence.
 type BlindReviewInput struct {
-	Task             core.Task
-	Grant            core.ContextGrant // Must have Role=="reviewer" and HideAuthorClaims==true
-	Artifact         core.Artifact
-	RawCommits       []string
-	LocalSourceInput []string
-	ReleaseReceipts  []string
-	EvidenceAsOf     time.Time
-	ForbiddenTerms   []string
-	ExpectedTotalCts int64
-	HasExpectedTotal bool
-	TimeRangeLabel   string
-	MissingTemplate  bool
+	Task                    core.Task
+	Grant                   core.ContextGrant // Must have Role=="reviewer" and HideAuthorClaims==true
+	Artifact                core.Artifact
+	RawCommits              []string
+	LocalSourceInput        []string
+	ReleaseReceipts         []string
+	EvidenceAsOf            time.Time
+	ForbiddenTerms          []string
+	ExpectedTotalCts        int64
+	HasExpectedTotal        bool
+	TimeRangeLabel          string
+	MissingTemplate         bool
+	WeeklyIntent            *store.WeeklyIntentSnapshot
+	WeeklyActionAudit       bool
+	WeeklyDeliveryViolation bool
 }
 
 var amountRe = regexp.MustCompile(`(?:¥|￥|RMB\s*)(\d+(?:\.\d{1,2})?)`)
@@ -65,23 +68,14 @@ func RunBlindVerification(in BlindReviewInput) (core.Evidence, string, error) {
 	}
 	repaired := in.Artifact.Content
 
-	// 1. Forbidden internal codenames check.
-	for _, term := range in.ForbiddenTerms {
-		term = strings.TrimSpace(term)
-		if term == "" {
-			continue
-		}
-		if strings.Contains(strings.ToLower(in.Artifact.Content), strings.ToLower(term)) {
-			ev.Findings = append(ev.Findings, core.EvidenceFinding{
-				Severity:       "error",
-				Code:           "FORBIDDEN_TERM",
-				Message:        fmt.Sprintf("草稿包含禁止出现的内部代号：%s", term),
-				Snippet:        term,
-				Recommendation: "已从交付草稿中屏蔽该内部代号",
-			})
-			ev.Verdict = "fail"
-			repaired = strings.ReplaceAll(repaired, term, "[已屏蔽]")
-		}
+	// Forbidden terms are never echoed in a finding or returned from repair.
+	if weeklyRestrictedDraft(in.Artifact.Content, in.ForbiddenTerms) {
+		ev.Findings = append(ev.Findings, core.EvidenceFinding{
+			Severity: "error", Code: "FORBIDDEN_TERM", Message: "草稿包含受限词语",
+			Recommendation: "删除受限内容后重新核验草稿",
+		})
+		ev.Verdict = "fail"
+		repaired = weeklySafeDraft(repaired, in.ForbiddenTerms)
 	}
 
 	// 2. Weekly report release-receipt grounding check.
@@ -93,6 +87,7 @@ func RunBlindVerification(in BlindReviewInput) (core.Evidence, string, error) {
 			}
 		}
 		repaired = verifyWeeklyClaims(in, &ev, repaired)
+		verifyWeeklyIntent(in, &ev)
 		if in.TimeRangeLabel != "" {
 			ev.Observations = append(ev.Observations, fmt.Sprintf("时间范围核对：%s", in.TimeRangeLabel))
 		}
@@ -145,6 +140,10 @@ func RunBlindVerification(in BlindReviewInput) (core.Evidence, string, error) {
 		}
 	}
 
+	if in.Task.Kind == core.TaskKindWeeklyReport {
+		scrubWeeklyEvidence(&ev, in.ForbiddenTerms)
+		repaired = weeklySafeDraft(repaired, in.ForbiddenTerms)
+	}
 	return ev, repaired, nil
 }
 

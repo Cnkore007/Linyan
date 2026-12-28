@@ -80,9 +80,12 @@ func TestRankerAttributionNoRecordAndReset(t *testing.T) {
 			},
 		},
 	}
-	_, promoted, err := r.FitAndPromote(ctx, holdout)
-	if err != nil || !promoted {
-		t.Fatalf("expected fit & promote success, promoted=%v err=%v", promoted, err)
+	shadow, promoted, err := r.FitAndPromote(ctx, holdout)
+	if err != nil || promoted || shadow.Active || shadow.SampleCount == 0 {
+		t.Fatalf("expected evaluated shadow weights without activation, got %+v promoted=%v err=%v", shadow, promoted, err)
+	}
+	if _, version, err := r.ActiveWeights(ctx); err != nil || version != "baseline-v1" {
+		t.Fatalf("technical holdout changed the stable default: %q %v", version, err)
 	}
 
 	if err := r.ResetAll(ctx); err != nil {

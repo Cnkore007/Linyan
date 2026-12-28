@@ -1,11 +1,16 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { formatCents, taskStatusLabel } from "../api/client";
-import type { LocalSourceSelection, Overview, Project, Task } from "../types/linyan";
+import type { LocalSourceSelection, Overview, Project, Task, WeeklyPeriod } from "../types/linyan";
 import { LocalSourceSettings } from "./LocalSourceSettings";
+import { type DesktopVoiceState, VoiceControls, VoiceTranscript } from "./DesktopVoice";
+import { EvolutionWaitingItem, EvolutionWorkspace } from "./EvolutionReview";
 import { boundedError } from "./PathField";
+import { validWeeklyCustomer, WeeklyCustomerField } from "./WeeklyCustomerField";
+import { weeklyPeriodError, WeeklyPeriodField } from "./WeeklyPeriodField";
 
 interface HomeViewProps {
   overview: Overview;
+  voice?: DesktopVoiceState;
   localSources?: LocalSourceSelection[];
   onCreateProject?: (title: string) => Promise<Project>;
   onSaveLocalSources?: (sources: LocalSourceSelection[]) => void;
@@ -21,6 +26,8 @@ interface HomeViewProps {
     localOnly: boolean,
     localSources?: LocalSourceSelection[],
     externalBudgetCents?: number,
+    customerID?: string,
+    weeklyPeriod?: WeeklyPeriod,
   ) => Promise<void>;
   onOpenTask: (taskId: string) => void;
   onPauseTask: (taskId: string) => Promise<void>;
@@ -30,6 +37,7 @@ interface HomeViewProps {
 
 export function HomeView({
   overview,
+  voice,
   localSources = [],
   onCreateProject,
   onSaveLocalSources,
@@ -49,6 +57,9 @@ export function HomeView({
   const [projectBusy, setProjectBusy] = useState(false);
   const [projectError, setProjectError] = useState("");
   const [goal, setGoal] = useState("");
+  const [customerID, setCustomerID] = useState("");
+  const [weeklyPeriod, setWeeklyPeriod] = useState<WeeklyPeriod | null>(null);
+  const goalInput = useRef<HTMLTextAreaElement>(null);
   const [scope, setScope] = useState("personal");
   const [localOnly, setLocalOnly] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -56,18 +67,36 @@ export function HomeView({
   const [submitError, setSubmitError] = useState("");
   const sourceKey = ({ kind, path }: LocalSourceSelection) => `${kind}:${path}`;
   const activeSources = localSources.filter((source) => selectedSources.includes(sourceKey(source)));
-  const staysLocal = localOnly || activeSources.length > 0;
-  const externalEligible = !staysLocal && externalCostCents !== undefined && externalCostCents > 0 &&
-    Boolean(externalSettingsRevision) && goal.trim() !== "" && !/周报|report|报销|核算|发票|短片|视频|分镜/.test(goal);
-  const externalBudget = externalEligible ? externalCostCents : undefined;
+  const weeklyGoal = /周报|\bweekly report\b/i.test(goal);
+  const projectWeekly = weeklyGoal && scope.startsWith("project:");
+  const canSubmit = goal.trim() !== "" && (!projectWeekly || validWeeklyCustomer(customerID)) && (!weeklyGoal || !weeklyPeriodError(weeklyPeriod));
+  const providerReady = Boolean(externalSettingsRevision) && (externalCostCents ?? 0) > 0;
+  const weeklySourcesReady = providerReady && weeklyGoal && scope !== "personal" &&
+    activeSources.some((source) => source.kind === "folder");
+  const sourcesRequireLocal = activeSources.length > 0 && !weeklySourcesReady;
+  const staysLocal = localOnly || sourcesRequireLocal;
+  const externalEligible = !staysLocal && providerReady && goal.trim() !== "" &&
+    (weeklyGoal ? weeklySourcesReady : !/报销|核算|发票|短片|视频|分镜/.test(goal));
+  const externalBudget = externalEligible ? (externalCostCents ?? 0) * 3 : undefined;
+
+  const voiceBusy = Boolean(voice && (voice.phase !== "idle" || voice.draft));
+  const appendDictation = (text: string) => {
+    setGoal((current) => current.trim() ? `${current.trimEnd()}\n${text}` : text);
+    goalInput.current?.focus();
+  };
 
   const submit = async () => {
-    if (!goal.trim()) return;
+    if (!canSubmit || voiceBusy) return;
     setSubmitting(true);
     setSubmitError("");
     try {
-      await onCreateTask(goal.trim(), scope, staysLocal, activeSources, externalBudget);
+      const customer = projectWeekly ? customerID.trim() || undefined : undefined;
+      const args = [goal.trim(), scope, staysLocal, activeSources, externalBudget, customer] as const;
+      if (weeklyGoal && weeklyPeriod) await onCreateTask(...args, weeklyPeriod);
+      else await onCreateTask(...args);
       setGoal("");
+      setCustomerID("");
+      setWeeklyPeriod(null);
       setSelectedSources([]);
     } catch (cause) {
       setSubmitError(boundedError(cause, "任务处理失败，请检查输入与本机来源。"));
@@ -102,12 +131,19 @@ export function HomeView({
           {overview.persona ? `想让${overview.persona.name}帮你做什么？` : "想把什么事做完？"}
         </h2>
         <textarea
+          ref={goalInput}
           aria-label="主对话输入框"
           placeholder="描述你想完成的事"
           value={goal}
           disabled={submitting}
           onChange={(event) => setGoal(event.target.value)}
         />
+        {voice && <>
+          <VoiceControls voice={voice} disabled={submitting} onDictation={appendDictation} />
+          <VoiceTranscript voice={voice} continuousOnly disabled={submitting} onConfirm={appendDictation} />
+        </>}
+        {projectWeekly && <WeeklyCustomerField value={customerID} disabled={submitting} onChange={setCustomerID} />}
+        {weeklyGoal && <WeeklyPeriodField value={weeklyPeriod} disabled={submitting} onChange={setWeeklyPeriod} />}
         {localSources.length > 0 && (
           <fieldset className="stack" style={{ marginTop: 12 }}>
             <legend>此任务的本地来源</legend>
@@ -131,14 +167,14 @@ export function HomeView({
             })}
           </fieldset>
         )}
-        {externalEligible && <p className="muted">{externalService} · 预计 {formatCents(externalBudget ?? 0)}，可在执行前核对内容与授权。</p>}
+        {externalEligible && <p className="muted">{externalService} · 预计每步 {formatCents(externalCostCents ?? 0)}，本任务上限 {formatCents(externalBudget ?? 0)}。每一步分别确认。</p>}
         <div className="row" style={{ marginTop: 12 }}>
           <div className="row-left">
             <label className="toggle">
               <input
                 type="checkbox"
                 checked={staysLocal}
-                disabled={submitting || activeSources.length > 0}
+                disabled={submitting || sourcesRequireLocal}
                 onChange={(event) => {
                   setLocalOnly(event.target.checked);
                 }}
@@ -158,7 +194,7 @@ export function HomeView({
             </select>
           </div>
           <div className="row-left">
-            <button type="button" className="btn btn-brand" disabled={submitting || !goal.trim()} onClick={() => submit()}>
+            <button type="button" className="btn btn-brand" disabled={submitting || voiceBusy || !canSubmit} onClick={() => submit()}>
               {submitting ? "处理中…" : externalEligible ? "查看外部调用" : "开始处理"}
             </button>
           </div>
@@ -198,7 +234,9 @@ export function HomeView({
             <span className="chip warn">需本人确认后才生效</span>
           </div>
           <div className="stack" style={{ gap: 10 }}>
-            {overview.waiting.map((item) => (
+            {overview.waiting.map((item) => item.kind === "evolution_trial" ? (
+              <EvolutionWaitingItem key={item.id} item={item} />
+            ) : (
               <div key={item.id} className="alert warn row">
                 <div style={{ flex: 1, minWidth: 220 }}>
                   <strong>{item.title}</strong>
@@ -296,6 +334,7 @@ export function HomeView({
           </div>
         )}
       </section>
+      {!!overview.projects?.length && <EvolutionWorkspace projects={overview.projects} />}
     </div>
   );
 }

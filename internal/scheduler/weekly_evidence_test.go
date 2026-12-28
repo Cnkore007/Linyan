@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -221,4 +222,121 @@ func encodeWeeklyRecords[T any](t *testing.T, records []T) []string {
 		out = append(out, string(encoded))
 	}
 	return out
+}
+
+func TestWeeklyIntentAndSourceLinksSurviveNormalDraftWorkflow(t *testing.T) {
+	sc, st, _ := newTestScheduler(t)
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	const restricted = "Secret-Name"
+	const changeURL = "https://example.org/project/pull/17"
+	const branchURL = "https://example.org/project/actions/runs/1/job/8"
+	const mergeURL = "https://example.org/project/actions/runs/2/job/9"
+	task, err := sc.CreateTask(ctx, core.Task{
+		Title: "seCRET-nAME 周报", Goal: "把风险放到最前面，先给我看，别发。",
+		Kind: core.TaskKindWeeklyReport, Scope: "project:A", LocalOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertPolicy(ctx, core.Policy{ID: "test-terms", Scope: task.Scope, Version: 1, ForbiddenTerms: []string{restricted}}); err != nil {
+		t.Fatal(err)
+	}
+	commits := encodeWeeklyRecords(t, []weeklyChange{{
+		SourceID: "PR17", ProjectID: "A", Version: "merge-sha", Head: "branch-sha",
+		MergedAt: time.Now().Add(-time.Hour), Summary: "支持 SECRET-NAME 导出", SourceURL: changeURL,
+		Checks: []weeklyCheck{
+			{SourceID: "job8", Name: "macOS CI", Conclusion: "cancelled", SourceURL: branchURL, SHA: "branch-sha"},
+			{SourceID: "job9", Name: "CI Gate", Conclusion: "success", SourceURL: mergeURL, SHA: "merge-sha"},
+		},
+	}, {
+		SourceID: "PR18", ProjectID: "A", Version: "next-sha",
+		MergedAt: time.Now().Add(-time.Hour), Summary: "另一项变更", SourceURL: "https://example.org/%53ecret-Name",
+	}})
+	result := runWeeklyRuleTestTask(t, sc, task.ID, RunOptions{RawCommits: commits})
+	if !weeklyRiskIsFirst(t, result.Artifact.Content) || result.Evidence.Verdict != "warn" || len(result.Evidence.Findings) != 0 {
+		t.Fatalf("draft did not satisfy intent: %+v\n%s", result.Evidence, result.Artifact.Content)
+	}
+	for _, want := range []string{"[PR17](" + changeURL + ")", "分支头检查：macOS CI，结论 cancelled（来源：[job8](" + branchURL + ")）", "合并提交检查：CI Gate，结论 success（来源：[job9](" + mergeURL + ")）", "待确认上线"} {
+		if !strings.Contains(result.Artifact.Content, want) {
+			t.Fatalf("draft missing %q:\n%s", want, result.Artifact.Content)
+		}
+	}
+	observations := strings.Join(result.Evidence.Observations, "\n")
+	if !strings.Contains(observations, "首节顺序已与本次要求核对") || !strings.Contains(observations, "对外发送动作记录") {
+		t.Fatalf("intent checks missing: %s", observations)
+	}
+	if weeklyRestrictedDraft(result.Artifact.Title+result.Artifact.Content+strings.Join(result.Artifact.Sources, " ")+observations+strings.Join(result.Evidence.UnverifiedItems, " "), []string{restricted}) {
+		t.Fatal("restricted content crossed the report output boundary")
+	}
+	edit := store.DraftEdit{ArtifactID: result.Artifact.ID, ExpectedVersion: result.Artifact.Version}
+	edit.Content = result.Artifact.Content + "\n加一句 SeCrEt-NaMe"
+	if _, err := st.ApplyDraftEdits(ctx, task.ID, task.Revision, []store.DraftEdit{edit}, "", ReviewEditedWeeklyDraft); !errors.Is(err, ErrWeeklyRestrictedDraft) {
+		t.Fatalf("restricted edit should roll back, got %v", err)
+	}
+	preview, err := st.PreviewDraftEdits(ctx, task.ID, task.Revision, []store.DraftEdit{edit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckWeeklyEditPreview(ctx, st, task.ID, preview); !errors.Is(err, ErrWeeklyRestrictedDraft) {
+		t.Fatalf("restricted preview should be blocked, got %v", err)
+	}
+	edit.Content = strings.Replace(result.Artifact.Content, "## 风险与待确认", "## 前置说明\n\n## 风险与待确认", 1)
+	edit.Content = strings.Replace(edit.Content, changeURL, "https://example.org/project/pull/99", 1)
+	if _, err := st.ApplyDraftEdits(ctx, task.ID, task.Revision, []store.DraftEdit{edit}, "", ReviewEditedWeeklyDraft); err != nil {
+		t.Fatal(err)
+	}
+	reviews, err := st.ListEvidencesByTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, review := range reviews {
+		if review.ArtifactVersion != result.Artifact.Version+1 {
+			continue
+		}
+		codes := make(map[string]bool)
+		for _, finding := range review.Findings {
+			codes[finding.Code] = true
+		}
+		if review.Verdict != "fail" || !codes["INVALID_CHANGE_SOURCE_LINK"] || !codes["WEEKLY_SECTION_ORDER"] {
+			t.Fatalf("swapped link and changed order should fail review: %+v", review)
+		}
+		return
+	}
+	t.Fatal("missing independent review of the edited artifact")
+}
+
+func TestWeeklyDuplicateMergePreservesEverySourceAndRequiresCoverage(t *testing.T) {
+	const version = "b7cb3b29ea07dc2f0dd50cafc576327066b2926d"
+	now := time.Now().UTC()
+	changes := encodeWeeklyRecords(t, []weeklyChange{
+		{SourceID: "PR7", ProjectID: "A", Version: version, MergedAt: now.Add(-2 * time.Hour), Summary: "修复导出", SourceURL: "https://example.org/pull/7"},
+		{SourceID: "PR8", ProjectID: "A", Version: version, MergedAt: now.Add(-2 * time.Hour), Summary: "保留容量限制", SourceURL: "https://example.org/pull/8"},
+	})
+	receipt := weeklyReceipt{SourceID: "R1", ProjectID: "A", Environment: "production", Result: "success", ReleasedAt: now.Add(-time.Hour), Covers: []weeklyCoverage{{SourceID: "PR7", Version: version}}}
+	task := core.Task{ID: "report", Kind: core.TaskKindWeeklyReport, Scope: "project:A", Title: "周报"}
+	verify := func() (string, core.Evidence) {
+		t.Helper()
+		receipts := encodeWeeklyRecords(t, []weeklyReceipt{receipt})
+		rows := weeklyReportRows(task, now, changes, receipts, nil)
+		if len(rows) != 1 || !slices.Equal(rows[0].Sources, []string{"PR7", "PR8"}) {
+			t.Fatalf("merge did not preserve both references: %+v", rows)
+		}
+		content := buildWeeklyReportDraft(task, rows, true, true, "", nil, "", "")
+		artifact := core.Artifact{ID: "weekly", Content: content, Sources: weeklyArtifactSources(rows), CreatedAt: now}
+		review, _, err := RunBlindVerification(BlindReviewInput{Task: task, Artifact: artifact, Grant: policy.BuildReviewerGrant(task, "run", []string{artifact.ID}, now), RawCommits: changes, ReleaseReceipts: receipts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return content, review
+	}
+	content, evidence := verify()
+	if !strings.Contains(content, "修复导出；保留容量限制（已合并，待确认上线｜来源：[PR7](https://example.org/pull/7), [PR8](https://example.org/pull/8)）") || evidence.Verdict != "warn" {
+		t.Fatalf("partial receipt overstated or lost evidence: %s\n%+v", content, evidence)
+	}
+	receipt.Covers = []weeklyCoverage{{Version: version}}
+	content, evidence = verify()
+	if !strings.Contains(content, "修复导出；保留容量限制（已上线") || evidence.Verdict != "pass" {
+		t.Fatalf("full receipt failed review: %s\n%+v", content, evidence)
+	}
 }

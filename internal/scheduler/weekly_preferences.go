@@ -1,48 +1,40 @@
 package scheduler
 
 import (
-	"strings"
+	"regexp"
 
 	"github.com/Cnkore007/Linyan/internal/core"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
-func weeklyRiskOrder(text string) (riskFirst, applies bool) {
-	// A negated instruction must not also match its positive spelling.
-	negative := []string{"不要先列风险", "不要先写风险", "不先列风险", "不先写风险", "不要风险前置", "不再风险前置"}
-	for _, phrase := range negative {
-		text = strings.ReplaceAll(text, phrase, "风险后置")
-	}
-	first := len(text)
-	for _, phrase := range []string{"先列风险", "先写风险", "风险前置"} {
-		if index := strings.Index(text, phrase); index >= 0 && index < first {
-			first, riskFirst, applies = index, true, true
-		}
-	}
-	for _, phrase := range []string{"先列变更", "先写变更", "变更前置", "风险后置"} {
-		if index := strings.Index(text, phrase); index >= 0 && index < first {
-			first, riskFirst, applies = index, false, true
-		}
-	}
-	return riskFirst, applies
-}
+var weeklyReviewOnly = regexp.MustCompile(`(?i)仅供审阅|只供审阅|只(?:留|给我|要)(?:看|过目|审阅|(?:本地|本机)?草稿)|仅(?:给我|保存|留)(?:看|审阅|(?:本地|本机)?草稿)|先给我(?:看|过目)|(?:别|不要|不用|暂不|先不|不必|不准|禁止)(?:对外|向外|直接)?(?:发(?:送|布)?|外发|提交)|(?:review only|for review only|(?:do not|don't) (?:send|publish))`)
 
 func resolveWeeklyRiskOrder(task core.Task, rules []core.MemoryNode, templateRiskFirst bool) (riskFirst bool, matched []core.MemoryNode, conflict bool) {
-	if riskFirst, explicit := weeklyRiskOrder(task.Goal); explicit {
+	if riskFirst, explicit := weekly.RequestedRiskOrder(task.Goal); explicit {
 		return riskFirst, nil, false
 	}
-	for _, rule := range rules {
-		order, applies := weeklyRiskOrder(rule.Text)
-		if !applies {
-			continue
+	for _, scope := range []string{task.Scope, string(core.ScopePersonal)} {
+		for _, rule := range rules {
+			if rule.Scope != scope || rule.RevokedAt != nil || rule.SupersededBy != "" {
+				continue
+			}
+			if !weekly.MemoryMatchesCustomer(task, rule) {
+				continue
+			}
+			order, applies := weekly.RequestedRiskOrder(rule.Text)
+			if !applies {
+				continue
+			}
+			if len(matched) == 0 {
+				riskFirst = order
+			} else if order != riskFirst {
+				conflict = true
+			}
+			matched = append(matched, rule)
 		}
-		if len(matched) == 0 {
-			riskFirst = order
-		} else if rule.Scope != matched[0].Scope {
+		if len(matched) != 0 {
 			break
-		} else if order != riskFirst {
-			conflict = true
 		}
-		matched = append(matched, rule)
 	}
 	if len(matched) == 0 || conflict {
 		riskFirst = templateRiskFirst

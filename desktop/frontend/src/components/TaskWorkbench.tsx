@@ -1,27 +1,33 @@
-import { useState } from "react";
-import { taskStatusLabel } from "../api/client";
-import type { TaskDetail } from "../types/linyan";
+import { useRef, useState } from "react";
+import { hasCurrentExternalDraft, taskStatusLabel } from "../api/client";
+import type { TaskDetail, WeeklyPeriod, WeeklyRevision } from "../types/linyan";
 import { BatchDraftEditor } from "./BatchDraftEditor";
 import { DraftResult } from "./DraftResult";
+import { type DesktopVoiceState, VerifiedVoicePlayback, VoiceControls, VoiceTranscript } from "./DesktopVoice";
+import { ExecutionEvidence } from "./ExecutionEvidence";
+import { validWeeklyCustomer, WeeklyCustomerField } from "./WeeklyCustomerField";
+import { sameWeeklyPeriod, weeklyPeriodError, WeeklyPeriodField } from "./WeeklyPeriodField";
 import { ExternalTaskControl, ReconcileAction } from "./ExternalTaskControl";
 import { boundedError } from "./PathField";
 
 interface TaskWorkbenchProps {
   detail: TaskDetail;
+  voice?: DesktopVoiceState;
+  canPauseVoiceTask?: boolean;
   onBack: () => void;
   onRefresh: () => Promise<void>;
   externalSettingsRevision?: string;
   onRunLocalSources?: (taskId: string) => Promise<void>;
   onPause: (id: string) => Promise<void>;
   onCancel: (id: string) => Promise<void>;
-  onRevise: (id: string, goal: string, localOnly: boolean) => Promise<void>;
+  onRevise: (id: string, goal: string, localOnly: boolean, forbidSending: boolean, weekly?: WeeklyRevision) => Promise<void>;
   onCorrection: (
     taskId: string,
     payload: { episode_text: string; rule_text: string; promote_to_rule: boolean; no_record?: boolean; artifact_id?: string }
   ) => Promise<void>;
 }
 
-export function TaskWorkbench({ detail, onBack, onRefresh, externalSettingsRevision, onRunLocalSources, onPause, onCancel, onRevise, onCorrection }: TaskWorkbenchProps) {
+export function TaskWorkbench({ detail, voice, canPauseVoiceTask, onBack, onRefresh, externalSettingsRevision, onRunLocalSources, onPause, onCancel, onRevise, onCorrection }: TaskWorkbenchProps) {
   const { task, runs, artifacts, evidences, actions, grants, waiting } = detail;
   const localSources = task.metadata?.local_sources ?? [];
   const [selectedArtifactId, setSelectedArtifactId] = useState("");
@@ -40,24 +46,53 @@ export function TaskWorkbench({ detail, onBack, onRefresh, externalSettingsRevis
   const adopted = artifact && detail.adoptions?.some((pin) => pin.artifact_id === artifact.id &&
     pin.version === artifact.version && pin.content_sha256 === artifact.content_sha256);
 
-  const [reviseText, setReviseText] = useState("");
+  const [reviseDraft, setReviseDraft] = useState<{ revision: number; text: string }>();
+  const reviseText = reviseDraft?.revision === task.revision ? reviseDraft.text : "";
+  const reviseInput = useRef<HTMLInputElement>(null);
   const [forceLocal, setForceLocal] = useState(false);
-  const blocksSending = /别发|不要发|不发送|禁止发|不外发|不要分享|发送取消/i.test(reviseText);
+  const [customerEdit, setCustomerEdit] = useState<{ value: string; revision: number }>();
+  const [periodEdit, setPeriodEdit] = useState<{ value: WeeklyPeriod | null; revision: number }>();
+  const weekly = task.kind === "weekly_report";
+  const projectWeekly = weekly && task.scope.startsWith("project:");
+  const currentCustomer = task.metadata?.customer_id ?? "";
+  const customerValue = customerEdit?.revision === task.revision ? customerEdit.value : currentCustomer;
+  const customerChanged = projectWeekly && customerValue.trim() !== currentCustomer;
+  const currentPeriod = task.metadata?.weekly_period ?? null;
+  const periodValue = periodEdit?.revision === task.revision ? periodEdit.value : currentPeriod;
+  const periodChanged = weekly && !sameWeeklyPeriod(periodValue, currentPeriod);
+  const weeklyChanged = customerChanged || periodChanged;
+  const canRevise = (!projectWeekly || validWeeklyCustomer(customerValue)) && (!weekly || !weeklyPeriodError(periodValue)) &&
+    (Boolean(reviseText.trim()) || forceLocal || weeklyChanged);
+  const effectiveGoal = reviseText.trim() || task.goal;
+  const requestsLocal = /(?:只|仅)(?:在|用)?(?:本机|本地)|不出本机|不要上传|禁止上传|不联网/.test(effectiveGoal);
+  const blocksSending = /别发|不要发|不发送|禁止发|不外发|不要分享|发送取消/.test(effectiveGoal);
+  const pausingFromVoice = voice?.interruptState === "pausing";
+  const dispatchControlAvailable = !pausingFromVoice && voice?.interruptState !== "failed";
   const [corrText, setCorrText] = useState("");
   const [promote, setPromote] = useState(false);
   const [notice, setNotice] = useState("");
   const unknownActions = actions.filter((action) => action.state === "unknown");
   const canResume = task.status === "paused" && (task.local_only || task.budget_cap_cents === 0) && localSources.length === 0;
   const canReadSources = task.status !== "cancelled" && task.status !== "running" && localSources.length > 0;
+  const reviewOnly = hasCurrentExternalDraft(detail);
   const canUseExternal = externalSettingsRevision && !task.local_only && task.budget_cap_cents > 0 &&
-    (task.status === "pending" || task.status === "paused" || task.status === "failed") && !unknownActions.length;
+    (task.status === "pending" || task.status === "paused" || task.status === "failed" || task.status === "running" ||
+      ((task.status === "completed" || task.status === "waiting_user") && reviewOnly)) && !unknownActions.length;
   const [runningSources, setRunningSources] = useState(false);
   const [sourceError, setSourceError] = useState("");
   const [revising, setRevising] = useState(false);
   const [reviseError, setReviseError] = useState("");
+  const voiceBusy = Boolean(voice && (voice.phase !== "idle" || voice.draft));
+  const appendDictation = (text: string) => {
+    setReviseDraft((current) => {
+      const existing = current?.revision === task.revision ? current.text.trimEnd() : "";
+      return { revision: task.revision, text: existing ? `${existing} ${text}` : text };
+    });
+    reviseInput.current?.focus();
+  };
 
   async function rerunSources() {
-    if (!onRunLocalSources) return;
+    if (!onRunLocalSources || !dispatchControlAvailable) return;
     setSourceError("");
     setRunningSources(true);
     try {
@@ -71,15 +106,26 @@ export function TaskWorkbench({ detail, onBack, onRefresh, externalSettingsRevis
 
   const handleRevise = async () => {
     const nextGoal = reviseText.trim();
-    if (!nextGoal && !forceLocal) return;
+    if (pausingFromVoice || voiceBusy || !canRevise) return;
     setRevising(true);
     setReviseError("");
     setNotice("");
     try {
-      await onRevise(task.id, nextGoal || task.goal, task.local_only || forceLocal || blocksSending);
-      setReviseText("");
+      const nextLocal = task.local_only || forceLocal || requestsLocal;
+      if (weeklyChanged) {
+        const changes: WeeklyRevision = { revision: task.revision };
+        if (customerChanged) changes.id = customerValue.trim();
+        if (periodChanged) changes.weeklyPeriod = periodValue;
+        await onRevise(task.id, effectiveGoal, nextLocal, blocksSending, changes);
+      } else {
+        await onRevise(task.id, effectiveGoal, nextLocal, blocksSending);
+      }
+      setReviseDraft(undefined);
       setForceLocal(false);
-      setNotice(nextGoal ? "新目标已保存，旧修订中尚未提交的动作已失效。" : "已改为仅本机处理，旧修订中尚未提交的动作已失效。");
+      setCustomerEdit(undefined);
+      setPeriodEdit(undefined);
+      const saved = weeklyChanged ? "任务修订已保存" : nextGoal ? "新目标已保存" : "已改为仅本机处理";
+      setNotice(`${saved}，旧修订中尚未提交的动作已失效。`);
     } catch (cause) {
       setReviseError(boundedError(cause, "无法修改任务目标。"));
     } finally {
@@ -120,7 +166,7 @@ export function TaskWorkbench({ detail, onBack, onRefresh, externalSettingsRevis
         </div>
         <div className="row-left">
           {onRunLocalSources && (canReadSources || canResume) && (
-            <button type="button" className="btn" disabled={runningSources} onClick={() => void rerunSources()}>
+            <button type="button" className="btn" disabled={runningSources || !dispatchControlAvailable} onClick={() => void rerunSources()}>
               {canResume ? (runningSources ? "继续中…" : "继续执行") : (runningSources ? "读取中…" : "重新读取本地来源")}
             </button>
           )}
@@ -137,10 +183,11 @@ export function TaskWorkbench({ detail, onBack, onRefresh, externalSettingsRevis
         </div>
       </div>
 
+      {weekly && <p className="muted">周报日期 · {currentPeriod ? `${currentPeriod.start} 至 ${currentPeriod.end} · ${currentPeriod.time_zone}` : "最近七天（UTC）"}</p>}
       {notice && <div className="alert">{notice}</div>}
       {sourceError && <div className="alert danger" role="alert">{sourceError}</div>}
 
-      {canUseExternal && <ExternalTaskControl key={`${task.revision}:${externalSettingsRevision}`} task={task} settingsRevision={externalSettingsRevision} onRefresh={onRefresh} />}
+      {canUseExternal && dispatchControlAvailable && <ExternalTaskControl key={`${task.id}:${task.revision}:${externalSettingsRevision}:${task.status === "paused"}`} task={task} settingsRevision={externalSettingsRevision} reviewOnly={reviewOnly} onRefresh={onRefresh} />}
       <section className="card stack">
         <div className="row">
           <h3>任务结果{artifact ? ` · v${artifact.version}` : ""}</h3>
@@ -156,11 +203,14 @@ export function TaskWorkbench({ detail, onBack, onRefresh, externalSettingsRevis
         {artifact ? (
           <>
             {unverifiedEdit && <p className="alert warn">正文已修改，当前草稿尚未核验。</p>}
+            {voice && <VerifiedVoicePlayback voice={voice} task={task} artifact={artifact} run={currentRun} review={exactReview} />}
             <DraftResult key={artifact.id} task={task} artifact={artifact} adopted={Boolean(adopted)} onRefresh={onRefresh} />
             <BatchDraftEditor task={task} artifacts={artifacts} onRefresh={onRefresh} />
           </>
         ) : <p className="muted">尚无草稿。</p>}
       </section>
+
+      <ExecutionEvidence task={task} reuse={detail.weekly_reuse ?? []} />
 
       <details className="advanced card">
         <summary>{historicalReview ? "历史核验记录" : "核验与待确认项"}{reviewed ? `（${reviewed.unverified_items?.length ?? 0} 项待确认）` : ""}</summary>
@@ -204,19 +254,32 @@ export function TaskWorkbench({ detail, onBack, onRefresh, externalSettingsRevis
           <h3>补充要求与记忆</h3>
           <div className="stack" style={{ gap: 8 }}>
             <input
+              ref={reviseInput}
               className="field-input"
               aria-label="修改任务目标"
               placeholder="例如：别发，先留本地草稿"
               disabled={revising || task.status === "cancelled"}
               value={reviseText}
-              onChange={(e) => setReviseText(e.target.value)}
+              onChange={(event) => setReviseDraft({ revision: task.revision, text: event.target.value })}
             />
+            {voice && <>
+              <VoiceControls voice={voice} canInterrupt={canPauseVoiceTask} disabled={revising || task.status === "cancelled"}
+                taskPaused={task.status === "paused"} onDictation={appendDictation} />
+              <VoiceTranscript voice={voice} continuousOnly label="用作修改要求" disabled={revising || task.status === "cancelled"}
+                onConfirm={appendDictation} />
+            </>}
+            {projectWeekly && <WeeklyCustomerField value={customerValue} disabled={revising || task.status === "cancelled"} onChange={(value) => setCustomerEdit({ value, revision: task.revision })} />}
+            {weekly && <WeeklyPeriodField value={periodValue} disabled={revising || task.status === "cancelled"} onChange={(value) => {
+              const period = value && { start: value.start, end: value.end, time_zone: value.time_zone };
+              setPeriodEdit({ value: period, revision: task.revision });
+            }} />}
             {!task.local_only && <label className="toggle">
-              <input type="checkbox" checked={forceLocal || blocksSending} disabled={revising || blocksSending || task.status === "cancelled"} onChange={(event) => setForceLocal(event.target.checked)} />
+              <input type="checkbox" checked={forceLocal || requestsLocal} disabled={revising || requestsLocal || task.status === "cancelled"} onChange={(event) => setForceLocal(event.target.checked)} />
               改为仅本机处理
             </label>}
-            <button type="button" className="btn" onClick={() => void handleRevise()} disabled={revising || task.status === "cancelled" || (!reviseText.trim() && !forceLocal)}>
-              {forceLocal && !reviseText.trim() ? "改为仅本机并撤销旧授权" : "保存目标并撤销旧授权"}
+            {blocksSending && <p className="muted">保存后停止发送和发布。</p>}
+            <button type="button" className="btn" onClick={() => void handleRevise()} disabled={revising || pausingFromVoice || voiceBusy || task.status === "cancelled" || !canRevise}>
+              {weeklyChanged ? "保存修订并撤销旧授权" : forceLocal && !reviseText.trim() ? "改为仅本机并撤销旧授权" : "保存目标并撤销旧授权"}
             </button>
             {reviseError && <p role="alert" className="alert danger">{reviseError}</p>}
           </div>

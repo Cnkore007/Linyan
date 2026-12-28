@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"github.com/Cnkore007/Linyan/internal/scheduler"
 	"github.com/Cnkore007/Linyan/internal/skills"
 	"github.com/Cnkore007/Linyan/internal/store"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 // Server exposes Linyan daemon's loopback REST + SSE API and optional static workbench assets.
@@ -41,6 +43,7 @@ type Server struct {
 	staticDir string
 	dataDir   string
 
+	evolutionProposals  evolutionProposalState
 	backupSchedulerOnce sync.Once
 	mu                  sync.Mutex
 	clients             map[chan string]struct{}
@@ -138,10 +141,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/tasks/{id}", s.handleGetTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/run", s.handleRunTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/pause", s.handlePauseTask)
+	s.mux.HandleFunc("POST /api/tasks/{id}/resume", s.handleResumeTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/cancel", s.handleCancelTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/revise", s.handleReviseTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/correction", s.handleTaskCorrection)
 	s.mux.HandleFunc("POST /api/tasks/{id}/artifacts/{artifact_id}/adopt", s.handleAdoptArtifact)
+	s.mux.HandleFunc("GET /api/tasks/{id}/voice-playback", s.handleVoicePlayback)
+	s.registerExecutionGraphRoutes()
 
 	s.mux.HandleFunc("GET /api/waiting", s.handleListWaiting)
 	s.mux.HandleFunc("POST /api/waiting/{id}/resolve", s.handleResolveWaiting)
@@ -154,6 +160,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/skills", s.handleListSkills)
 	s.mux.HandleFunc("POST /api/skills/select", s.handleSelectSkill)
 	s.mux.HandleFunc("POST /api/skills/{id}/toggle", s.handleToggleSkill)
+	s.registerLongTermAssetRoutes()
 
 	s.mux.HandleFunc("GET /api/governor", s.handleGetGovernor)
 	s.mux.HandleFunc("POST /api/governor/activity", s.handleSetGovernorActivity)
@@ -174,6 +181,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/device/bench", s.handleRunDeviceBench)
 	s.mux.HandleFunc("GET /api/eval/cases", s.handleListEvalCases)
 	s.mux.HandleFunc("POST /api/eval/run", s.handleRunEval)
+	s.registerEvolutionRoutes()
 	s.mux.HandleFunc("POST /api/devices/pair", s.handlePairDevice)
 	s.mux.HandleFunc("GET /api/devices", s.handleListDevices)
 	s.mux.HandleFunc("DELETE /api/devices/{id}", s.handleRevokeDevice)
@@ -271,6 +279,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		tasks = visibleTasks(tasks)
 		waiting = s.visibleWaiting(ctx, waiting)
 	}
+	if !s.weeklyTasksView(w, r, tasks) || !s.weeklyWaitingView(w, r, waiting) {
+		return
+	}
 	nodes, _ := s.store.ListMemoryNodes(ctx, "")
 	sks, _ := s.skills.ListSummaries(ctx, "")
 	stats, _ := s.ranker.GetStats(ctx)
@@ -296,23 +307,29 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	if !hostLocalRequest(w, r) {
 		tasks = visibleTasks(tasks)
 	}
-	writeJSON(w, http.StatusOK, jsonArray(tasks))
+	if s.weeklyTasksView(w, r, tasks) {
+		writeJSON(w, http.StatusOK, jsonArray(tasks))
+	}
 }
 
 func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Title          string                  `json:"title"`
-		Goal           string                  `json:"goal"`
-		Kind           core.TaskKind           `json:"kind"`
-		Scope          string                  `json:"scope"`
-		LocalOnly      bool                    `json:"local_only"`
-		BudgetCapCents int64                   `json:"budget_cap_cents"`
-		AutoRun        bool                    `json:"auto_run"`
-		RawCommits     []string                `json:"raw_commits"`
-		ReleaseProofs  []string                `json:"release_receipts"`
-		HasTemplate    bool                    `json:"has_template"`
-		ExpenseItems   []scheduler.ExpenseItem `json:"expense_items"`
-		LocalSources   []localsource.Selection `json:"local_sources"`
+		Title              string                  `json:"title"`
+		Goal               string                  `json:"goal"`
+		Kind               core.TaskKind           `json:"kind"`
+		Scope              string                  `json:"scope"`
+		LocalOnly          bool                    `json:"local_only"`
+		BudgetCapCents     int64                   `json:"budget_cap_cents"`
+		AutoRun            bool                    `json:"auto_run"`
+		RawCommits         []string                `json:"raw_commits"`
+		ReleaseProofs      []string                `json:"release_receipts"`
+		HasTemplate        bool                    `json:"has_template"`
+		ExpenseItems       []scheduler.ExpenseItem `json:"expense_items"`
+		LocalSources       []localsource.Selection `json:"local_sources"`
+		CloudStages        bool                    `json:"cloud_stages"`
+		CustomerID         string                  `json:"customer_id"`
+		WeeklyPeriod       *weekly.Period          `json:"weekly_period"`
+		AcceptanceCriteria []string                `json:"acceptance_criteria"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -342,14 +359,45 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "核算需要实际费用明细。请通过任务接口提供 expense_items。")
 		return
 	}
-	task, err := s.sched.CreateTaskWithSources(r.Context(), core.Task{
-		Title:          body.Title,
-		Goal:           body.Goal,
-		Kind:           body.Kind,
-		Scope:          body.Scope,
-		LocalOnly:      body.LocalOnly,
-		BudgetCapCents: body.BudgetCapCents,
-	}, body.LocalSources)
+	if body.CloudStages && !requireHostLocalRequest(w, r) {
+		return
+	}
+	newTask := core.Task{
+		Title:              body.Title,
+		Goal:               body.Goal,
+		Kind:               body.Kind,
+		Scope:              body.Scope,
+		LocalOnly:          body.LocalOnly,
+		BudgetCapCents:     body.BudgetCapCents,
+		AcceptanceCriteria: body.AcceptanceCriteria,
+	}
+	if !weekly.ValidCustomerID(body.CustomerID) || (body.CustomerID != "" &&
+		(newTask.Kind != core.TaskKindWeeklyReport || weekly.ProjectID(newTask) == "")) {
+		writeErr(w, http.StatusBadRequest, "客户标识需用于项目周报，格式为 1 到 128 位字母、数字或 . _ : -，以字母或数字开头")
+		return
+	}
+	if body.CustomerID != "" {
+		newTask.Metadata = map[string]any{"customer_id": body.CustomerID}
+	}
+	if body.WeeklyPeriod != nil {
+		if newTask.Kind != core.TaskKindWeeklyReport {
+			writeErr(w, http.StatusBadRequest, "只有周报任务可以选择日期范围")
+			return
+		}
+		period, err := weekly.FreezePeriod(*body.WeeklyPeriod)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		weekly.SetTaskPeriod(&newTask, period)
+	}
+	var task core.Task
+	var err error
+	if body.CloudStages {
+		task, err = s.sched.CreateCloudWeeklyTask(r.Context(), newTask, body.LocalSources)
+	} else {
+		task, err = s.sched.CreateTaskWithSources(r.Context(), newTask, body.LocalSources)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -367,11 +415,11 @@ func (s *Server) handleCreateAndRunTask(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		s.broadcast("update", `{"kind":"task_ran"}`)
-		writeJSON(w, http.StatusCreated, res)
+		s.writeWeeklyRun(w, r, http.StatusCreated, res)
 		return
 	}
 	s.broadcast("update", `{"kind":"task_created"}`)
-	writeJSON(w, http.StatusCreated, task)
+	s.writeWeeklyTask(w, r, http.StatusCreated, task)
 }
 
 func inferTaskKind(text string) core.TaskKind {
@@ -427,21 +475,60 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if opts.PreferredEngineID == runtime.ConfiguredExternalID {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	s.broadcast("update", `{"kind":"task_ran"}`)
-	writeJSON(w, http.StatusOK, res)
+	s.writeWeeklyRun(w, r, http.StatusOK, res)
 }
 
 func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 	if !s.allowTaskAccess(w, r, r.PathValue("id")) {
 		return
 	}
-	t, err := s.sched.PauseTask(r.Context(), r.PathValue("id"))
+	var input struct {
+		TaskRevision *int `json:"task_revision"`
+	}
+	if r.ContentLength != 0 {
+		if !readRecoveryJSON(w, r, &input) {
+			return
+		}
+		if input.TaskRevision != nil && *input.TaskRevision < 1 {
+			writeErr(w, http.StatusBadRequest, "请提供当前任务修订号")
+			return
+		}
+	}
+	revision := 0
+	if input.TaskRevision != nil {
+		revision = *input.TaskRevision
+	}
+	t, err := s.sched.PauseTaskRevision(r.Context(), r.PathValue("id"), revision)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
 	s.broadcast("update", `{"kind":"task_paused"}`)
-	writeJSON(w, http.StatusOK, t)
+	s.writeWeeklyTask(w, r, http.StatusOK, t)
+}
+
+func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	if !s.allowTaskAccess(w, r, taskID) {
+		return
+	}
+	var input struct {
+		TaskRevision int `json:"task_revision"`
+	}
+	if !readRecoveryJSON(w, r, &input) {
+		return
+	}
+	task, err := s.sched.ResumeTask(r.Context(), taskID, input.TaskRevision)
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	s.broadcast("update", `{"kind":"task_resumed"}`)
+	s.writeWeeklyTask(w, r, http.StatusOK, task)
 }
 
 func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
@@ -454,7 +541,9 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.broadcast("update", `{"kind":"task_cancelled"}`)
-	writeJSON(w, http.StatusOK, map[string]any{"task": t, "invalidated_actions": inv})
+	if view, ok := s.weeklyTaskView(w, r, t); ok {
+		writeJSON(w, http.StatusOK, map[string]any{"task": view, "invalidated_actions": inv})
+	}
 }
 
 func (s *Server) handleReviseTask(w http.ResponseWriter, r *http.Request) {
@@ -462,21 +551,34 @@ func (s *Server) handleReviseTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Goal             string   `json:"goal"`
-		LocalOnly        bool     `json:"local_only"`
-		ForbiddenActions []string `json:"forbidden_actions"`
+		Goal             string          `json:"goal"`
+		LocalOnly        bool            `json:"local_only"`
+		ForbiddenActions []string        `json:"forbidden_actions"`
+		ExpectedRevision int             `json:"expected_revision"`
+		CustomerID       *string         `json:"customer_id"`
+		WeeklyPeriod     json.RawMessage `json:"weekly_period"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	t, inv, err := s.sched.ReviseTask(r.Context(), r.PathValue("id"), body.Goal, body.LocalOnly, body.ForbiddenActions)
+	var selected *weekly.Period
+	if len(body.WeeklyPeriod) != 0 {
+		if err := json.Unmarshal(body.WeeklyPeriod, &selected); err != nil {
+			writeErr(w, http.StatusBadRequest, "周报日期范围格式无效")
+			return
+		}
+	}
+	t, inv, err := s.sched.ReviseTaskWithPeriod(r.Context(), r.PathValue("id"), body.Goal, body.LocalOnly, body.ForbiddenActions,
+		body.ExpectedRevision, body.CustomerID, len(body.WeeklyPeriod) != 0, selected)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.broadcast("update", `{"kind":"task_revised"}`)
-	writeJSON(w, http.StatusOK, map[string]any{"task": t, "invalidated_actions": inv})
+	if view, ok := s.weeklyTaskView(w, r, t); ok {
+		writeJSON(w, http.StatusOK, map[string]any{"task": view, "invalidated_actions": inv})
+	}
 }
 
 func (s *Server) handleTaskCorrection(w http.ResponseWriter, r *http.Request) {
@@ -512,7 +614,11 @@ func (s *Server) handleTaskCorrection(w http.ResponseWriter, r *http.Request) {
 		r.Context(), taskID, tk.Scope, body.EpisodeText, body.ArtifactID, "task:"+taskID, body.PromoteToRule, body.RuleText,
 	)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		if errors.Is(err, memory.ErrWeeklyCorrectionRestricted) {
+			writeErr(w, http.StatusConflict, err.Error())
+		} else {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+		}
 		return
 	}
 	s.broadcast("update", `{"kind":"correction_recorded"}`)
@@ -528,7 +634,9 @@ func (s *Server) handleListWaiting(w http.ResponseWriter, r *http.Request) {
 	if !hostLocalRequest(w, r) {
 		items = s.visibleWaiting(r.Context(), items)
 	}
-	writeJSON(w, http.StatusOK, jsonArray(items))
+	if s.weeklyWaitingView(w, r, items) {
+		writeJSON(w, http.StatusOK, jsonArray(items))
+	}
 }
 
 func (s *Server) handleResolveWaiting(w http.ResponseWriter, r *http.Request) {
@@ -549,6 +657,12 @@ func (s *Server) handleResolveWaiting(w http.ResponseWriter, r *http.Request) {
 	if !s.allowTaskAccess(w, r, item.TaskID) {
 		return
 	}
+	if item.Kind == eval.ReplayWaitingKind {
+		if requireHostLocalRequest(w, r) {
+			writeErr(w, http.StatusConflict, "请在项目复盘中确认试用或回滚")
+		}
+		return
+	}
 	if item.Kind == "reconcile_receipt" && strings.HasPrefix(item.ID, "review:") {
 		writeErr(w, http.StatusConflict, "请在任务的操作记录中核对外部回执")
 		return
@@ -559,7 +673,10 @@ func (s *Server) handleResolveWaiting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.broadcast("update", `{"kind":"waiting_resolved"}`)
-	writeJSON(w, http.StatusOK, item)
+	items := []core.WaitingItem{*item}
+	if s.weeklyWaitingView(w, r, items) {
+		writeJSON(w, http.StatusOK, items[0])
+	}
 }
 
 func (s *Server) handleListMemory(w http.ResponseWriter, r *http.Request) {
@@ -621,12 +738,13 @@ func (s *Server) handleSearchMemory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleForgetMemory(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.mem.Forget(r.Context(), id, "user_requested"); err != nil {
+	impact, err := s.mem.ForgetWithImpact(r.Context(), id, "user_requested")
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.broadcast("update", `{"kind":"memory_forgotten"}`)
-	writeJSON(w, http.StatusOK, map[string]any{"forgotten": id})
+	writeJSON(w, http.StatusOK, map[string]any{"forgotten": id, "impact": impact})
 }
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
@@ -811,6 +929,7 @@ func (s *Server) handleLegacyRestore(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ArchivePath             string `json:"archive_path"`
 		Passphrase              string `json:"passphrase"`
+		ExpectedSnapshotID      string `json:"expected_snapshot_id"`
 		PreserveConflicts       bool   `json:"preserve_conflicts"`
 		AllowResurrectForgotten bool   `json:"allow_resurrect_forgotten"`
 	}
@@ -820,6 +939,7 @@ func (s *Server) handleLegacyRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := legacy.Restore(r.Context(), s.store, body.ArchivePath, legacy.RestoreOptions{
 		Passphrase:              body.Passphrase,
+		ExpectedSnapshotID:      body.ExpectedSnapshotID,
 		PreserveConflicts:       body.PreserveConflicts,
 		AllowResurrectForgotten: body.AllowResurrectForgotten,
 	})

@@ -3,6 +3,7 @@ package device
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +47,7 @@ type LocalRuntimeProbe struct {
 	Endpoint         string    `json:"endpoint"`
 	Status           string    `json:"status"` // available, unavailable, rejected_non_local, failed
 	Model            string    `json:"model,omitempty"`
+	ModelSHA256      string    `json:"model_sha256,omitempty"`
 	AvailableModels  []string  `json:"available_models,omitempty"`
 	LatencyMs        int64     `json:"latency_ms"`
 	LocalityVerified bool      `json:"locality_verified"`
@@ -335,6 +337,9 @@ func ProbeLocalRuntime(ctx context.Context, cfg LocalRuntimeConfig) LocalRuntime
 		for _, model := range localModels {
 			if model == norm.Model || (norm.Runtime == RuntimeOllama && model == norm.Model+":latest") {
 				probe.Model = model
+				if norm.Runtime == RuntimeOllama {
+					probe.ModelSHA256 = ollamaModelDigest(body, model)
+				}
 				probe.Status = RuntimeStatusAvailable
 				probe.LocalityVerified = true
 				return probe
@@ -368,16 +373,40 @@ func ProbeLocalRuntime(ctx context.Context, cfg LocalRuntimeConfig) LocalRuntime
 	return probe
 }
 
+type ollamaModelListing struct {
+	Models []struct {
+		Name        string `json:"name"`
+		Model       string `json:"model"`
+		Digest      string `json:"digest"`
+		RemoteModel string `json:"remote_model"`
+		RemoteHost  string `json:"remote_host"`
+	} `json:"models"`
+}
+
+func ollamaModelDigest(body []byte, selected string) string {
+	var payload ollamaModelListing
+	if json.Unmarshal(body, &payload) != nil {
+		return ""
+	}
+	for _, model := range payload.Models {
+		name := strings.TrimSpace(model.Name)
+		if name == "" {
+			name = strings.TrimSpace(model.Model)
+		}
+		if name != selected || model.RemoteModel != "" || model.RemoteHost != "" {
+			continue
+		}
+		digest := strings.TrimPrefix(strings.ToLower(model.Digest), "sha256:")
+		if _, err := hex.DecodeString(digest); err == nil && len(digest) == 64 {
+			return digest
+		}
+	}
+	return ""
+}
+
 func parseModelList(runtimeKind string, body []byte) ([]string, error) {
 	if runtimeKind == RuntimeOllama {
-		var payload struct {
-			Models []struct {
-				Name        string `json:"name"`
-				Model       string `json:"model"`
-				RemoteModel string `json:"remote_model"`
-				RemoteHost  string `json:"remote_host"`
-			} `json:"models"`
-		}
+		var payload ollamaModelListing
 		if err := json.Unmarshal(body, &payload); err != nil {
 			return nil, fmt.Errorf("invalid ollama tags payload: %w", err)
 		}

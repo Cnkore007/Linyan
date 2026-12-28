@@ -12,6 +12,7 @@ import (
 	"github.com/Cnkore007/Linyan/internal/core"
 	"github.com/Cnkore007/Linyan/internal/learning"
 	"github.com/Cnkore007/Linyan/internal/store"
+	"github.com/Cnkore007/Linyan/internal/weekly"
 )
 
 const adoptionResult = "artifact_adopted"
@@ -53,6 +54,22 @@ func (s *Service) AdoptArtifact(ctx context.Context, taskID, artifactID string, 
 			if artifact.Version != expectedVersion || artifact.ContentSHA256 != hex.EncodeToString(sum[:]) {
 				return ErrAdoptionConflict
 			}
+			if task.Kind == core.TaskKindWeeklyReport {
+				inputs, err := tx.GetWeeklyReviewInputs(ctx, artifact.ID)
+				if err != nil {
+					return err
+				}
+				if inputs != nil && inputs.TaskRevision > 0 && inputs.TaskRevision != task.Revision {
+					return ErrAdoptionConflict
+				}
+				allowed, err := weekly.OutputAllowed(ctx, tx, *task, artifact)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					return ErrAdoptionConflict
+				}
+			}
 			pin = PinArtifact(artifact)
 			return New(tx).recordAdoption(ctx, *task, artifact, pin)
 		}
@@ -65,7 +82,7 @@ func (s *Service) recordAdoption(ctx context.Context, task core.Task, artifact c
 	ref := pin.Reference()
 	digest := sha256.Sum256([]byte(ref))
 	id := fmt.Sprintf("adoption-%x", digest)
-	forgotten, err := s.store.IsTombstoned(ctx, id)
+	forgotten, err := s.store.IsMemoryTombstoned(ctx, id, task.Scope)
 	if err != nil {
 		return err
 	}
@@ -78,6 +95,8 @@ func (s *Service) recordAdoption(ctx context.Context, task core.Task, artifact c
 	}
 	metadata := map[string]any{"task_id": task.ID, "artifact_version": pin.Version, "content_sha256": pin.ContentSHA256}
 	if task.Kind == core.TaskKindWeeklyReport {
+		metadata["project_id"] = weekly.ProjectID(task)
+		metadata["customer_id"] = weekly.CustomerID(task)
 		risk := strings.Index("\n"+artifact.Content, "\n## 风险与待确认\n")
 		changes := strings.Index("\n"+artifact.Content, "\n## 本周变更\n")
 		if risk >= 0 && changes >= 0 {
@@ -89,8 +108,16 @@ func (s *Service) recordAdoption(ctx context.Context, task core.Task, artifact c
 		Source: ref, ArtifactID: artifact.ID, Confirmed: true, Result: adoptionResult,
 		Metadata: metadata,
 	})
-	if err != nil || artifact.Version != 1 {
+	if err != nil {
 		return err
+	}
+	if project := weekly.ProjectID(task); project != "" {
+		if err := learning.New(s.store).RecordExecutionFeedback(ctx, project, task.ID, task.Revision, learning.ExecutionAdopted, pin.ContentSHA256, id); err != nil {
+			return err
+		}
+	}
+	if artifact.Version != 1 {
+		return nil
 	}
 	return s.recordVerifiedAdoptionFeedback(ctx, id, task, artifact)
 }
@@ -112,16 +139,29 @@ func (s *Service) recordVerifiedAdoptionFeedback(ctx context.Context, adoptionID
 	if err != nil {
 		return err
 	}
+	var modelID string
+	if project := weekly.ProjectID(task); project != "" {
+		events, err := learning.New(s.store).ExecutionEvents(ctx, project, task.ID)
+		if err != nil {
+			return err
+		}
+		for _, event := range events {
+			if event.RevisionID == task.Revision && event.Kind == learning.ExecutionExecuted && event.RunID == artifact.RunID && event.OutputDigest == artifact.ContentSHA256 {
+				modelID = event.ModelID
+				break
+			}
+		}
+	}
 	return learning.New(s.store).RecordFeedback(ctx, learning.FeedbackEvent{
 		ID: "feedback:" + adoptionID, TaskKind: string(task.Kind), Scope: task.Scope, ChosenID: executorID,
-		Attribution: learning.AttrVerifiedAdoption, Accepted: true, SourceMemoryID: adoptionID,
+		Attribution: learning.AttrVerifiedAdoption, Accepted: true, SourceMemoryID: adoptionID, ModelID: modelID,
 	})
 }
 
 // Adoptions returns version pins for one task, newest decision first.
 func (s *Service) Adoptions(ctx context.Context, task core.Task) ([]PinnedRef, error) {
 	var pins []PinnedRef
-	err := s.store.Transaction(ctx, func(tx *store.Store) error {
+	err := s.store.AssetTransaction(ctx, func(tx *store.Store) error {
 		ids, err := selectNodeIDs(ctx, tx, activeAdoptionsSQL+`
 			AND json_extract(n.metadata_json, '$.task_id') = ? ORDER BY n.created_at DESC, n.id DESC`,
 			task.Scope, adoptionResult, task.ID)
@@ -145,33 +185,7 @@ func (s *Service) Adoptions(ctx context.Context, task core.Task) ([]PinnedRef, e
 const activeAdoptionsSQL = `
 	SELECT n.id FROM memory_nodes n
 	WHERE n.scope = ? AND n.result = ? AND n.confirmed = 1 AND n.revoked_at IS NULL AND n.superseded_by = ''
-	  AND NOT EXISTS (SELECT 1 FROM memory_tombstones t WHERE t.node_id = n.id)`
-
-// WeeklyTemplate returns the latest usable layout from another task in the same scope.
-func (s *Service) WeeklyTemplate(ctx context.Context, task core.Task) (pin *PinnedRef, riskFirst bool, err error) {
-	err = s.store.Transaction(ctx, func(tx *store.Store) error {
-		ids, err := selectNodeIDs(ctx, tx, activeAdoptionsSQL+`
-			AND json_extract(n.metadata_json, '$.task_id') <> ?
-			AND json_type(n.metadata_json, '$.risk_first') IN ('true', 'false')
-			ORDER BY n.created_at DESC, n.id DESC`, task.Scope, adoptionResult, task.ID)
-		if err != nil {
-			return err
-		}
-		for _, id := range ids {
-			node, err := tx.GetMemoryNode(ctx, id)
-			if err != nil {
-				return err
-			}
-			if ref, ok := adoptionPin(*node); ok {
-				pin = &ref
-				riskFirst, _ = node.Metadata["risk_first"].(bool)
-				break
-			}
-		}
-		return nil
-	})
-	return pin, riskFirst, err
-}
+	  AND NOT EXISTS (SELECT 1 FROM scoped_memory_tombstones t WHERE t.node_id = n.id AND t.scope = n.scope)`
 
 func adoptionPin(node core.MemoryNode) (PinnedRef, bool) {
 	version, _ := node.Metadata["artifact_version"].(float64)

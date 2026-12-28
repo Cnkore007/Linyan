@@ -6,6 +6,7 @@ replace github.com/Cnkore007/Linyan => ../..
 
 require (
 	github.com/Cnkore007/Linyan v0.0.0
+	github.com/k2-fsa/sherpa-onnx-go-macos v1.13.8
 	github.com/wailsapp/wails/v2 v2.17.4
 )
 

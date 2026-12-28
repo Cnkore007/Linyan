@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	streamFormatVersion         = "1.1"
+	streamFormatVersion         = "1.2"
 	plainStreamMagic            = "LINYAN2\x00"
 	ageMagic                    = "age-encryption.org/v1\n"
 	maxLegacyArchiveBytes       = MaxUnpackedTotalSize + 4*1024*1024
@@ -295,7 +295,7 @@ func verifyStream(ctx context.Context, payload io.Reader, encrypted bool, receiv
 	if m.Format != FormatName || m.SnapshotID == "" || m.Encrypted != encrypted {
 		return Manifest{}, nil, ErrBadArchive
 	}
-	if m.FormatVersion != streamFormatVersion {
+	if m.FormatVersion != streamFormatVersion && m.FormatVersion != "1.1" {
 		return Manifest{}, nil, ErrUnsupportedVersion
 	}
 	entries, attachments, err := streamManifestEntries(m)

@@ -1,20 +1,33 @@
 import { useState } from "react";
 import { api, formatCents } from "../api/client";
-import type { Action, ExternalTaskPreview, Task } from "../types/linyan";
+import type { Action, ExternalTaskPreview, ExternalTaskStep, ExternalTaskStepResult, Task } from "../types/linyan";
 import { LargeTextPreview } from "./LargeTextPreview";
 import { boundedError } from "./PathField";
 
-export function ExternalTaskControl({ task, settingsRevision, onRefresh }: {
+const stepLabels: Record<ExternalTaskStep, string> = {
+  planning: "规划",
+  draft: "起草",
+  review: "复核",
+};
+
+export function ExternalTaskControl({ task, settingsRevision, reviewOnly = false, onRefresh }: {
   task: Task;
   settingsRevision: string;
+  reviewOnly?: boolean;
   onRefresh: () => Promise<void>;
 }) {
+  const [step, setStep] = useState<ExternalTaskStep>("planning");
+  const [result, setResult] = useState<ExternalTaskStepResult>();
   const [preview, setPreview] = useState<ExternalTaskPreview>();
   const [upload, setUpload] = useState(false);
   const [paidCall, setPaidCall] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const approvedPreview = preview?.task_revision === task.revision && preview.settings_revision === settingsRevision ? preview : undefined;
+  const paused = task.status === "paused";
+  const running = task.status === "running";
+  const selectedStep = reviewOnly ? "review" : step;
+  const approvedPreview = !paused && !running && preview?.task_revision === task.revision &&
+    preview.settings_revision === settingsRevision && preview.step === selectedStep ? preview : undefined;
 
   function clearPreview() {
     setPreview(undefined);
@@ -39,15 +52,25 @@ export function ExternalTaskControl({ task, settingsRevision, onRefresh }: {
     setBusy(true);
     setError("");
     clearPreview();
+    setResult(undefined);
     try {
-      if (review) {
+      if (paused) {
+        await api.resumeExternalTask(task.id, task.revision);
+        await onRefresh();
+      } else if (review) {
         try {
-          await api.runExternalTask(task.id, review);
+          const { external_step_result: nextResult } = await api.runExternalTask(task.id, review);
+          if (nextResult?.step === review.step && nextResult.operation_id === review.operation_id) {
+            setResult(nextResult);
+            if (nextResult.step === "planning") setStep("draft");
+          }
         } finally {
           await onRefresh();
         }
       } else {
-        setPreview(await api.previewExternalTask(task.id, task.budget_cap_cents));
+        const candidate = await api.previewExternalTask(task.id, task.budget_cap_cents, selectedStep);
+        if (candidate.step !== selectedStep) throw new Error("云端用途已变更，请重新预览。");
+        setPreview(candidate);
       }
     } catch (cause) {
       setError(boundedError(cause, "无法完成外部调用，请查看操作记录。"));
@@ -59,11 +82,28 @@ export function ExternalTaskControl({ task, settingsRevision, onRefresh }: {
   return (
     <section className="card stack">
       <h3>外部模型调用</h3>
-      {!approvedPreview ? (
-        <div><button type="button" className="btn" disabled={busy} onClick={() => void run()}>预览上传内容与费用</button></div>
+      {paused ? (
+        <div><button type="button" className="btn" disabled={busy} onClick={() => void run()}>解除暂停</button></div>
+      ) : !approvedPreview ? (
+        <div className="row-left">
+          <label className="stack">调用用途
+            <select className="field-select" value={selectedStep} disabled={busy || running || reviewOnly} onChange={(event) => {
+              setStep(event.target.value as ExternalTaskStep);
+              setResult(undefined);
+            }}>
+              <option value="planning">规划</option>
+              <option value="draft">起草</option>
+              {reviewOnly && <option value="review">复核</option>}
+            </select>
+          </label>
+          <button type="button" className="btn" disabled={busy || running} onClick={() => void run()}>预览上传内容与费用</button>
+        </div>
       ) : (
         <>
           <p>{approvedPreview.endpoint} · {approvedPreview.model}</p>
+          {approvedPreview.purpose && <p>用途 · {approvedPreview.purpose}</p>}
+          {Boolean(approvedPreview.fields?.length) && <p>发送字段 · {approvedPreview.fields?.map((field) => field.name).join("、")}</p>}
+          {Boolean(approvedPreview.source_refs?.length) && <ul>{approvedPreview.source_refs?.map((source) => <li key={source}>{source}</li>)}</ul>}
           <LargeTextPreview text={approvedPreview.prompt} emptyText="上传内容为空" ariaLabel="本次上传内容" />
           <label className="toggle"><input type="checkbox" checked={upload} onChange={(event) => setUpload(event.target.checked)} />允许向以上服务上传这段文字</label>
           <label className="toggle"><input type="checkbox" checked={paidCall} onChange={(event) => setPaidCall(event.target.checked)} />允许调用一次，预计 {formatCents(approvedPreview.estimated_cost_cents)}，上限 {formatCents(approvedPreview.budget_cap_cents)}</label>
@@ -73,6 +113,10 @@ export function ExternalTaskControl({ task, settingsRevision, onRefresh }: {
           </div>
         </>
       )}
+      {!paused && !running && result && <section className="stack" aria-label={`${stepLabels[result.step]}建议`}>
+        <h4>{stepLabels[result.step]}建议</h4>
+        <LargeTextPreview text={result.content} emptyText="本次调用未返回建议" ariaLabel="云端建议" />
+      </section>}
       {busy && <p role="status">正在处理…</p>}
       {error && <p className="alert danger" role="alert">{error}</p>}
     </section>

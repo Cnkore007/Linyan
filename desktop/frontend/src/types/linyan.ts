@@ -21,6 +21,18 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 
+export interface WeeklyPeriod {
+  start: string;
+  end: string;
+  time_zone: string;
+}
+
+export interface WeeklyRevision {
+  id?: string;
+  revision: number;
+  weeklyPeriod?: WeeklyPeriod | null;
+}
+
 export interface Task {
   id: string;
   project_id?: string;
@@ -33,7 +45,7 @@ export interface Task {
   budget_cap_cents: number;
   local_only: boolean;
   active_run_id?: string;
-  metadata?: { local_sources?: LocalSourceSelection[] };
+  metadata?: { local_sources?: LocalSourceSelection[]; customer_id?: string; weekly_period?: WeeklyPeriod };
   created_at: string;
   updated_at: string;
 }
@@ -111,6 +123,7 @@ export interface Evidence {
 
 export interface Action {
   id: string;
+  run_id?: string;
   operation: string;
   state: string;
   task_revision: number;
@@ -157,10 +170,23 @@ export interface DraftEditPreview {
 
 export interface DraftHistory {
   can_undo: boolean;
-  versions: { version: number; content: string; created_at: string }[] | null;
+  versions: { version: number; content: string; content_sha256?: string; created_at: string }[] | null;
+}
+
+export type ExternalTaskStep = "planning" | "draft" | "review";
+
+export interface ExternalTaskStepResult {
+  step: ExternalTaskStep;
+  operation_id: string;
+  content: string;
 }
 
 export interface ExternalTaskPreview {
+  step: ExternalTaskStep;
+  operation_id?: string;
+  purpose?: string;
+  fields?: { name: string; value: string }[];
+  source_refs?: string[];
   approval_token: string;
   task_revision: number;
   settings_revision: string;
@@ -178,7 +204,21 @@ export interface ArtifactAdoption {
   locked: boolean;
 }
 
+export interface WeeklyReuse {
+  kind: "adopted_template" | "project_rule" | "personal_rule" | "skill";
+  reference: string;
+  used: boolean;
+  reason: "adopted_layout" | "explicit_layout" | "project_layout" | "personal_layout" | "skill_layout" | "layout_conflict";
+  artifact_id?: string;
+  artifact_version?: number;
+  artifact_sha256?: string;
+  task_id?: string;
+  memory_id?: string;
+  skill_id?: string;
+}
+
 export interface TaskDetail {
+  weekly_reuse?: WeeklyReuse[];
   task: Task;
   runs: Run[];
   artifacts: Artifact[];
@@ -310,6 +350,13 @@ export interface BackupSettings {
 }
 
 export interface LegacyInspectReport {
+  skill_conflicts?: import("../api/longTermAssets").LegacySkillConflict[];
+  model_inventory?: { runtime: string; id: string; version?: string; sha256?: string; acquisition: string }[];
+  excluded_attachment_count?: number;
+  files?: { path: string; bytes: number; sha256: string }[];
+  skill_version_count?: number;
+  feedback_count?: number;
+  evolution_replay_count?: number;
   format: string;
   format_version: string;
   snapshot_id: string;
@@ -509,6 +556,8 @@ export interface ModelSettingsInput {
 }
 
 export interface ModelSettings extends ModelSettingsInput {
+  rollback?: { switch_id: string; previous: ModelSettingsInput["local"] };
+  quality?: { model: ModelSettingsInput["local"]; trials: number; passed: number }[];
   external: Omit<ModelSettingsInput["external"], "api_key"> & {
     key_configured: boolean;
     keychain_available: boolean;
