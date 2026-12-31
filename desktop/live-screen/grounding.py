@@ -42,7 +42,7 @@ async def prepare():
     app=await current()
     if allowed(app):return await catalog(app)
 
-async def choose(surf,name,preload):
+async def choose(surf,name,preload,*,roles=None):
     snapshot=await preload if preload else None
     if not snapshot or snapshot[0]!=surf.app or time.monotonic()-snapshot[1]>1.4:
         snapshot=await catalog(surf.app)
@@ -50,11 +50,11 @@ async def choose(surf,name,preload):
     if data.get('key') and data['key']!=surf.key:raise Stop('预读后窗口已变化。')
     def match(items):
         key=norm(name)
-        found=[i for i in items if norm(i['label'])==key and 6<i['x']<994 and 6<i['y']<994]
+        found=[i for i in items if (roles is None or i['role'] in roles) and norm(i['label'])==key and 6<i['x']<994 and 6<i['y']<994]
         if len(found)>1:raise Stop('发现多个同名目标，请补充位置。')
         return found[0] if found else None
     target=match(data.get('items',[]))
-    if not target:
+    if not target and roles is None:
         items=await surf.ocr()
         for item in items:
             # Icons are often returned as a separate symbol ahead of actual text.

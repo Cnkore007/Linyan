@@ -6,7 +6,7 @@ out_dir="${1:-/tmp/linyan-desktop-out}"
 build_mode="${2:-}"
 wails_tags=wails
 bundle_name=linyan.app
-microphone_description='灵衍仅在你开启听写时使用麦克风，录音在本机内存中处理。'
+microphone_description='灵衍在你开启听写或实时语音时使用麦克风，录音在本机内存中处理。'
 if [ "$build_mode" = '--voice-acceptance' ] && [ "$(uname -s)" = Darwin ]; then
   wails_tags=wails,voice_acceptance
   bundle_name=Linyan-Voice-Acceptance.app

@@ -595,3 +595,39 @@ body:has(#adapt:not([hidden])) #backdrop {
 .no-gpu:has(#adapt:not([hidden])) #orb::before {
   transform: translateX(-174px);
 }
+
+.live-screen-particle {
+  position: absolute;
+  z-index: 5;
+  top: 527px;
+  left: 726px;
+  width: 226px;
+  transform: translateX(-50%);
+  text-align: center;
+  pointer-events: none;
+}
+.open .live-screen-particle {
+  display: none;
+}
+.live-screen-particle > [role="status"] {
+  display: inline-block;
+  background: rgba(var(--fog), 0.94);
+  border-radius: 10px;
+  padding: 3px 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  max-height: 36px;
+  overflow: hidden;
+}
+.live-screen-particle .row-left {
+  justify-content: center;
+  margin-top: 3px;
+  gap: 5px;
+}
+.live-screen-particle .btn {
+  pointer-events: auto;
+  background: rgb(var(--fog));
+  min-height: 24px;
+  padding: 2px 7px;
+  font-size: 12px;
+}

@@ -10,8 +10,10 @@ package voiceaudio
 #include <stddef.h>
 uint64_t LinyanVoiceEpoch(void);
 int LinyanVoiceMicrophoneState(void);
-int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous);
-int LinyanVoiceReadStream(uint64_t token, float *output, size_t capacity);
+int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous, bool duplex);
+int LinyanVoiceReadStream(uint64_t token, float *output, float *reference, size_t capacity);
+int LinyanVoiceDuplexPlayback(uint64_t token, const float *samples, int count);
+void LinyanVoiceDuplexSilence(uint64_t token);
 int LinyanVoiceFinish(uint64_t token, uint64_t expectedEpoch, float **samples, size_t *count);
 void LinyanVoiceFreeSamples(float *samples);
 void LinyanVoiceCancel(uint64_t token);
@@ -43,12 +45,12 @@ func MicrophoneState() string {
 	}
 }
 
-func Start(token, epoch uint64) error { return start(token, epoch, false) }
+func Start(token, epoch uint64) error { return start(token, epoch, false, false) }
 
-func StartContinuous(token, epoch uint64) error { return start(token, epoch, true) }
+func StartContinuous(token, epoch uint64) error { return start(token, epoch, true, false) }
 
-func start(token, epoch uint64, continuous bool) error {
-	switch C.LinyanVoiceStartMode(C.uint64_t(token), C.uint64_t(epoch), C.bool(continuous)) {
+func start(token, epoch uint64, continuous, duplex bool) error {
+	switch C.LinyanVoiceStartMode(C.uint64_t(token), C.uint64_t(epoch), C.bool(continuous), C.bool(duplex)) {
 	case 0:
 		return nil
 	case 1:
@@ -58,6 +60,9 @@ func start(token, epoch uint64, continuous bool) error {
 	case 3:
 		return errors.New("请使用已配置麦克风用途说明的灵衍应用。")
 	case 4:
+		if duplex {
+			return errors.New("请允许麦克风访问，然后重新开启实时语音。")
+		}
 		return errors.New("请允许麦克风访问，再重新按住说话。")
 	case 5:
 		return errors.New("麦克风权限未开启，请在系统设置中检查灵衍的访问权限。")
@@ -70,7 +75,7 @@ func ReadContinuous(token uint64, output []float32) (int, error) {
 	if len(output) == 0 {
 		return 0, nil
 	}
-	read := int(C.LinyanVoiceReadStream(C.uint64_t(token), (*C.float)(unsafe.Pointer(&output[0])), C.size_t(len(output))))
+	read := int(C.LinyanVoiceReadStream(C.uint64_t(token), (*C.float)(unsafe.Pointer(&output[0])), nil, C.size_t(len(output))))
 	if read < 0 {
 		return 0, errors.New("连续收音已停止，请重新开启。")
 	}
@@ -110,3 +115,30 @@ func Play(token, epoch uint64, samples []float32, rate int) error {
 
 func IsPlaying(token uint64) bool { return bool(C.LinyanVoiceIsPlaying(C.uint64_t(token))) }
 func StopPlayback()               { C.LinyanVoiceStopPlayback() }
+
+func StartDuplex(token uint64) error {
+	return start(token, Epoch(), true, true)
+}
+
+func ReadDuplex(token uint64, capture, reference []float32) (int, error) {
+	if len(capture) == 0 || len(capture) != len(reference) {
+		return 0, errors.New("无效的实时语音缓冲区。")
+	}
+	n := int(C.LinyanVoiceReadStream(C.uint64_t(token), (*C.float)(unsafe.Pointer(&capture[0])), (*C.float)(unsafe.Pointer(&reference[0])), C.size_t(len(capture))))
+	if n < 0 {
+		return 0, errors.New("实时收音已停止。")
+	}
+	return n, nil
+}
+
+func PlayDuplex(token uint64, samples []float32) error {
+	if len(samples) == 0 || len(samples) > 30*16000 || C.LinyanVoiceDuplexPlayback(C.uint64_t(token), (*C.float)(unsafe.Pointer(&samples[0])), C.int(len(samples))) != 0 {
+		return errors.New("实时语音播放已停止。")
+	}
+	return nil
+}
+
+func DuplexPlaying(token uint64) bool {
+	return C.LinyanVoiceDuplexPlayback(C.uint64_t(token), nil, 0) == 1
+}
+func SilenceDuplex(token uint64) { C.LinyanVoiceDuplexSilence(C.uint64_t(token)) }

@@ -20,10 +20,15 @@ static uint64_t playbackToken;
 static uint64_t expiredToken;
 static dispatch_source_t accessTimer;
 static BOOL continuousCapture;
+static BOOL duplexCapture;
+static AVAudioPlayerNode *duplexPlayer;
+static BOOL duplexPlaying;
+static uint64_t duplexPlaybackID;
 static BOOL sessionInactive;
 static BOOL sleeping;
 static BOOL screenLocked;
 static AVAudioEngine *captureEngine;
+static AVAudioInputNode *captureInput;
 static AVAudioEngine *playbackEngine;
 static AVAudioPlayerNode *player;
 static AVAudioPCMBuffer *playbackBuffer;
@@ -36,6 +41,9 @@ static void ClearSamples(void *data, size_t size) {
 @interface LinyanCaptureBuffer : NSObject {
 @public
     float *samples;
+    uint64_t *captureTimes;
+    uint64_t *referenceTimes;
+    float *reference;
     size_t count;
     size_t read;
     size_t capacity;
@@ -45,6 +53,12 @@ static void ClearSamples(void *data, size_t size) {
 
 @implementation LinyanCaptureBuffer
 - (void)dealloc {
+    free(captureTimes);
+    free(referenceTimes);
+    if (reference != NULL) {
+        ClearSamples(reference, capacity * sizeof(float));
+        free(reference);
+    }
     if (samples != NULL) {
         ClearSamples(samples, capacity * sizeof(float));
         free(samples);
@@ -68,17 +82,26 @@ static void StopInput(void) {
         accessTimer = nil;
     }
     continuousCapture = NO;
+    duplexCapture = NO;
+    duplexPlaying = NO;
+    ++duplexPlaybackID;
     LinyanCaptureBuffer *buffer = captureBuffer;
     if (buffer != nil) {
         @synchronized (buffer) {
             buffer->closed = YES;
         }
     }
+    [captureEngine stop];
     if (tapInstalled) {
-        [captureEngine.inputNode removeTapOnBus:0];
+        [captureInput removeTapOnBus:0];
         tapInstalled = NO;
     }
-    [captureEngine stop];
+    if (duplexPlayer != nil) {
+        [duplexPlayer stop];
+        [duplexPlayer removeTapOnBus:0];
+        duplexPlayer = nil;
+    }
+    captureInput = nil;
     captureEngine = nil;
     captureBuffer = nil;
     captureToken = 0;
@@ -105,6 +128,14 @@ static void InvalidateAudio(void) {
 
 static BOOL WindowAllowsAudio(void) {
     return !sessionInactive && !sleeping && !screenLocked && NSApp.isActive && NSApp.keyWindow.isVisible;
+}
+
+static BOOL CaptureAllowsAudio(void) {
+    return duplexCapture ? !sessionInactive && !sleeping && !screenLocked : WindowAllowsAudio();
+}
+
+static uint64_t AudioSampleTime(AVAudioTime *time) {
+    return time.hostTimeValid ? (uint64_t)llround([AVAudioTime secondsForHostTime:time.hostTime] * SampleRate) : 0;
 }
 
 static BOOL MicrophoneAuthorized(void) {
@@ -142,7 +173,7 @@ static void WatchMicrophoneAccess(uint64_t token) {
     accessTimer = timer;
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), 200 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{
-        if (captureToken == token && (!WindowAllowsAudio() || !MicrophoneAuthorized() ||
+        if (captureToken == token && (!CaptureAllowsAudio() || !MicrophoneAuthorized() ||
             [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio] == nil)) {
             InvalidateAudio();
         }
@@ -154,10 +185,12 @@ static void ObserveLifecycle(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSNotificationCenter *app = [NSNotificationCenter defaultCenter];
-        for (NSNotificationName name in @[NSApplicationDidResignActiveNotification,
-                                          NSApplicationDidHideNotification,
+        for (NSNotificationName name in @[NSApplicationDidResignActiveNotification, NSWindowDidResignKeyNotification]) {
+            [app addObserverForName:name object:nil queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(__unused NSNotification *note) { if (!duplexCapture) InvalidateAudio(); }];
+        }
+        for (NSNotificationName name in @[NSApplicationDidHideNotification,
                                           NSWindowDidMiniaturizeNotification,
-                                          NSWindowDidResignKeyNotification,
                                           NSApplicationWillTerminateNotification]) {
             [app addObserverForName:name object:nil queue:[NSOperationQueue mainQueue]
                         usingBlock:^(__unused NSNotification *note) { InvalidateAudio(); }];
@@ -167,6 +200,11 @@ static void ObserveLifecycle(void) {
             // AVAudioEngine posts this on an internal thread. Stop only after
             // notification delivery returns so teardown cannot wait on itself.
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (note.object == captureEngine && duplexCapture && captureEngine.isRunning) {
+                    // Setting up voice processing also posts a configuration change.
+                    // Keep the session if the engine is still running.
+                    return;
+                }
                 if (note.object == captureEngine || note.object == playbackEngine) {
                     InvalidateAudio();
                 }
@@ -219,11 +257,11 @@ uint64_t LinyanVoiceEpoch(void) {
     return result;
 }
 
-int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous) {
+int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous, bool duplex) {
     __block int result = 0;
     OnMain(^{
         ObserveLifecycle();
-        if (expectedEpoch != epoch || !WindowAllowsAudio()) {
+        if (expectedEpoch != epoch || !WindowAllowsAudio() || duplexCapture) {
             result = 1;
             return;
         }
@@ -255,6 +293,21 @@ int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous
             StopInput();
             captureEngine = [[AVAudioEngine alloc] init];
             AVAudioInputNode *input = captureEngine.inputNode;
+            captureInput = input;
+            if (duplex) {
+                StopOutput();
+                if (@available(macOS 10.15, *)) {
+                    if (![input setVoiceProcessingEnabled:YES error:nil]) {
+                        StopInput();
+                        result = 6;
+                        return;
+                    }
+                } else {
+                    StopInput();
+                    result = 6;
+                    return;
+                }
+            }
             AVAudioFormat *source = [input outputFormatForBus:0];
             if (source.sampleRate <= 0 || source.channelCount == 0) {
                 StopInput();
@@ -271,8 +324,38 @@ int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous
                 result = 6;
                 return;
             }
+            if (duplex) {
+                buffer->captureTimes = calloc(buffer->capacity, sizeof(uint64_t));
+                buffer->referenceTimes = calloc(buffer->capacity, sizeof(uint64_t));
+                buffer->reference = calloc(buffer->capacity, sizeof(float));
+                if (!buffer->captureTimes || !buffer->referenceTimes || !buffer->reference) {
+                    StopInput();
+                    result = 6;
+                    return;
+                }
+                AVAudioPlayerNode *voicePlayer = [[AVAudioPlayerNode alloc] init];
+                [captureEngine attachNode:voicePlayer];
+                AVAudioMixerNode *mixer = captureEngine.mainMixerNode;
+                // VoiceProcessingIO requires matching client formats on its input
+                // and output. The mixer converts the model's 16 kHz mono PCM.
+                [captureEngine connect:mixer to:captureEngine.outputNode format:source];
+                [captureEngine connect:voicePlayer to:mixer format:target];
+                [voicePlayer installTapOnBus:0 bufferSize:640 format:target block:^(AVAudioPCMBuffer *chunk, AVAudioTime *when) {
+                    uint64_t start = AudioSampleTime(when);
+                    if (!start) return;
+                    @synchronized (buffer) {
+                        if (buffer->closed) return;
+                        for (size_t i = 0; i < chunk.frameLength; ++i) {
+                            size_t slot = (start + i) % buffer->capacity;
+                            buffer->reference[slot] = chunk.floatChannelData[0][i];
+                            buffer->referenceTimes[slot] = start + i;
+                        }
+                    }
+                }];
+                duplexPlayer = voicePlayer;
+            }
             captureBuffer = buffer;
-            [input installTapOnBus:0 bufferSize:1024 format:source block:^(AVAudioPCMBuffer *chunk, __unused AVAudioTime *when) {
+            [input installTapOnBus:0 bufferSize:1024 format:source block:^(AVAudioPCMBuffer *chunk, AVAudioTime *when) {
                 @autoreleasepool {
                     @synchronized (buffer) {
                         if (buffer->closed || (!continuous && buffer->count == buffer->capacity)) {
@@ -300,6 +383,12 @@ int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous
                             size_t first = MIN(length, buffer->capacity - offset);
                             memcpy(buffer->samples + offset, input, first * sizeof(float));
                             memcpy(buffer->samples, input + first, (length - first) * sizeof(float));
+                            if (duplex) {
+                                uint64_t start = AudioSampleTime(when);
+                                for (size_t i = 0; i < length; ++i) {
+                                    buffer->captureTimes[(offset + i) % buffer->capacity] = start ? start + i : 0;
+                                }
+                            }
                             buffer->count += length;
                         } else {
                             size_t length = MIN(converted.frameLength, buffer->capacity - buffer->count);
@@ -311,13 +400,16 @@ int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous
                 }
             }];
             tapInstalled = YES;
-            if (![captureEngine startAndReturnError:nil]) {
+            NSError *startError = nil;
+            if (![captureEngine startAndReturnError:&startError]) {
+                NSLog(@"Linyan capture engine did not start (%@ %ld)", startError.domain, (long)startError.code);
                 StopInput();
                 result = 6;
                 return;
             }
             captureToken = token;
             continuousCapture = continuous;
+            duplexCapture = duplex;
             WatchMicrophoneAccess(token);
             if (captureToken != token) {
                 result = 6;
@@ -340,13 +432,13 @@ int LinyanVoiceStartMode(uint64_t token, uint64_t expectedEpoch, bool continuous
 }
 
 int LinyanVoiceStart(uint64_t token, uint64_t expectedEpoch) {
-    return LinyanVoiceStartMode(token, expectedEpoch, false);
+    return LinyanVoiceStartMode(token, expectedEpoch, false, false);
 }
 
-int LinyanVoiceReadStream(uint64_t token, float *output, size_t capacity) {
+int LinyanVoiceReadStream(uint64_t token, float *output, float *reference, size_t capacity) {
     __block int result = -1;
     OnMain(^{
-        if (captureToken != token || !continuousCapture || !WindowAllowsAudio() || !MicrophoneAuthorized()) {
+        if (captureToken != token || !continuousCapture || (reference != NULL) != duplexCapture || !CaptureAllowsAudio() || !MicrophoneAuthorized()) {
             return;
         }
         LinyanCaptureBuffer *buffer = captureBuffer;
@@ -363,6 +455,13 @@ int LinyanVoiceReadStream(uint64_t token, float *output, size_t capacity) {
             memcpy(output + first, buffer->samples, (length - first) * sizeof(float));
             ClearSamples(buffer->samples + offset, first * sizeof(float));
             ClearSamples(buffer->samples, (length - first) * sizeof(float));
+            if (reference) {
+                for (size_t i = 0; i < length; ++i) {
+                    uint64_t time = buffer->captureTimes[(offset + i) % buffer->capacity];
+                    size_t slot = time % buffer->capacity;
+                    reference[i] = time && buffer->referenceTimes[slot] == time ? buffer->reference[slot] : 0;
+                }
+            }
             buffer->read += length;
             result = (int)length;
         }
@@ -410,7 +509,7 @@ bool LinyanVoiceIsCapturing(uint64_t token) {
 int LinyanVoicePlay(uint64_t token, uint64_t expectedEpoch, const float *samples, int count, int rate) {
     __block int result = 0;
     OnMain(^{
-        if (expectedEpoch != epoch || !WindowAllowsAudio() || (captureToken != 0 && !continuousCapture)) {
+        if (expectedEpoch != epoch || !WindowAllowsAudio() || (captureToken != 0 && (!continuousCapture || duplexCapture))) {
             result = 1;
             return;
         }
@@ -459,4 +558,41 @@ bool LinyanVoiceIsPlaying(uint64_t token) {
 
 void LinyanVoiceStopPlayback(void) {
     OnMain(^{ StopOutput(); });
+}
+
+int LinyanVoiceDuplexPlayback(uint64_t token, const float *samples, int count) {
+    __block int result = -1;
+    OnMain(^{
+        if (captureToken != token || !duplexCapture || !CaptureAllowsAudio() || !MicrophoneAuthorized()) return;
+        if (samples == NULL) {
+            result = duplexPlaying ? 1 : 0;
+            return;
+        }
+        if (duplexPlaying) return;
+        AVAudioPCMBuffer *chunk = [[AVAudioPCMBuffer alloc] initWithPCMFormat:[duplexPlayer outputFormatForBus:0]
+                                                               frameCapacity:(AVAudioFrameCount)count];
+        if (!chunk) return;
+        chunk.frameLength = (AVAudioFrameCount)count;
+        memcpy(chunk.floatChannelData[0], samples, count * sizeof(float));
+        uint64_t id = ++duplexPlaybackID;
+        duplexPlaying = YES;
+        [duplexPlayer scheduleBuffer:chunk completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack
+                  completionHandler:^(__unused AVAudioPlayerNodeCompletionCallbackType type) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (duplexPlaybackID == id) duplexPlaying = NO;
+            });
+        }];
+        if (!duplexPlayer.isPlaying) [duplexPlayer play];
+        result = 0;
+    });
+    return result;
+}
+
+void LinyanVoiceDuplexSilence(uint64_t token) {
+    OnMain(^{
+        if (captureToken != token || !duplexCapture) return;
+        ++duplexPlaybackID;
+        duplexPlaying = NO;
+        [duplexPlayer stop];
+    });
 }

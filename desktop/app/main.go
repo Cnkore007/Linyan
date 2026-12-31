@@ -132,6 +132,9 @@ func main() {
 	voice.daemon = newVoiceDaemon(shellApp.DaemonURL(), cfg.DesktopToken)
 	menuContext, stopMenuActions := context.WithCancel(context.Background())
 	voice.lifetime = menuContext
+	liveScreen := &DesktopLiveScreen{ctx: menuContext}
+	daemonStarted := make(chan struct{})
+	apiProxy := makeAPIProxy(shellApp.DaemonURL(), cfg.DesktopToken)
 	defer stopMenuActions()
 	err = wails.Run(&options.App{
 		Title:             title,
@@ -141,15 +144,27 @@ func main() {
 		MinHeight:         302,
 		Frameless:         true,
 		HideWindowOnClose: menu != nil,
-		Bind:              []interface{}{dialogs, voice},
+		Bind:              []interface{}{dialogs, voice, liveScreen},
 		BackgroundColour:  &options.RGBA{},
 		AssetServer: &assetserver.Options{
-			Assets:  webFS,
-			Handler: makeAPIProxy(shellApp.DaemonURL(), cfg.DesktopToken),
+			Assets: webFS,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					select {
+					case <-daemonStarted:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				apiProxy.ServeHTTP(w, r)
+			}),
 		},
 		OnDomReady: configureSurface,
 		OnStartup: func(ctx context.Context) {
 			dialogs.setContext(ctx)
+			liveScreen.setNotifier(func() { wailsruntime.EventsEmit(ctx, "linyan:live-screen-draft") })
+			liveScreen.sessionNotify = func(state LiveScreenSessionState) { wailsruntime.EventsEmit(ctx, "linyan:live-session", state) }
+			liveScreen.appActionNotify = func(action string) { wailsruntime.EventsEmit(ctx, "linyan:live-app-action", action) }
 			go voice.watchLifecycle(menuContext, func() { wailsruntime.EventsEmit(ctx, "linyan:voice-inactive") })
 			if menu != nil {
 				menu.start(func(action string) {
@@ -161,6 +176,7 @@ func main() {
 			if err := shellApp.Startup(menuContext); err != nil {
 				log.Printf("linyan desktop startup warning: %v", err)
 			}
+			close(daemonStarted)
 			if voiceAcceptanceBuild {
 				status := voice.GetVoiceStatus()
 				log.Printf("linyan voice acceptance: microphone=%s continuous_ready=%t", status.MicrophoneState, status.ContinuousReady)
@@ -168,6 +184,7 @@ func main() {
 		},
 		OnShutdown: func(ctx context.Context) {
 			stopMenuActions()
+			liveScreen.close()
 			dialogs.setContext(nil)
 			if menu != nil {
 				menu.close()

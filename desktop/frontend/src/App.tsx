@@ -16,6 +16,7 @@ import {
   saveLocalSourcePreferences,
 } from "./api/localSourcePreferences";
 import { GovernorView } from "./components/GovernorView";
+import { LiveScreenDraftReview, LiveScreenLaunch, LiveScreenParticle, useDesktopLiveScreen, type LiveScreenDraft, type LiveAppAction } from "./components/DesktopLiveScreen";
 import { useDesktopVoice } from "./components/DesktopVoice";
 import { completeGuide, initialGuide, Onboarding } from "./components/Onboarding";
 import { HomeView } from "./components/HomeView";
@@ -73,6 +74,8 @@ function serviceHost(endpoint?: string): string | undefined {
 
 export function App() {
   const [tab, setTab] = useState<Tab>("home");
+  const [liveScreenInput, setLiveScreenInput] = useState<{ target: "home" | "memory"; draft: LiveScreenDraft }>();
+  const clearLiveScreenInput = useCallback(() => setLiveScreenInput(undefined), []);
   const [overview, setOverview] = useState<Overview | null>(null);
   const [activeDetail, setActiveDetail] = useState<TaskDetail | null>(null);
   const [memoryData, setMemoryData] = useState<{
@@ -99,6 +102,28 @@ export function App() {
     return () => window.removeEventListener("linyan:setup-guide", openGuide);
   }, []);
   const [guide, setGuide] = useState<number | null>(null);
+  const liveAppAction = useCallback((action: LiveAppAction) => {
+    switch (action) {
+      case "collapse":
+        window.dispatchEvent(new Event("linyan:collapse"));
+        return;
+      case "home":
+      case "memory":
+      case "skills":
+      case "system":
+        setActiveDetail(null);
+        setGuide(null);
+        setTab(action);
+        break;
+      case "draft":
+      case "expand":
+        break;
+      default:
+        return;
+    }
+    window.dispatchEvent(new Event("linyan:expand"));
+  }, []);
+  const liveScreen = useDesktopLiveScreen(liveAppAction);
   const [guideDismissed, setGuideDismissed] = useState(false);
   const [error, setError] = useState("");
   const [localSources, setLocalSources] = useState(readLocalSourcePreferences);
@@ -378,6 +403,22 @@ export function App() {
           </div>
         )}
 
+        <LiveScreenParticle liveScreen={liveScreen} />
+        <LiveScreenDraftReview
+          liveScreen={liveScreen}
+          onTask={(draft) => {
+            setLiveScreenInput({ target: "home", draft });
+            setActiveDetail(null);
+            setGuide(null);
+            setTab("home");
+          }}
+          onMemory={(draft) => {
+            setLiveScreenInput({ target: "memory", draft });
+            setActiveDetail(null);
+            setGuide(null);
+            setTab("memory");
+          }}
+        />
         {!overview ? (
           <div className="card empty-state">正在连接本机后台服务…</div>
         ) : tab === "home" && activeDetail ? (
@@ -437,6 +478,9 @@ export function App() {
               <HomeView
                 overview={overview}
                 voice={voice}
+                liveScreenLaunch={<LiveScreenLaunch liveScreen={liveScreen} />}
+                liveScreenDraft={liveScreenInput?.target === "home" ? liveScreenInput.draft : undefined}
+                onLiveScreenDraftFilled={clearLiveScreenInput}
                 localSources={localSources}
                 onSaveLocalSources={saveSources}
                 onCreateProject={async (title) => {
@@ -477,6 +521,8 @@ export function App() {
           </>
         ) : tab === "memory" ? (
           <MemoryView
+            liveScreenDraft={liveScreenInput?.target === "memory" ? liveScreenInput.draft : undefined}
+            onLiveScreenDraftFilled={clearLiveScreenInput}
             projects={overview.projects}
             nodes={memoryData.nodes}
             edges={memoryData.edges}
