@@ -1,7 +1,7 @@
 import json,re,unicodedata
 from pathlib import Path
 rows=json.loads(Path(__file__).with_name('apps.json').read_text())
-zh="""Google Chrome|浏览器|谷歌浏览器|Chrome|谷歌Chrome|谷歌
+zh="""Google Chrome|浏览器|谷歌浏览器|Chrome|谷歌Chrome|谷歌|克罗姆|克隆姆
 Safari|苹果浏览器|Safari浏览器|萨法里
 App Store|应用商店|苹果商店
 Apps|应用程序|启动台

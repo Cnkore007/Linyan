@@ -1,7 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { formatCents, taskStatusLabel } from "../api/client";
 import type { LocalSourceSelection, Overview, Project, Task, WeeklyPeriod } from "../types/linyan";
 import { LocalSourceSettings } from "./LocalSourceSettings";
+import type { LiveScreenDraft } from "./DesktopLiveScreen";
 import { type DesktopVoiceState, VoiceControls, VoiceTranscript } from "./DesktopVoice";
 import { EvolutionWaitingItem, EvolutionWorkspace } from "./EvolutionReview";
 import { boundedError } from "./PathField";
@@ -11,6 +12,9 @@ import { weeklyPeriodError, WeeklyPeriodField } from "./WeeklyPeriodField";
 interface HomeViewProps {
   overview: Overview;
   voice?: DesktopVoiceState;
+  liveScreenLaunch?: ReactNode;
+  liveScreenDraft?: LiveScreenDraft;
+  onLiveScreenDraftFilled?: () => void;
   localSources?: LocalSourceSelection[];
   onCreateProject?: (title: string) => Promise<Project>;
   onSaveLocalSources?: (sources: LocalSourceSelection[]) => void;
@@ -38,6 +42,9 @@ interface HomeViewProps {
 export function HomeView({
   overview,
   voice,
+  liveScreenLaunch,
+  liveScreenDraft,
+  onLiveScreenDraftFilled,
   localSources = [],
   onCreateProject,
   onSaveLocalSources,
@@ -65,6 +72,18 @@ export function HomeView({
   const [submitting, setSubmitting] = useState(false);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
   const [submitError, setSubmitError] = useState("");
+  const filledLiveScreenDraft = useRef("");
+  useEffect(() => {
+    if (!liveScreenDraft || filledLiveScreenDraft.current === liveScreenDraft.id || submitting) return;
+    filledLiveScreenDraft.current = liveScreenDraft.id;
+    setGoal((current) => current.trim() ? `${current.trimEnd()}\n${liveScreenDraft.text}` : liveScreenDraft.text);
+    setLocalOnly(true);
+    setScope("personal");
+    setSelectedSources([]);
+    goalInput.current?.focus();
+    onLiveScreenDraftFilled?.();
+  }, [liveScreenDraft, onLiveScreenDraftFilled, submitting]);
+
   const sourceKey = ({ kind, path }: LocalSourceSelection) => `${kind}:${path}`;
   const activeSources = localSources.filter((source) => selectedSources.includes(sourceKey(source)));
   const weeklyGoal = /周报|\bweekly report\b/i.test(goal);
@@ -142,6 +161,7 @@ export function HomeView({
           <VoiceControls voice={voice} disabled={submitting} onDictation={appendDictation} />
           <VoiceTranscript voice={voice} continuousOnly disabled={submitting} onConfirm={appendDictation} />
         </>}
+        {liveScreenLaunch}
         {projectWeekly && <WeeklyCustomerField value={customerID} disabled={submitting} onChange={setCustomerID} />}
         {weeklyGoal && <WeeklyPeriodField value={weeklyPeriod} disabled={submitting} onChange={setWeeklyPeriod} />}
         {localSources.length > 0 && (

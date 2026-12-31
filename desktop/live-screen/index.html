@@ -29,33 +29,66 @@ header{max-width:1600px;padding:18px 4%}main{display:grid;grid-template-columns:
 <label class="sub"><input type="checkbox" id="ocr" disabled> 按指令截取前台窗口并在本机识字</label>
 <label class="sub"><input type="checkbox" id="extra" disabled> 允许切换终端等 21 个扩展应用</label></details></details>
 </section>
-<div id="start" class="buttons"><button class="primary" id="hands">开始通用操控</button>
+<div id="start" class="buttons"><label><input type="checkbox" id="observe"> 本机持续看屏</label>
+<p>开启后在本机采样前台窗口。授权云端看屏或通用操控后，当前指令需要视觉理解时才发送画面。</p>
+<button class="primary" id="hands">开始通用操控</button>
 <p>允许切换应用、点击和滚动。灵衍会在本机预读当前窗口控件，优先在本机定位。需要理解画面时，指令和窗口截图会经 Magpie 发给 StepFun 的 DeepSeek。请避开隐私窗口。</p>
 <button id="cloud">开始普通对话</button><button id="local">不用云端对话</button></div>
-<div id="controls" class="buttons" hidden><button id="cut">立即停止</button><button id="end" class="primary">结束对话</button></div>
-<p id="desc">中英文由本机 Qwen3-ASR 识别。云端对话经 Magpie 把提问与近期对话文字发给 StepFun。测试不限制调用次数，云端用量按服务商规则计费。网页摘录需单独勾选。开启看屏后，窗口截图也会通过 Magpie 发送至 StepFun。每次对话最多 10 分钟。</p>
+<div id="controls" class="buttons" hidden><button id="cut">立即停止</button><button id="screen-off" hidden>停止看屏与操控</button><button id="end" class="primary">结束对话</button></div>
+<p id="desc">中英文由本机 Qwen3-ASR 识别。云端对话经 Magpie 把提问与近期对话文字发给 StepFun。测试不限制调用次数，云端用量按服务商规则计费。网页摘录需单独勾选。开启看屏后，窗口截图也会通过 Magpie 发送至 StepFun。</p>
+<p id="screen-observer" role="status" hidden></p>
+<section id="workbench" hidden>
+<label for="draft-text">工作台草稿</label>
+<textarea id="draft-text" rows="3" maxlength="1500" placeholder="编辑你要送到工作台的文字"></textarea>
+<button type="button" id="copy-last" disabled>采用最近一句</button>
+<button type="button" id="send-draft">送到工作台</button>
+<p id="draft-status" role="status"></p>
+</section>
 <p id="usage"></p><p id="error" role="alert"></p><button id="retry" hidden>重新检查连接</button></div>
 <aside><div id="bar">灵衍　/　窗口视觉体验</div>
 <div id="display"><div id="frame" hidden><span id="mark" hidden></span><img hidden id="screen" alt="最近一次观察的窗口画面"></div><div id="guide"><h2>可以这样试</h2>
 <article><b><em>01</em>「打开时钟，点击秒表」</b><p>说出控件名称，灵衍会先在本机定位。也可以先切到要操作的窗口，再直接说目标。</p></article>
 <article><b><em>02</em>「点击顶部的放大镜」</b><p>窗口画面会显示在这里。遇到需要确认的目标，先核对标记，再说「确认点击」。</p></article>
 <article><b><em>03</em>「往下滚，找到我要看的内容」</b><p>随时插话中断。自己接管时移动鼠标或切换窗口。已经完成的点击不会撤销。</p></article></div></div>
-<footer>每轮操作只针对一个前台窗口。请保留此页可见，网页使用另一个窗口。结束后关闭麦克风并清除画面。</footer></aside></main>
+<footer>操作前会核对目标窗口。请保留此页可见，网页使用另一个窗口。结束后关闭麦克风并清除画面。</footer></aside></main>
 <script>
 
-const $=id=>document.getElementById(id),token=location.hash.slice(1),ctx=document.querySelector('canvas').getContext('2d');
-let vol=0,running=false,stream,ac,ws,proc,source,reply,gen=0,session=0,residual=[],timer,cloud,waiting=0;
+const $=id=>document.getElementById(id),ctx=document.querySelector('canvas').getContext('2d');
+const [token,workbenchToken]=location.hash.slice(1).split('.');
+const workbenchPort=new URLSearchParams(location.search).get('workbench_port')||'';
+const workbench=/^[1-9][0-9]{0,4}$/.test(workbenchPort)&&Number(workbenchPort)<=65535&&/^[a-f0-9]{64}$/.test(workbenchToken||'');
+let lastWords='';
+$('copy-last').onclick=()=>{if(lastWords)$('draft-text').value=lastWords};
+$('send-draft').onclick=async()=>{
+  if(!workbench)return;
+  const text=$('draft-text').value.trim(),status=$('draft-status');
+  if(!text||new TextEncoder().encode(text).length>4096){status.textContent='请输入不超过 4096 字节的草稿。';return}
+  $('send-draft').disabled=true;
+  try{
+    const response=await fetch('http://127.0.0.1:'+workbenchPort+'/draft',{
+      method:'POST',redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(3000),
+      headers:{'Authorization':'Bearer '+workbenchToken,'Content-Type':'application/json'},body:JSON.stringify({text})
+    });
+    if(response.status===409){status.textContent='工作台已有待处理草稿，请先处理上一份。';return}
+    if(response.status!==204)throw new Error('draft unavailable');
+    if($('draft-text').value.trim()===text)$('draft-text').value='';
+    status.textContent='草稿已送到工作台，打开工作台继续。';
+  }catch{status.textContent='工作台未收到草稿，请从工作台重新打开实时视听。'}
+  finally{$('send-draft').disabled=false}
+};
+let vol=0,running=false,stream,ac,ws,proc,source,reply,gen=0,session=0,cloud;
+let cutNumber=0,pendingCut=0;
 let particles=Array.from({length:1500},(_,i)=>[Math.acos(1-2*(i+.5)/1500),i*2.39996]);
 function draw(t){ctx.clearRect(0,0,480,480);for(let [p,q] of particles){q+=t*.00033;let radius=156+16*Math.sin(p*4+q*3+t*.001)+Math.sin(5*q+t*.002)*10+vol*35, z=Math.sin(p)*Math.sin(q);ctx.fillStyle='rgba(12,108,92,'+(.56+z*.4)+')';ctx.beginPath();ctx.arc(240+radius*Math.sin(p)*Math.cos(q),240+radius*Math.cos(p),2+z,0,7);ctx.fill()}vol*=.94;requestAnimationFrame(draw)}requestAnimationFrame(draw);
 function state(title,hint=''){ $('status').textContent=title;$('hint').textContent=hint }
 function note(s,user=false){let line=document.createElement('div'),name=document.createElement('small');line.className=user?'mine':'';name.textContent=user?'你':'灵衍';line.append(name,document.createTextNode(s));$('history').append(line);$('history').scrollTop=$('history').scrollHeight}
 let nodes=new Set(),until=0,ready=false,lastVoice=0,line=null;
 function stopAudio(){for(const n of nodes){n.onended=null;n.stop();n.disconnect()}nodes.clear();ready=false;until=0;reply=null;line=null}
-const flags=['visual','pointer','control','native','ocr','extra','web','share'];
+const flags=['visual','pointer','control','native','ocr','extra','web','share','observe'];
 function sync(){$("local").disabled=$("visual").checked;for(let [child,parent] of [['pointer','visual'],['native','control'],['extra','control'],['ocr','native'],['share','web']]){let e=$(child);e.disabled=!$(parent).checked;if(e.disabled)e.checked=false}}
 for(let f of flags){$(f).checked=false;$(f).onchange=sync}sync();
 function clearPanel(){$('frame').hidden=true;$('mark').hidden=true;$('screen').hidden=true;$('screen').removeAttribute('src');$('guide').hidden=false;$('bar').textContent='灵衍　/　窗口视觉体验'}
-function finish(msg=''){clearPanel();for(let f of flags)$(f).checked=false;sync(); $('panel').hidden=false;$('control').checked=false;session++;running=false;clearTimeout(timer);stopAudio();if(proc){proc.onaudioprocess=null;proc.disconnect();proc=null}if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}if(ac){ac.close().catch(()=>{});ac=null}if(ws){ws.onclose=null;ws.onmessage=null;ws.close();ws=null}document.body.className='';$('controls').hidden=true;$('start').hidden=false;$('desc').hidden=false;$('tag').textContent='麦克风已关闭';$('error').textContent=msg;$('stats').textContent='';$('history').replaceChildren();state('边看边说，随时打断','说出目标，看它操作。中途可以直接插话。')}
+function finish(msg=''){clearPanel();$('screen-off').hidden=true;$('screen-observer').hidden=true;for(let f of flags)$(f).checked=false;sync(); $('panel').hidden=false;$('control').checked=false;session++;running=false;pendingCut=0;lastWords='';$('copy-last').disabled=true;stopAudio();if(proc){proc.port.onmessage=null;proc.port.close();proc.disconnect();proc=null}if(source){source.disconnect();source=null}if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}if(ac){ac.close().catch(()=>{});ac=null}if(ws){ws.onclose=null;ws.onmessage=null;ws.close();ws=null}document.body.className='';$('controls').hidden=true;$('start').hidden=false;$('desc').hidden=false;$('tag').textContent='麦克风已关闭';$('error').textContent=msg;$('stats').textContent='';$('history').replaceChildren();state('边看边说，随时打断','说出目标，看它操作。中途可以直接插话。')}
 function send(d){if(ws&&ws.readyState===1)ws.send(d)}
 function listen(){state('在听',$('tag').textContent.startsWith('通用操控')?'请直接说目标，随时插话或接管。':cloud&&$('visual').checked?'切到目标窗口后说「看屏幕」。':$('web').checked?'可以搜索、打开链接、读页面，随时插话。':$('control').checked?'试说「打开计算器」「打开词典」「回到浏览器」。':'可以接着说，不用按键。')}
 const offline='本机语音服务暂时不可用。如果连接没有恢复，请双击「启动灵衍.command」打开新页面。';
@@ -77,6 +110,7 @@ function showConnection(info) {
  usage(info.calls);
  clearTimeout(retryTimer);
  $('retry').hidden=!info.error;
+ $('workbench').hidden=!!info.error||!workbench;
  $('tag').textContent=(info.error?'连接不可用':info.busy?'已有会话':'服务就绪')+' · 麦克风已关闭';
  if(info.error){
    $('error').textContent=info.error;
@@ -94,7 +128,7 @@ $('retry').onclick=refresh;
 window.addEventListener('focus',refresh);
 refresh();
 async function start(mode,general=false){
- if(running)return;let control=$('control').checked;$('panel').hidden=true;running=true;let sid=++session;cloud=mode;waiting=0;gen=0;residual=[];document.body.className='live';$('start').hidden=true;$('controls').hidden=false;$('desc').hidden=true;$('error').textContent='';state('准备中','请允许使用麦克风。');
+ if(running)return;let control=$('control').checked;$('panel').hidden=true;running=true;let sid=++session;cloud=mode;pendingCut=0;gen=0;document.body.className='live';$('start').hidden=true;$('controls').hidden=false;$('desc').hidden=true;$('error').textContent='';state('准备中','请允许使用麦克风。');
  try{
  ++checking; clearTimeout(retryTimer);$('retry').hidden=true;
  state('正在检查本机服务');
@@ -102,17 +136,22 @@ async function start(mode,general=false){
  if(sid!==session)return;
  if(info.error){finish(info.error);showConnection(info);return}
  if(info.busy){finish('已有会话，请先结束另一页的对话。');return}
- if((general||$('visual').checked)&&!info.capture){finish('当前服务缺少 macOS 录屏权限。可先使用语音对话。');return}
+ if((general||$('observe').checked||(mode&&$('visual').checked))&&!info.capture){finish('当前服务缺少 macOS 录屏权限。可先使用语音对话。');return}
  if((general||$('pointer').checked)&&!info.pointer){finish('当前服务缺少 macOS 辅助功能权限。可只勾选看屏幕。');return}
  state('准备中','请允许使用麦克风。');
- ac=new AudioContext({sampleRate:16000,latencyHint:'interactive'});await ac.resume();if(sid!==session)return;
+ ac=new AudioContext({sampleRate:16000,latencyHint:'interactive'});
+ const audio=ac;
+ if(audio.sampleRate!==16000)throw new Error('unsupported sample rate');
+ await audio.resume();
+ await audio.audioWorklet.addModule('/capture-worklet.js');
+ if(sid!==session)return;
  const mic=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
  if(sid!==session){mic.getTracks().forEach(t=>t.stop());return}stream=mic;
  mic.getAudioTracks()[0].onended=()=>{if(sid===session)finish('麦克风已断开')};
  const socket=ws=new WebSocket('ws://'+location.host+'/live');socket.binaryType='arraybuffer';
  ws.onclose=(e)=>{
    if(sid!==session)return;
-   const errors={4001:'已离开获准应用或锁屏，收音已停止。',4003:expired,4008:'这次对话已超时，可以开始新对话。',1011:'语音服务发生错误，请重新开始。'};
+   const errors={4001:'已离开获准应用或锁屏，收音已停止。',4003:expired,1011:'语音服务发生错误，请重新开始。'};
    finish(errors[e.code]||'语音连接中断，麦克风已关闭。请重新开始对话。');
    refresh();
  };
@@ -120,10 +159,10 @@ async function start(mode,general=false){
  ws.onmessage=ev=>{
  if(sid!==session)return;
  if(typeof ev.data!=='string'){
- if(!reply||reply.gen!==gen)return;
+ if(pendingCut||!reply||reply.gen!==gen)return;
  let pcm=new Float32Array(ev.data),buf=ac.createBuffer(1,pcm.length,16000);buf.copyToChannel(pcm,0);
  let item=reply;reply=null;
- let node=ac.createBufferSource();node.buffer=buf;node.connect(ac.destination);node.connect(join,0,1);nodes.add(node);
+ let node=ac.createBufferSource();node.buffer=buf;node.connect(ac.destination);node.connect(proc,0,1);nodes.add(node);
  let at=Math.max(until,ac.currentTime+0.008);until=at+buf.duration;
  node.onended=()=>{node.disconnect();nodes.delete(node);if(session===sid&&gen===item.gen){send('played:'+item.gen+':'+item.part);if(!nodes.size&&ready)listen()}};
  node.start(at);
@@ -133,7 +172,21 @@ async function start(mode,general=false){
  else if(line){line.append(document.createTextNode(item.text));$('history').scrollTop=$('history').scrollHeight}
  return}
  let m=JSON.parse(ev.data);if(m.gen<gen)return;gen=m.gen;
+ if(m.kind==='cut') {
+   if(m.id===pendingCut){pendingCut=0;listen()}
+   return;
+ }
+ if(pendingCut&&m.kind!=='end')return;
  switch(m.kind){
+ case 'screen_observer':{
+   const text={waiting:'本机看屏等待可用窗口',observing:'正在本机观察前台窗口',unavailable:'当前无法在本机观察窗口'}[m.state];
+   $('screen-observer').hidden=!text;
+   $('screen-observer').textContent=text||'';
+   break;
+ }
+ case 'screen_off':
+   stopAudio();clearPanel();general=false;$('visual').checked=false;$('pointer').checked=false;$('observe').checked=false;$('screen-off').hidden=true;$('screen-observer').hidden=true;
+   $('tag').textContent='收音中 · '+(cloud?'DeepSeek':'本机语音');listen();break;
  case 'target':state('已定位',m.label+' · 说「确认点击」执行');break;
  case 'resetview':stopAudio();clearPanel();state('窗口已切换','上一轮已停下。');break;
  case 'unbound':clearPanel();state('已解除窗口关联');break;
@@ -145,10 +198,10 @@ async function start(mode,general=false){
    $('mark').hidden=!m.point;
    if(m.point){$('mark').style.left=(m.point[0]/10)+'%';$('mark').style.top=(m.point[1]/10)+'%'}
    if(m.kind==='scene')state(m.title.startsWith('本机')?'本机操作':'正在看屏操作','可以插话或移动鼠标接管。');break;
- case 'ready':usage(m.calls);$('tag').textContent=(general?'通用操控中 · ':$('visual').checked?'看屏已开启 · ':control?'控机中 · ':$('web').checked?'网页 · 收音中 · ':'收音中 · ')+(cloud?'DeepSeek':'本机语音');listen();break;
- case 'onset':$('mark').hidden=true;stopAudio();waiting=0;state('在听你说','说完稍停一下即可。');$('stats').textContent='';break;
+ case 'ready':$('screen-off').hidden=!(general||$('visual').checked||$('observe').checked||control);usage(m.calls);$('tag').textContent=(general?'通用操控中 · ':$('visual').checked?'看屏已开启 · ':control?'控机中 · ':$('web').checked?'网页 · 收音中 · ':'收音中 · ')+(cloud?'DeepSeek':'本机语音');listen();break;
+ case 'onset':$('mark').hidden=true;stopAudio();state('在听你说','说完稍停一下即可。');$('stats').textContent='';break;
  case 'decode':lastVoice=performance.now()-m.ms;state('正在听懂这句话');$('stats').textContent='检测到停顿 '+m.ms+' 毫秒';break;
- case 'user':note(m.text,true);waiting=performance.now();break;
+ case 'user':note(m.text,true);if(workbench){lastWords=m.text;$('copy-last').disabled=false}break;
  case 'waiting':usage(m.calls);state(general?'DeepSeek 正在看屏':'正在想','仍在收音，可以继续补充。');$('stats').textContent='';break;
  case 'voice':reply=m;break;
  case 'done':ready=true;if(!nodes.size)listen();break;
@@ -158,16 +211,18 @@ async function start(mode,general=false){
  case 'end':finish();break;
  case 'busy':finish('已有会话，请先结束另一页的对话。');break;
  }}
- const join=ac.createChannelMerger(2);ac.createMediaStreamSource(mic).connect(join,0,0);
- proc=ac.createScriptProcessor(1024,2,1);join.connect(proc);proc.connect(ac.destination);
- let x=new Float32Array(1280),n=0;
- proc.onaudioprocess=e=>{if(sid!==session||socket.readyState!==1)return;
- let u=e.inputBuffer.getChannelData(0),ref=e.inputBuffer.getChannelData(1);
- if(socket.bufferedAmount>180000){finish('收音积压，请重新开始。');return}
- for(let i=0;i<u.length;i++){x[n]=u[i];x[640+n]=ref[i];vol=Math.min(1,Math.max(vol,3*Math.abs(u[i]),Math.abs(ref[i])));if(++n===640){send(x.buffer);n=0}}};
- timer=setTimeout(()=>finish('已达到十分钟体验时长。'),600000);
+ proc=new AudioWorkletNode(audio,'duplex-capture',{numberOfInputs:2,numberOfOutputs:1,outputChannelCount:[1],channelCount:1});
+ source=audio.createMediaStreamSource(mic);
+ source.connect(proc,0,0);
+ proc.connect(audio.destination);
+ proc.port.onmessage=({data})=>{
+   if(sid!==session||socket.readyState!==WebSocket.OPEN||pendingCut)return;
+   if(socket.bufferedAmount>180000||audio.currentTime-data.end>.25){finish('收音传输延迟过高，已停止本次对话。');return}
+   vol=Math.min(1,Math.max(vol,data.peak));
+   send(data.samples);
+ };
  }catch(e){if(sid!==session)return;finish(e.name==='NotAllowedError'?'请在浏览器和系统设置中允许麦克风。':e.name==='NotFoundError'?'没有可用的麦克风，请连接后重试。':'无法启动收音，请检查设备或重新打开体验页。')}
 }
-$('hands').onclick=()=>start(true,true);$('local').onclick=()=>start(false);$('cloud').onclick=()=>start(true);$('cut').onclick=()=>{gen++;stopAudio();send('cut');listen()};$('end').onclick=()=>finish();
+$('hands').onclick=()=>start(true,true);$('local').onclick=()=>start(false);$('cloud').onclick=()=>start(true);$('cut').onclick=()=>{if(ws?.readyState!==WebSocket.OPEN)return;stopAudio();pendingCut=++cutNumber;send('cut:'+pendingCut);state('正在停止')};$('screen-off').onclick=()=>{stopAudio();send('screen-off')};$('end').onclick=()=>finish();
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&running)finish('切换页面，已停止收音。')});window.addEventListener('keydown',e=>{if(e.key==='Escape'&&running)finish()});window.addEventListener('pagehide',()=>finish());
 </script></html>

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "../App";
 import { formatCents, taskStatusLabel } from "../api/client";
 import { HomeView } from "../components/HomeView";
@@ -116,6 +116,87 @@ describe("Linyan workbench core UI", () => {
     expect(screen.queryByText("载入示例任务")).toBeNull();
     expect(await screen.findByText(/暂无任务/)).toBeInTheDocument();
     expect(screen.getByLabelText("主对话输入框")).toBeInTheDocument();
+  });
+
+  it("collapses only after native audio starts and stages voice drafts without writing tasks or memory", async () => {
+    vi.stubGlobal("EventSource", class {
+      addEventListener() {}
+      close() {}
+    });
+    let onDraft: (() => void) | undefined;
+    let onAction: ((action: string) => void) | undefined;
+    const idle = { active: false, ready: false, status: "", hasDraft: false };
+    let onSession: ((state: typeof idle) => void) | undefined;
+    let pending = { id: "", text: "" };
+    const open = vi.fn(async () => {});
+    vi.stubGlobal("go", { main: { DesktopLiveScreen: {
+      GetLiveScreenStatus: async () => ({ supported: true, installed: true, message: "" }),
+      OpenLiveScreen: open,
+      GetLiveScreenSession: async () => idle,
+      GetLiveScreenDraft: async () => pending,
+      DismissLiveScreenDraft: async (id: string) => {
+        if (pending.id !== id) return false;
+        pending = { id: "", text: "" };
+        return true;
+      },
+    } } });
+    vi.stubGlobal("runtime", { EventsOnMultiple: (event: string, callback: (payload?: unknown) => void) => {
+      if (event === "linyan:live-session") {
+        onSession = callback;
+        return () => { onSession = undefined; };
+      }
+      if (event === "linyan:live-app-action") {
+        onAction = callback;
+        return () => { onAction = undefined; };
+      }
+      if (event !== "linyan:live-screen-draft") return () => {};
+      onDraft = callback;
+      return () => { onDraft = undefined; };
+    } });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (path) => new Response(JSON.stringify(
+      path === "/api/overview" ? sampleOverview : { mode: "offline", nodes: [], edges: [], tombstones: [] },
+    ), { status: 200 }));
+
+    render(<App />);
+    const launch = await screen.findByRole("button", { name: "本地语音指令" });
+    expect(open).not.toHaveBeenCalled();
+    const collapse = vi.fn();
+    window.addEventListener("linyan:collapse", collapse, { once: true });
+    fireEvent.click(launch);
+    await waitFor(() => expect(open).toHaveBeenCalledWith(false, false, false));
+    act(() => onSession?.({ ...idle, active: true }));
+    expect(collapse).not.toHaveBeenCalled();
+    act(() => onSession?.({ ...idle, status: "无法启动麦克风。" }));
+    expect(screen.getByText("无法启动麦克风。")).toBeVisible();
+    expect(collapse).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "同意并开启 Magpie 语音对话" }));
+    await waitFor(() => expect(open).toHaveBeenNthCalledWith(2, true, false, false));
+    act(() => onSession?.({ ...idle, active: true, ready: true }));
+    expect(collapse).toHaveBeenCalledTimes(1);
+    const expand = vi.fn();
+    window.addEventListener("linyan:expand", expand, { once: true });
+    act(() => onAction?.("memory"));
+    expect(await screen.findByPlaceholderText("输入想让灵衍记住的内容")).toBeInTheDocument();
+    expect(expand).toHaveBeenCalledTimes(1);
+    act(() => onAction?.("home"));
+    const goal = screen.getByLabelText("主对话输入框");
+    fireEvent.change(goal, { target: { value: "已有草稿" } });
+    await act(async () => {
+      pending = { id: "task-draft", text: "实时视听任务" };
+      onDraft?.();
+    });
+    expect(goal).toHaveValue("已有草稿");
+    fireEvent.click(screen.getByRole("button", { name: "加入任务输入框" }));
+    await waitFor(() => expect(goal).toHaveValue("已有草稿\n实时视听任务"));
+    expect(screen.getByLabelText("仅本机处理")).toBeChecked();
+
+    await act(async () => {
+      pending = { id: "memory-draft", text: "待确认的实时视听记忆" };
+      onDraft?.();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "填入记忆草稿" }));
+    expect(await screen.findByPlaceholderText("输入想让灵衍记住的内容")).toHaveValue("待确认的实时视听记忆");
+    expect(fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
   });
 
   it("binds an explicitly approved external run to the displayed model settings revision", async () => {

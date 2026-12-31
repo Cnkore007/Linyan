@@ -1,7 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { MemoryEdge, MemoryNode, MemoryTombstone, Project } from "../types/linyan";
 import { MemoryReview } from "./MemoryReview";
+import type { LiveScreenDraft } from "./DesktopLiveScreen";
 import { boundedError } from "./PathField";
 import { VirtualList } from "./VirtualList";
 
@@ -9,6 +10,8 @@ const VIRTUALIZE_MEMORY_THRESHOLD = 50;
 
 interface MemoryViewProps {
   projects?: Project[];
+  liveScreenDraft?: LiveScreenDraft;
+  onLiveScreenDraftFilled?: () => void;
   nodes: MemoryNode[];
   edges: MemoryEdge[];
   tombstones: MemoryTombstone[];
@@ -21,7 +24,7 @@ const KIND_LABEL: Record<string, string> = {
   procedural: "程序记忆",
 };
 
-export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh }: MemoryViewProps) {
+export function MemoryView({ projects = [], liveScreenDraft, onLiveScreenDraftFilled, nodes, edges, tombstones, onRefresh }: MemoryViewProps) {
   const [scope, setScope] = useState("personal");
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState<Awaited<ReturnType<typeof api.searchMemory>> | null>(null);
@@ -31,6 +34,15 @@ export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh 
   const [searchError, setSearchError] = useState("");
   const [newTitle, setNewTitle] = useState("");
   const [newText, setNewText] = useState("");
+  const newTextInput = useRef<HTMLTextAreaElement>(null);
+  const filledLiveScreenDraft = useRef("");
+  useEffect(() => {
+    if (!liveScreenDraft || filledLiveScreenDraft.current === liveScreenDraft.id) return;
+    filledLiveScreenDraft.current = liveScreenDraft.id;
+    setNewText((current) => current.trim() ? `${current.trimEnd()}\n${liveScreenDraft.text}` : liveScreenDraft.text);
+    newTextInput.current?.focus();
+    onLiveScreenDraftFilled?.();
+  }, [liveScreenDraft, onLiveScreenDraftFilled]);
 
   function clearSearch() {
     searchRequest.current?.abort();
@@ -120,9 +132,11 @@ export function MemoryView({ projects = [], nodes, edges, tombstones, onRefresh 
             value={newTitle}
             onChange={(e) => setNewTitle(e.target.value)}
           />
-          <input
+          <textarea
             className="field-input"
             style={{ flex: 1, minWidth: 260 }}
+            rows={2}
+            ref={newTextInput}
             placeholder="输入想让灵衍记住的内容"
             value={newText}
             onChange={(e) => setNewText(e.target.value)}

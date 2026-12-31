@@ -15,7 +15,14 @@ async def watch(t):
     while not t.ws.closed:
         try: state=await current()
         except Exception:state='blocked'
-        if t.general and state not in ('blocked','locked','none'):
+        if state in ('blocked', 'locked', 'none', 'secure'):
+            t.cancel()
+            await t.ws.close(code=4001,message=b'scope')
+            return
+        if not (t.control or t.web_enabled or t.visual or t.general):
+            await a.sleep(.4)
+            continue
+        if t.general:
             if t.bound and state!=t.bound[0]:
                 t.bound=None;t.plan=None
                 t.cancel()

@@ -7,13 +7,25 @@ from commands import current,local,speak
 DENY=re.compile(r'付款|转账|支付|购买|发送|提交|发布|授权|允许|账户|密码|验证码|同意|删除|清除|退出|订阅|登录|下载|上传|安装|执行|确认|保存|共享|公开|注销|关闭|验证码|approve|delete|send|pay|order|login|allow|submit|post|share|buy|install|download|remove|save|sign.?in|transfer|password|token|confirm',re.I)
 BIND=re.compile(r'看.{0,4}(屏幕|画面|当前窗口|这个窗口|窗口|界面)|读屏|识别屏幕|屏幕上|lookat(th[e]|my)screen|whatson(my|the)screen',re.I)
 CONFIRM={'确认点击','确定点击','确认点它','confirmclick'}
+STOP_SCREEN={'停止看屏','退出看屏','结束看屏','stopwatchingthescreen','stopscreenobservation'}
 BLOCKED=re.compile('password|keychain|terminal|settings|systempreferences|wallet|bank|remotehost|screensharing|security|authenticator',re.I)
+
+def visual_target(app):
+    return app in active and not BLOCKED.search(app)
+
+def observer_read(t,cmd):
+    observer=getattr(t,'observer',None)
+    return bool(observer and observer.enabled and cmd and cmd[0] in ('read','ocr','targets'))
+
 def routing(t,text,cmd):
     s=norm(text)
+    observer=getattr(t,'observer',None)
+    if s in STOP_SCREEN and observer and observer.enabled:return True
     if not t.visual:return False
     if t.bound and time.monotonic()>t.bound_until:
         t.bound=None
-    if s in CONFIRM or s in ('停止看屏','退出看屏','结束看屏','取消点击'):return True
+    if s in CONFIRM or s in STOP_SCREEN or s=='取消点击':return True
+    if observer_read(t,cmd):return True
     if cmd and cmd[0] in ('stop','hold','activate','hide','search','back'):return False
     if cmd and cmd[0] in ('link','scroll','loop','nth') and not t.web_enabled:return True
     return bool(BIND.search(s) or (t.bound and (cmd or re.search(r'这里|这边|这个图|当前|这张|那里|上面|下面|左边|右边|颜色|画面|界面|窗口|按钮|图标|选项|显示|这是什么|在哪儿|在哪个位置|哪里点|点哪里|怎么点|这一块|当前页|screen|button|icon|window|onthispage|click|press|scroll',s))))
@@ -65,10 +77,15 @@ async def infer(client,image,question,click):
     raise Stop('没有找到唯一且安全的目标，没点。')
 async def handle(t,text,cmd,pending,g):
     s=norm(text)
-    if s in ('停止看屏','退出看屏','结束看屏','取消点击'):
-        t.bound=None;await t.send('unbound');return await speak(t,g,'已停止看屏。')
+    observer=getattr(t,'observer',None)
+    if s in STOP_SCREEN or s=='取消点击':
+        t.bound=t.plan=None
+        if s in STOP_SCREEN and observer:await observer.close()
+        await t.send('unbound')
+        return await speak(t,g,'已取消点击。' if s=='取消点击' else '已停止看屏。')
+    if not t.cloud or not t.visual:raise Stop('未开启云端看屏。')
     front=await current()
-    if front not in active or BLOCKED.search(front):raise Stop('该窗口不在本次看屏范围内。')
+    if not visual_target(front):raise Stop('该窗口不在本次看屏范围内。')
     if s in CONFIRM:
         if not pending or pending[0]<time.monotonic() or pending[1]!=front or pending[-1]!=g-1:raise Stop('没有待确认的点击，请重新指定目标。')
         _,_,key,pic,x,y,label,_=pending
@@ -81,11 +98,15 @@ async def handle(t,text,cmd,pending,g):
             changed=after['key']!=key or after['hash']!=pic['hash']
         except Stop:changed=False
         return await speak(t,g,'点击后画面有变化。' if changed else '已点击，还没看到画面变化。')
+    click=bool((cmd and cmd[0] in ('link','nth')) or re.search('点击|点开|点一下|按下|帮我点|帮我按|^点|^按|^click|^press|^tap',s))
     check=await pixels('check',front)
     bound=(front,check['key'])
-    if t.bound!=bound and not BIND.search(s):
+    if t.bound==bound or BIND.search(s):
+        t.bound=bound;t.bound_until=time.monotonic()+60
+    elif not click and observer_read(t,cmd):
+        t.bound=None
+    else:
         t.bound=None;raise Stop('请先在目标窗口说，看屏幕。')
-    t.bound=bound;t.bound_until=time.monotonic()+60
     if cmd and cmd[0] in ('scroll','loop'):
         if not t.pointer:raise Stop('尚未开启鼠标操作。')
         await t.send('scrolling')
@@ -94,15 +115,21 @@ async def handle(t,text,cmd,pending,g):
             await pixels('scroll',front,bound[1],str(cmd[1]))
             if cmd[0]=='loop':await a.sleep(.18)
         return await t.send('listen')
-    click=bool((cmd and cmd[0] in ('link','nth')) or re.search('点击|点开|点一下|按下|帮我点|帮我按|^点|^按|^click|^press|^tap',s))
     if click and not t.pointer:raise Stop('尚未开启鼠标操作。')
     if re.search('不要|取消|别点|别按|先不|等等|不对|算了|do ?not|don.t|cancel|stop',s,re.I) or (click and DENY.search(s)):raise Stop('没有执行操作。')
-    if not t.cloud or not t.visual:raise Stop('未开启云端看屏。')
     await t.send('notice',text='正在分析前台窗口的画面，可以插话。')
-    pic=await pixels('see',front)
-    if pic['key']!=bound[1] or t.gen!=g or t.ws.closed:raise Stop('窗口已切换。')
+    cached=await observer.frame(front,bound[1]) if observer and not click else None
+    pic=await pixels('see',front) if cached is None else None
+    if pic is not None and pic['key']!=bound[1]:raise Stop('窗口已切换。')
+    if t.gen!=g or t.ws.closed:return
     await t.cloud_request()
-    result=await infer(t.client,pic['image'],text,click)
+    if (await pixels('check',front))['key']!=bound[1]:raise Stop('窗口已切换。')
+    if cached is not None and not observer.is_current(cached):
+        cached=None
+        pic=await pixels('see',front)
+        if pic['key']!=bound[1]:raise Stop('窗口已切换。')
+    if t.gen!=g or t.ws.closed or not t.cloud or not t.visual:return
+    result=await infer(t.client,cached.image if cached is not None else pic['image'],text,click)
     if t.gen!=g or t.ws.closed:return
     if (await pixels('check',front))['key']!=bound[1]:raise Stop('窗口已切换。')
     if not click:return await speak(t,g,result)

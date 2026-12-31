@@ -542,6 +542,10 @@ export async function setupAppearance() {
   window.addEventListener("linyan:collapse", () => {
     if (opened) toggle();
   });
+  window.addEventListener("linyan:expand", () => {
+    if (!prefs.hidden) settings(false);
+    if (!opened) toggle();
+  });
   function zones() {
     let d = 302 - 72 * a,
       left = 726 - 436 * a - d / 2,
